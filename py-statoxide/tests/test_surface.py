@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import re
 import tomllib
 from pathlib import Path
+
+import numpy as np
+import pytest
 
 import statoxide as so
 
@@ -13,10 +17,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PY_ROOT = REPO_ROOT / "py-statoxide"
 SO_PY_SRC = REPO_ROOT / "crates" / "so-py" / "src"
 
+EXPECTED_SUBMODULES = ("special", "dist", "linalg", "formula", "optim")
 
-def _registered_pyclasses() -> set[str]:
-    source = "\n".join(path.read_text(encoding="utf-8") for path in sorted(SO_PY_SRC.rglob("*.rs")))
-    rust_types = set(re.findall(r"m\.add_class::<(\w+)>\(\)\?;", source))
+
+def _registered_pyclasses(path: Path) -> set[str]:
+    source = path.read_text(encoding="utf-8")
+    rust_types = set(re.findall(r"\b(?:m|sub)\.add_class::<(\w+)>\(\)\?;", source))
     public_by_rust = {
         rust_type: public_name
         for public_name, rust_type in re.findall(
@@ -26,29 +32,35 @@ def _registered_pyclasses() -> set[str]:
         )
     }
     assert rust_types <= public_by_rust.keys(), (
-        f"unmapped PyClass registrations: {rust_types - public_by_rust.keys()}"
+        f"unmapped PyClass registrations in {path.name}: {rust_types - public_by_rust.keys()}"
     )
     return {public_by_rust[rust_type] for rust_type in rust_types}
 
 
-def _registered_pyfunctions() -> set[str]:
-    source = (SO_PY_SRC / "lib.rs").read_text(encoding="utf-8")
+def _registered_pyfunctions(path: Path) -> set[str]:
+    source = path.read_text(encoding="utf-8")
     return {
         name
         for name in re.findall(
-            r"m\.add_function\(wrap_pyfunction!\((?:\w+::)*(\w+),\s*m\)\?\)\?;", source
+            r"\b(?:m|sub)\.add_function\(wrap_pyfunction!\((?:\w+::)*(\w+),\s*&?(?:m|sub)\)\?\)\?;",
+            source,
         )
         if not name.startswith("_")
     }
 
 
-def _registered_exceptions() -> set[str]:
-    source = (SO_PY_SRC / "lib.rs").read_text(encoding="utf-8")
+def _registered_exceptions(path: Path) -> set[str]:
+    source = path.read_text(encoding="utf-8")
     return {
         name
         for name in re.findall(r'm\.add\("(\w+)",\s*py\.get_type::<\w+>\(\)\)\?;', source)
         if not name.startswith("_")
     }
+
+
+def _registered_submodules(path: Path) -> set[str]:
+    source = path.read_text(encoding="utf-8")
+    return set(re.findall(r"(\w+)::register\(py,\s*m\)\?;", source))
 
 
 def _direct_core_imports() -> tuple[set[str], bool]:
@@ -66,8 +78,8 @@ def _direct_core_imports() -> tuple[set[str], bool]:
     return public_names, has_version_dunder
 
 
-def _pyi_surface() -> tuple[set[str], list[str], bool]:
-    tree = ast.parse((PY_ROOT / "statoxide" / "__init__.pyi").read_text(encoding="utf-8"))
+def _pyi_surface(pyi_path: Path) -> tuple[set[str], list[str], bool]:
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
     declared: set[str] = set()
     all_list: list[str] | None = None
     has_version_dunder = False
@@ -75,6 +87,11 @@ def _pyi_surface() -> tuple[set[str], list[str], bool]:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             if not node.name.startswith("_"):
                 declared.add(node.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if not bound.startswith("_"):
+                    declared.add(bound)
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
@@ -90,20 +107,29 @@ def _pyi_surface() -> tuple[set[str], list[str], bool]:
             val = ast.literal_eval(node.value)
             assert isinstance(val, list) and all(isinstance(x, str) for x in val)
             all_list = val
-    assert all_list is not None, "statoxide/__init__.pyi must define __all__"
+    assert all_list is not None, f"{pyi_path.name} must define __all__"
     return declared, all_list, has_version_dunder
 
 
 def test_three_place_surface_sync() -> None:
-    """Verify exact 3-place sync across `so-py/src/lib.rs`, `__init__.py`, and `__init__.pyi`."""
+    """Verify exact 3-place sync across `so-py/src/*.rs`, `__init__.py`, and `*.pyi`."""
     import statoxide._core as core_module
 
-    rust_registered = _registered_pyclasses() | _registered_pyfunctions() | _registered_exceptions()
+    lib_rs = SO_PY_SRC / "lib.rs"
+    rust_submods = _registered_submodules(lib_rs)
+    assert rust_submods == set(EXPECTED_SUBMODULES)
+
+    rust_registered = (
+        _registered_pyclasses(lib_rs)
+        | _registered_pyfunctions(lib_rs)
+        | _registered_exceptions(lib_rs)
+        | rust_submods
+    )
     runtime_core = {name for name in dir(core_module) if not name.startswith("_")}
     init_imported, init_has_ver = _direct_core_imports()
     init_all_list = list(so.__all__)
     init_all = set(init_all_list)
-    pyi_declared, pyi_all_list, pyi_has_ver = _pyi_surface()
+    pyi_declared, pyi_all_list, pyi_has_ver = _pyi_surface(PY_ROOT / "statoxide" / "__init__.pyi")
     pyi_all = set(pyi_all_list)
 
     assert init_has_ver, "statoxide/__init__.py must re-export __version__ from ._core"
@@ -115,7 +141,37 @@ def test_three_place_surface_sync() -> None:
     assert pyi_declared == init_all
     assert len(pyi_all_list) == len(pyi_all), "duplicate entries in __init__.pyi __all__"
     assert pyi_all == init_all
-    assert init_all == {"StatOxideError", "version"}
+    assert init_all == {
+        "StatOxideError",
+        "version",
+        "ingest_table_summary",
+        *EXPECTED_SUBMODULES,
+    }
+
+    # Verify exact 3-place sync for every mounted submodule
+    for sub_name in EXPECTED_SUBMODULES:
+        rs_path = SO_PY_SRC / f"{sub_name}.rs"
+        pyi_path = PY_ROOT / "statoxide" / f"{sub_name}.pyi"
+        assert rs_path.is_file(), f"missing Rust submodule {rs_path}"
+        assert pyi_path.is_file(), f"missing type stub {pyi_path}"
+
+        rust_exports = _registered_pyclasses(rs_path) | _registered_pyfunctions(rs_path)
+        core_sub = getattr(core_module, sub_name)
+        top_sub = getattr(so, sub_name)
+        imported_sub = importlib.import_module(f"statoxide.{sub_name}")
+        assert core_sub is top_sub is imported_sub
+
+        runtime_exports = {name for name in dir(top_sub) if not name.startswith("_")}
+        stub_declared, stub_all_list, _ = _pyi_surface(pyi_path)
+        stub_all = set(stub_all_list)
+
+        assert runtime_exports == rust_exports, (
+            f"submodule `{sub_name}` runtime vs Rust mismatch: "
+            f"extra={runtime_exports - rust_exports}, missing={rust_exports - runtime_exports}"
+        )
+        assert len(stub_all_list) == len(stub_all), f"duplicate entries in {sub_name}.pyi __all__"
+        assert stub_declared == rust_exports, f"submodule `{sub_name}` stub decls vs Rust mismatch"
+        assert stub_all == rust_exports, f"submodule `{sub_name}` stub __all__ vs Rust mismatch"
 
 
 def test_version_and_exception_runtime_contract() -> None:
@@ -137,3 +193,177 @@ def test_version_and_exception_runtime_contract() -> None:
     assert so.version() == cargo_ver
     assert cargo_pep440 == pyproject_ver
     assert issubclass(so.StatOxideError, RuntimeError)
+
+
+def test_special_submodule_scalar_array_and_broadcast() -> None:
+    from statoxide.special import autocovariance_fft, betainc, lgamma, norm_cdf, norm_ppf
+
+    assert abs(lgamma(5.0) - np.log(24.0)) < 1e-14
+    arr = np.array([-1.96, 0.0, 1.96], dtype=np.float64)
+    cdfs = norm_cdf(arr)
+    assert isinstance(cdfs, np.ndarray)
+    assert np.allclose(norm_ppf(cdfs), arr, atol=1e-12)
+
+    # Scalar + array broadcasting
+    bi = betainc(2.0, 3.0, np.array([0.2, 0.5, 0.8]))
+    assert bi.shape == (3,)
+    assert np.allclose(bi, [0.1808, 0.6875, 0.9728], atol=1e-12)
+
+    acov = autocovariance_fft(np.array([1.0, 2.0, 3.0, 4.0]))
+    assert acov.shape == (4,)
+    assert abs(acov[0] - 1.25) < 1e-13
+
+
+def test_dist_submodule_continuous_discrete_and_multivariate() -> None:
+    continuous_cases = [
+        ("normal", {"mu": 1.0, "sigma": 2.0}, [1.0, 2.0]),
+        ("student_t", {"df": 5.0}, [0.0, 1.5]),
+        ("noncentral_t", {"df": 5.0, "nc": 1.2}, [0.5, 2.0]),
+        ("chi2", {"df": 4.0}, [1.0, 4.0]),
+        ("noncentral_chi2", {"df": 4.0, "nc": 2.0}, [2.0, 6.0]),
+        ("f", {"df1": 4.0, "df2": 10.0}, [0.5, 2.0]),
+        ("noncentral_f", {"df1": 4.0, "df2": 10.0, "nc": 2.0}, [1.0, 3.0]),
+        ("gamma", {"shape": 2.5, "rate": 1.5}, [0.5, 2.0]),
+        ("invgamma", {"shape": 3.0, "scale": 2.0}, [0.5, 1.5]),
+        ("beta", {"alpha": 2.0, "beta": 3.0}, [0.2, 0.7]),
+        ("weibull", {"shape": 1.5, "scale": 2.0}, [0.5, 2.0]),
+        ("loglogistic", {"shape": 2.5, "scale": 1.5}, [0.5, 2.0]),
+        ("invgauss", {"mu": 1.5, "lambda": 2.0}, [0.5, 2.0]),
+        ("skewnorm", {"loc": 0.0, "scale": 1.0, "alpha": 2.0}, [-0.5, 1.0]),
+        ("hansen_skew_t", {"nu": 6.0, "lambda": -0.2}, [-0.5, 0.5]),
+        ("ged", {"loc": 0.0, "scale": 1.0, "beta": 1.5}, [-0.5, 1.0]),
+        ("gev", {"loc": 0.0, "scale": 1.0, "shape": 0.1}, [-0.5, 1.0]),
+        ("gpd", {"loc": 0.0, "scale": 1.0, "shape": 0.2}, [0.5, 2.0]),
+        ("vonmises", {"mu": 0.0, "kappa": 2.0}, [-1.0, 1.0]),
+        ("laplace", {"loc": 0.0, "scale": 1.5}, [-1.0, 1.0]),
+        ("logistic", {"loc": 0.0, "scale": 1.0}, [-1.0, 1.0]),
+        ("lognormal", {"mu": 0.0, "sigma": 0.5}, [0.5, 2.0]),
+        ("cauchy", {"loc": 0.0, "scale": 1.0}, [-1.0, 1.0]),
+        ("pareto", {"scale": 1.0, "shape": 3.0}, [1.5, 3.0]),
+        ("gumbel", {"loc": 0.0, "scale": 1.0}, [-0.5, 1.5]),
+        ("rayleigh", {"scale": 1.5}, [0.5, 2.0]),
+    ]
+    for name, params, xs in continuous_cases:
+        res = so.dist.eval_continuous(name, params, xs, [0.25, 0.75])
+        assert np.all(np.isfinite(res["pdf"])), f"{name} pdf"
+        assert np.allclose(res["cdf"] + res["sf"], 1.0, atol=1e-11), f"{name} cdf+sf"
+        assert np.all(np.isfinite(res["ppf"])), f"{name} ppf"
+        assert np.all(np.isfinite(res["isf"])), f"{name} isf"
+
+    discrete_cases = [
+        ("bernoulli", {"p": 0.3}, [0, 1]),
+        ("binomial", {"n": 10, "p": 0.4}, [2, 5]),
+        ("betabinom", {"n": 10, "alpha": 2.0, "beta": 3.0}, [2, 5]),
+        ("poisson", {"lambda": 3.5}, [0, 3, 5]),
+        ("negbin", {"r": 4.0, "p": 0.5}, [0, 3, 6]),
+        ("zip", {"pi": 0.2, "lambda": 3.0}, [0, 2, 4]),
+        ("zinb", {"pi": 0.2, "r": 4.0, "p": 0.5}, [0, 2, 5]),
+        ("geometric", {"p": 0.3}, [1, 3, 5]),
+        ("hypergeom", {"population": 20, "successes": 7, "draws": 5}, [1, 3]),
+        ("skellam", {"mu1": 3.0, "mu2": 2.0}, [-1, 0, 2]),
+        ("zipf", {"a": 2.5}, [1, 2, 4]),
+        ("cmp", {"lambda": 2.0, "nu": 1.2}, [0, 2, 4]),
+    ]
+    for name, params, ks in discrete_cases:
+        res = so.dist.eval_discrete(name, params, ks, [0.25, 0.75])
+        assert np.all(np.isfinite(res["pmf"])), f"{name} pmf"
+        assert np.allclose(res["cdf"] + res["sf"], 1.0, atol=1e-11), f"{name} cdf+sf"
+
+    mv = so.dist.eval_multivariate(
+        "mvn",
+        {"mean": [0.0, 0.0], "cov": [[1.0, 0.2], [0.2, 2.0]]},
+        [0.0, 0.0],
+    )
+    assert np.isfinite(mv["log_pdf"])
+    assert mv["mean"].shape == (2,)
+    assert mv["cov"].shape == (2, 2)
+
+    mvt = so.dist.eval_multivariate(
+        "mvt",
+        {"loc": [0.0, 0.0], "scale": [[1.0, 0.2], [0.2, 2.0]], "df": 5.0},
+        [[0.0, 0.0], [1.0, -0.5]],
+    )
+    assert mvt["log_pdf"].shape == (2,)
+
+    diri = so.dist.eval_multivariate("dirichlet", {"alpha": [2.0, 3.0, 4.0]}, [0.2, 0.3, 0.5])
+    assert np.isfinite(diri["log_pdf"])
+
+    wish = so.dist.eval_multivariate("wishart", {"df": 5.0, "scale": np.eye(2)}, np.eye(2))
+    assert np.isfinite(wish["log_pdf"])
+
+    lkj = so.dist.eval_multivariate("lkj_cholesky", {"dim": 2, "eta": 2.0}, np.eye(2))
+    assert np.isfinite(lkj["log_pdf"])
+
+
+def test_linalg_formula_and_optim_submodules() -> None:
+    # C-contiguous, Fortran-contiguous, and non-contiguous strided views in linalg
+    x_c = np.array([[1.0, 1.0], [1.0, 2.0], [1.0, 3.0], [1.0, 4.0]], dtype=np.float64)
+    x_f = np.asfortranarray(x_c)
+    x_padded = np.zeros((8, 4), dtype=np.float64)
+    x_padded[::2, ::2] = x_c
+    x_strided = x_padded[::2, ::2]
+    y = np.array([3.0, 5.0, 7.0, 9.0], dtype=np.float64)
+    res_c = so.linalg.col_piv_qr_ls(x_c, y)
+    res_f = so.linalg.col_piv_qr_ls(x_f, y)
+    res_s = so.linalg.col_piv_qr_ls(x_strided, y)
+    assert res_c["rank"] == 2
+    assert np.allclose(res_c["beta"], [1.0, 2.0], atol=1e-12)
+    assert np.allclose(res_f["beta"], res_c["beta"], atol=1e-14)
+    assert np.allclose(res_s["beta"], res_c["beta"], atol=1e-14)
+    assert abs(np.sum(res_c["hat_diag"]) - 2.0) < 1e-12
+
+    a_spd = np.array([[4.0, 1.0], [1.0, 3.0]], dtype=np.float64)
+    assert abs(so.linalg.cholesky_logdet(a_spd) - np.log(11.0)) < 1e-13
+    evals, evecs = so.linalg.sym_eig(a_spd)
+    assert np.allclose(evecs @ np.diag(evals) @ evecs.T, a_spd, atol=1e-12)
+    pinv = so.linalg.svd_pinv(x_c)
+    assert np.allclose(pinv @ x_c, np.eye(2), atol=1e-12)
+    lyap_a = np.array([[0.5, 0.1], [0.0, 0.4]], dtype=np.float64)
+    lyap_q = np.eye(2)
+    lyap_x = so.linalg.solve_discrete_lyapunov(lyap_a, lyap_q)
+    assert np.allclose(lyap_a @ lyap_x @ lyap_a.T + lyap_q, lyap_x, atol=1e-12)
+    banded_sol = so.linalg.solve_banded_spd([[4.0, 4.0, 4.0], [-1.0, -1.0]], [3.0, 2.0, 3.0])
+    assert np.allclose(banded_sol, [1.0, 1.0, 1.0], atol=1e-12)
+
+    # Basis constructors
+    grid = np.linspace(0.0, 1.0, 25)
+    bs = so.formula.bspline_basis(grid, df=5, degree=3, include_intercept=True)
+    assert bs.shape == (25, 5)
+    assert np.allclose(bs.sum(axis=1), 1.0, atol=1e-12)
+    ns = so.formula.natural_spline_basis(grid, df=4, include_intercept=False)
+    assert ns.shape == (25, 4)
+    poly = so.formula.poly_basis(grid, degree=3, raw=False)
+    assert np.allclose(poly.T @ poly, np.eye(3), atol=1e-12)
+
+    # Optim solvers (LP, Quantile LP, QP, ElasticNet)
+    lp = so.optim.solve_lp(
+        c=[-1.0, -2.0, 0.0, 0.0],
+        a=[[1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0]],
+        b=[4.0, 2.0],
+    )
+    assert lp["converged"]
+    assert np.allclose(lp["x"][:2], [0.0, 4.0], atol=1e-6)
+
+    qres = so.optim.solve_quantile_lp(x_c, y, 0.5)
+    assert qres["converged"]
+    assert np.allclose(qres["coef"], [1.0, 2.0], atol=1e-6)
+
+    qp = so.optim.solve_qp(
+        h=np.eye(2),
+        c=[-1.0, -3.0],
+        a_eq=[[1.0, 1.0]],
+        b_eq=[1.0],
+        g_ineq=-np.eye(2),
+        h_ineq=[0.0, 0.0],
+    )
+    assert qp["converged"]
+    assert np.allclose(qp["x"], [0.0, 1.0], atol=1e-8)
+
+    en = so.optim.solve_elastic_net_cd(x_c[:, 1:2], y, lam=0.0, alpha=1.0, standardize=True)
+    assert en["converged"]
+    assert abs(en["intercept"] - 1.0) < 1e-6
+    assert abs(en["coef"][0] - 2.0) < 1e-6
+
+    # Native kernel errors raise StatOxideError
+    with pytest.raises(so.StatOxideError):
+        so.linalg.cholesky_logdet(np.array([[1.0, 2.0], [2.0, 1.0]]))

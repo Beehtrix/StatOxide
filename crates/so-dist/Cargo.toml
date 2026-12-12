@@ -1,0 +1,21 @@
+[package]
+name = "so-dist"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles continuous, discrete, and multivariate probability distributions, unconstrained parameter bijectors, and differentiable AD log-density primitives for StatOxide."
+
+[dependencies]
+serde.workspace = true
+so-autodiff.workspace = true
+so-core.workspace = true
+so-linalg.workspace = true
+so-special.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

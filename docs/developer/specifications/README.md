@@ -19,26 +19,26 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 ## Specification Registry by Tier
 
 > [!NOTE]
-> All 18 crate specifications are scheduled to be authored immediately ahead of their target implementation waves (**Waves 1–5**). Paths below indicate canonical planned locations.
+> All 7 **Tier 1 Kernel (`kernel/`)** specifications are complete and implemented in **Wave 1** (including `so-autodiff` and full LP/QP `so-optim`, completing the entire mathematical kernel layer ahead of modeling-domain rollout). **Tier 2 Modeling Domain (`domain/`)** and standalone **Tier 3 Surface (`surface/`)** specifications remain planned ahead of **Waves 2–5**; Wave 1 kernel surface exposure is currently specified inside each kernel crate specification. Planned paths use inline code formatting until authored.
 
 ### Kernel (`kernel/`)
 
-| Crate | Planned Spec Path | Target Wave | Status |
+| Crate | Specification | Target Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `so-core` | `kernel/so-core.md` | W1 | Planned |
-| `so-special` | `kernel/so-special.md` | W1 | Planned |
-| `so-linalg` | `kernel/so-linalg.md` | W1 | Planned |
-| `so-optim` | `kernel/so-optim.md` | W1–W2 | Planned |
-| `so-dist` | `kernel/so-dist.md` | W1 | Planned |
-| `so-formula` | `kernel/so-formula.md` | W1 | Planned |
-| `so-autodiff` | `kernel/so-autodiff.md` | W5 | Planned |
+| `so-core` | [kernel/so-core.md](kernel/so-core.md) | W1 | **Implemented (Wave 1)** |
+| `so-special` | [kernel/so-special.md](kernel/so-special.md) | W1 | **Implemented (Wave 1)** |
+| `so-linalg` | [kernel/so-linalg.md](kernel/so-linalg.md) | W1 | **Implemented (Wave 1)** |
+| `so-autodiff` | [kernel/so-autodiff.md](kernel/so-autodiff.md) | W1 | **Implemented (Wave 1)** |
+| `so-optim` | [kernel/so-optim.md](kernel/so-optim.md) | W1 | **Implemented (Wave 1)** |
+| `so-dist` | [kernel/so-dist.md](kernel/so-dist.md) | W1 | **Implemented (Wave 1)** |
+| `so-formula` | [kernel/so-formula.md](kernel/so-formula.md) | W1 | **Implemented (Wave 1)** |
 
 ### Modeling Domains (`domain/`)
 
 | Crate | Planned Spec Path | Target Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `so-stats` | `domain/so-stats.md` | W1 | Planned |
-| `so-reg` | `domain/so-reg.md` | W1 | Planned |
+| `so-stats` | `domain/so-stats.md` | W2 | Planned |
+| `so-reg` | `domain/so-reg.md` | W2 | Planned |
 | `so-panel` | `domain/so-panel.md` | W2 | Planned |
 | `so-tsa` | `domain/so-tsa.md` | W2 | Planned |
 | `so-survival` | `domain/so-survival.md` | W3 | Planned |

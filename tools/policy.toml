@@ -9,7 +9,7 @@
 #   surface (2) -> public Rust umbrella (`statoxide`) and thin Python extension (`so-py`)
 # Dependency edges must be acyclic (including within the same tier) and monotonic:
 # rank(crate) >= rank(dependency).
-no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-formula"]
+no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula"]
 zero_workspace_deps = ["so-core", "so-special"]
 
 # Independent sibling crates must not depend on each other in either direction.
@@ -26,6 +26,7 @@ so-special = "kernel"
 so-linalg = "kernel"
 so-autodiff = "kernel"
 so-optim = "kernel"
+so-dist = "kernel"
 so-formula = "kernel"
 statoxide = "surface"
 so-py = "surface"
@@ -43,13 +44,14 @@ forbid_crates = [
     "crates/so-linalg/src/lib.rs",
     "crates/so-autodiff/src/lib.rs",
     "crates/so-optim/src/lib.rs",
+    "crates/so-dist/src/lib.rs",
     "crates/so-formula/src/lib.rs",
     "crates/statoxide/src/lib.rs",
-    "crates/so-py/src/lib.rs",
 ]
 
-# Wave 2 will allowlist `crates/so-py/src/arrow_bridge.rs` for Arrow C Data/Stream PyCapsule FFI.
+# Audited FFI boundary allowlist (sole permitted unsafe boundary in the workspace).
 [unsafe_audit.allowed_files]
+"crates/so-py/src/arrow_bridge.rs" = "Arrow C Data/Stream PyCapsule ABI buffer and release FFI"
 
 [strict_lint_ratchet]
 required_lints = [
@@ -68,6 +70,7 @@ crates = [
     "crates/so-linalg/src/lib.rs",
     "crates/so-autodiff/src/lib.rs",
     "crates/so-optim/src/lib.rs",
+    "crates/so-dist/src/lib.rs",
     "crates/so-formula/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",

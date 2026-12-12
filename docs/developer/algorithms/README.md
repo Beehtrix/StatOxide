@@ -16,25 +16,34 @@ Every design note follows five core sections:
 
 ---
 
-## Planned Algorithm Design Notes
+## Algorithm Design Note Registry
 
 > [!NOTE]
-> Algorithm notes are authored ahead of each implementation wave (**Waves 1–5**). Target paths below reserve canonical locations.
+> All 6 **Tier 1 Kernel (`kernel/`)** algorithm design notes are authored and implemented in **Wave 1**. **Tier 2 Modeling Domain (`domain/`)** design notes remain planned ahead of **Waves 2–5**; planned paths use inline code formatting until authored.
+
+### Kernel (`kernel/`) — Implemented (Wave 1)
+
+| Topic | Crates | Design Note | Target Wave | Status |
+| :--- | :--- | :--- | :---: | :--- |
+| Special Functions, Tail Asymptotics, Inverses, Quadrature & Bluestein FFT | `so-special` | [kernel/special-functions.md](kernel/special-functions.md) | W1 | **Implemented (Wave 1)** |
+| Rank-Revealing Decompositions, Matrix Equations, Banded/Sparse Cholesky & CG-Accelerated HDFE | `so-linalg` | [kernel/hdfe-and-decompositions.md](kernel/hdfe-and-decompositions.md) | W1 | **Implemented (Wave 1)** |
+| Dual/Hyper-Dual Arithmetic, Static Compiled Reverse-Mode AD, Cholesky Pullback & Forward-over-Reverse HVP | `so-autodiff` | [kernel/autodiff-graph.md](kernel/autodiff-graph.md) | W1 | **Implemented (Wave 1)** |
+| Optimization Solvers: Strong Wolfe, L-BFGS-B, Trust-Region Newton-CG, QR-IRLS, Strong-Rules CD, FISTA & Mehrotra IPM LP/QP | `so-optim` | [kernel/optimization-solvers.md](kernel/optimization-solvers.md) | W1 | **Implemented (Wave 1)** |
+| Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts & QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Implemented (Wave 1)** |
+| Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors & Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Implemented (Wave 1)** |
+
+### Modeling Domains (`domain/`) — Planned (Waves 2–5)
 
 | Topic | Crates | Planned Path | Target Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
-| Special Functions, Tail Asymptotics & Inverses | `so-special`, `so-dist` | `special-functions-and-tails.md` | W1 | Planned |
-| Rank-Revealing Least Squares, Sparse Solvers & Sandwich/Cluster Contractions | `so-linalg`, `so-reg` | `linalg-and-sandwich-vcov.md` | W1 | Planned |
-| Optimization Suite: L-BFGS-B, Trust-Region, IRLS, Active-Set CD & Mehrotra Interior-Point LP/QP | `so-optim`, `so-reg` | `optimization-and-interior-point.md` | W1–W2 | Planned |
-| Penalized Inference, Debiased Lasso, MixedLM REML/Laplace & GAM Smoothing | `so-reg` | `penalized-mixed-and-gam.md` | W1 | Planned |
-| Multi-Way HDFE Demeaning (CG / Alternating Projections / PPMLHDFE) & IV/GMM/CUE | `so-panel` | `hdfe-and-iv-gmm.md` | W2 | Planned |
-| Modern Quasi-Experiments: Staggered DiD (CS/SA/BJS), SDID & MSE-Optimal RDD | `so-panel` | `quasi-experiments-did-sdid-rdd.md` | W2 | Planned |
-| Diffuse Kalman Filtering/Smoothing, State-Space MLE, VAR/SVAR & GARCH/MIDAS/DCC | `so-tsa` | `state-space-and-volatility.md` | W2 | Planned |
-| Cox PH Partial Likelihood (Efron/Breslow), Fine-Gray, SEM & Vine Copulas/EVT | `so-survival`, `so-multivar` | `survival-sem-copulas-evt.md` | W3 | Planned |
-| Honest Trees, GRF Orthogonal Splitting & Pure-Rust Histogram GBDT | `so-learners` | `grf-and-histogram-gbdt.md` | W3 | Planned |
-| `do`-Calculus Identification, Cross-Fitted DML, TMLE & Orthogonal CATE/PolicyTree | `so-causal` | `causal-id-dml-and-cate.md` | W4 | Planned |
-| Static Computation Graph Lowering, Forward/Reverse AD & Zero-Alloc HVP | `so-autodiff` | `static-graph-autodiff.md` | W5 | Planned |
-| NUTS Dual-Averaging/Mass-Matrix Adaptation, ADVI/Pathfinder & PSIS-LOO | `so-bayes` | `nuts-vi-and-psis-loo.md` | W5 | Planned |
+| Sandwich/Cluster Covariance Contractions, Penalized Inference, Debiased Lasso, MixedLM REML/Laplace & GAM Smoothing | `so-stats`, `so-reg` | `domain/penalized-mixed-and-gam.md` | W2 | Planned |
+| Panel IV/GMM/CUE, PPMLHDFE & Clustered Inference | `so-panel` | `domain/panel-iv-gmm-and-ppmlhdfe.md` | W2 | Planned |
+| Modern Quasi-Experiments: Staggered DiD (CS/SA/BJS), SDID & MSE-Optimal RDD | `so-panel` | `domain/quasi-experiments-did-sdid-rdd.md` | W2 | Planned |
+| Diffuse Kalman Filtering/Smoothing, State-Space MLE, VAR/SVAR & GARCH/MIDAS/DCC | `so-tsa` | `domain/state-space-and-volatility.md` | W2 | Planned |
+| Cox PH Partial Likelihood (Efron/Breslow), Fine-Gray, SEM & Vine Copulas/EVT | `so-survival`, `so-multivar` | `domain/survival-sem-copulas-evt.md` | W3 | Planned |
+| Honest Trees, GRF Orthogonal Splitting & Pure-Rust Histogram GBDT | `so-learners` | `domain/grf-and-histogram-gbdt.md` | W3 | Planned |
+| `do`-Calculus Identification, Cross-Fitted DML, TMLE & Orthogonal CATE/PolicyTree | `so-causal` | `domain/causal-id-dml-and-cate.md` | W4 | Planned |
+| NUTS Dual-Averaging/Mass-Matrix Adaptation, ADVI/Pathfinder & PSIS-LOO | `so-bayes` | `domain/nuts-vi-and-psis-loo.md` | W5 | Planned |
 
 ---
 

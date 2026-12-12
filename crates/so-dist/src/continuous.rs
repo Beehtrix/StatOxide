@@ -1,0 +1,6586 @@
+//! Univariate continuous probability distributions with tail-accurate CDF/SF/PPF/ISF,
+//! analytical moments, differential entropy, and deterministic [`SoRng`] sampling.
+//!
+//! Includes 33 continuous families spanning core location-scale models, sampling and
+//! noncentral test distributions, financial/volatility innovations (`SkewNormal`,
+//! `HansenSkewT`, `GeneralizedError`), survival/reliability distributions (`Weibull`,
+//! `LogLogistic`, `InverseGaussian`, `Gompertz`, `GeneralizedGamma`, `Rayleigh`),
+//! extreme value theory (`Gumbel`, `GeneralizedExtremeValue`, `GeneralizedPareto`,
+//! `Pareto`), and circular statistics (`VonMises`).
+
+use std::f64::consts::{E, EULER_GAMMA, FRAC_1_SQRT_2, FRAC_2_PI, LN_2, PI, SQRT_2};
+
+use serde::{Deserialize, Serialize};
+use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
+use so_special::{
+    bessel_i0e, bessel_i1e, bessel_ive, betainc, betaincc, betainccinv, betaincinv, digamma, erf,
+    erfc, erfcinv, erfinv, expit, gammainc, gammaincc, gammainccinv, gammaincinv, lbeta, lgamma,
+    log_ndtr, log_norm_sf, logaddexp, logit, logsubexp, ncf_cdf, nchisq_cdf, nchisq_sf, nct_cdf,
+    norm_cdf, norm_isf, norm_ppf, norm_sf, owens_t, quad_adaptive, softplus, tgamma,
+};
+
+use crate::traits::ContinuousDist;
+
+/// Exact $\frac{1}{2}\ln(2\pi)$.
+pub(crate) const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+
+/// Apéry's constant $\zeta(3) \approx 1.2020569031595942$.
+const APERY_ZETA3: f64 = 1.202_056_903_159_594_2;
+
+/// Exact Gumbel skewness $12 \sqrt{6}\,\zeta(3) / \pi^3$.
+const GUMBEL_SKEWNESS: f64 = 1.139_547_099_404_648_8;
+
+/// Validate that a single scalar parameter is finite.
+#[inline]
+pub(crate) fn validate_finite_scalar(name: &str, value: f64) -> SoResult<()> {
+    if !value.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: name.to_owned(),
+            index: 0,
+        });
+    }
+    Ok(())
+}
+
+/// Draw a strictly positive uniform variate in $(0, 1)$.
+#[inline]
+pub(crate) fn next_open_unit(rng: &mut SoRng) -> f64 {
+    loop {
+        let u = rng.next_f64();
+        if u > 0.0 {
+            return u;
+        }
+    }
+}
+
+/// Marsaglia & Tsang (2000) exact sampler for $\text{Gamma}(\alpha, \text{rate}=1)$.
+///
+/// Uses the Ahrens-Dieter / Marsaglia-Tsang boost $G(\alpha + 1) U^{1/\alpha}$
+/// when $0 < \alpha < 1$.
+pub(crate) fn sample_standard_gamma(alpha: f64, rng: &mut SoRng) -> f64 {
+    if alpha < 1.0 {
+        let g = sample_standard_gamma(alpha + 1.0, rng);
+        let u = next_open_unit(rng);
+        return g * (u.ln() / alpha).exp();
+    }
+    let d = alpha - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let x = rng.standard_normal();
+        let v_root = 1.0 + c * x;
+        if v_root <= 0.0 {
+            continue;
+        }
+        let v = v_root * v_root * v_root;
+        let u = next_open_unit(rng);
+        let x2 = x * x;
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return d * v;
+        }
+        if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
+            return d * v;
+        }
+    }
+}
+
+/// Draw $\ln G$ where $G \sim \text{Gamma}(\alpha, 1)$ without underflow for tiny $\alpha \ll 1$.
+pub(crate) fn sample_log_standard_gamma(alpha: f64, rng: &mut SoRng) -> f64 {
+    if alpha < 1.0 {
+        let g = sample_standard_gamma(alpha + 1.0, rng);
+        let u = next_open_unit(rng);
+        g.ln() + u.ln() / alpha
+    } else {
+        sample_standard_gamma(alpha, rng).ln()
+    }
+}
+
+/// Draw $X \sim \text{Beta}(\alpha, \beta)$ stably across all $\alpha, \beta > 0$.
+pub(crate) fn sample_standard_beta(alpha: f64, beta: f64, rng: &mut SoRng) -> f64 {
+    if alpha >= 0.1 && beta >= 0.1 {
+        let g1 = sample_standard_gamma(alpha, rng);
+        let g2 = sample_standard_gamma(beta, rng);
+        let sum = g1 + g2;
+        if sum > 0.0 && sum.is_finite() {
+            return g1 / sum;
+        }
+    }
+    let lg1 = sample_log_standard_gamma(alpha, rng);
+    let lg2 = sample_log_standard_gamma(beta, rng);
+    expit(lg1 - lg2)
+}
+
+/// Compute `(skewness, excess_kurtosis)` from the first four raw moments.
+fn raw_moments_to_skew_ekurt(m1: f64, m2: f64, m3: f64, m4: f64) -> (f64, f64) {
+    let var = (m2 - m1 * m1).max(0.0);
+    let mu3 = m3 - 3.0 * m1 * m2 + 2.0 * m1 * m1 * m1;
+    let mu4 = m4 - 4.0 * m1 * m3 + 6.0 * m1 * m1 * m2 - 3.0 * m1.powi(4);
+    let skew = mu3 / var.powf(1.5);
+    let ekurt = mu4 / (var * var) - 3.0;
+    (skew, ekurt)
+}
+
+/// Safeguarded bracketed Newton-bisection solver for $F(x) = p$ with $F$ increasing.
+fn invert_cdf_bracketed<F, D>(
+    cdf_fn: F,
+    pdf_fn: D,
+    p: f64,
+    init: f64,
+    lo_bound: f64,
+    hi_bound: f64,
+) -> f64
+where
+    F: Fn(f64) -> f64,
+    D: Fn(f64) -> f64,
+{
+    if p.is_nan() || !(0.0..=1.0).contains(&p) {
+        return f64::NAN;
+    }
+    if p == 0.0 {
+        return lo_bound;
+    }
+    if p == 1.0 {
+        return hi_bound;
+    }
+
+    let mut x = init.clamp(
+        if lo_bound.is_finite() {
+            lo_bound
+        } else {
+            -1e100
+        },
+        if hi_bound.is_finite() {
+            hi_bound
+        } else {
+            1e100
+        },
+    );
+    if lo_bound.is_finite() && x <= lo_bound {
+        x = if hi_bound.is_finite() {
+            0.5 * (lo_bound + hi_bound)
+        } else {
+            lo_bound + 1.0
+        };
+    }
+    if hi_bound.is_finite() && x >= hi_bound {
+        x = if lo_bound.is_finite() {
+            0.5 * (lo_bound + hi_bound)
+        } else {
+            hi_bound - 1.0
+        };
+    }
+
+    let mut lo = x;
+    let mut hi = x;
+    let mut step = x.abs().max(1.0);
+    if cdf_fn(x) < p {
+        for _ in 0..200 {
+            let next = if hi_bound.is_finite() {
+                (hi + step).min(hi_bound)
+            } else {
+                hi + step
+            };
+            hi = next;
+            if cdf_fn(hi) >= p || (hi_bound.is_finite() && hi == hi_bound) {
+                break;
+            }
+            lo = hi;
+            step *= 2.0;
+        }
+    } else {
+        for _ in 0..200 {
+            let next = if lo_bound.is_finite() {
+                (lo - step).max(lo_bound)
+            } else {
+                lo - step
+            };
+            lo = next;
+            if cdf_fn(lo) <= p || (lo_bound.is_finite() && lo == lo_bound) {
+                break;
+            }
+            hi = lo;
+            step *= 2.0;
+        }
+    }
+
+    x = 0.5 * (lo + hi);
+    for _ in 0..100 {
+        let fx = cdf_fn(x) - p;
+        if fx.abs() <= 1e-14 * p.max(1e-300) {
+            return x;
+        }
+        if fx < 0.0 {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        if (hi - lo) <= 1e-14 * x.abs().max(1.0) {
+            return 0.5 * (lo + hi);
+        }
+        let df = pdf_fn(x);
+        let cand = if df > 0.0 && df.is_finite() {
+            x - fx / df
+        } else {
+            f64::NAN
+        };
+        if cand.is_finite() && cand > lo && cand < hi {
+            x = cand;
+        } else {
+            x = 0.5 * (lo + hi);
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Safeguarded bracketed Newton-bisection solver for $\bar{F}(x) = q$ with $\bar{F}$ decreasing.
+fn invert_sf_bracketed<F, D>(
+    sf_fn: F,
+    pdf_fn: D,
+    q: f64,
+    init: f64,
+    lo_bound: f64,
+    hi_bound: f64,
+) -> f64
+where
+    F: Fn(f64) -> f64,
+    D: Fn(f64) -> f64,
+{
+    if q.is_nan() || !(0.0..=1.0).contains(&q) {
+        return f64::NAN;
+    }
+    if q == 0.0 {
+        return hi_bound;
+    }
+    if q == 1.0 {
+        return lo_bound;
+    }
+
+    let mut x = init.clamp(
+        if lo_bound.is_finite() {
+            lo_bound
+        } else {
+            -1e100
+        },
+        if hi_bound.is_finite() {
+            hi_bound
+        } else {
+            1e100
+        },
+    );
+    if lo_bound.is_finite() && x <= lo_bound {
+        x = if hi_bound.is_finite() {
+            0.5 * (lo_bound + hi_bound)
+        } else {
+            lo_bound + 1.0
+        };
+    }
+    if hi_bound.is_finite() && x >= hi_bound {
+        x = if lo_bound.is_finite() {
+            0.5 * (lo_bound + hi_bound)
+        } else {
+            hi_bound - 1.0
+        };
+    }
+
+    let mut lo = x;
+    let mut hi = x;
+    let mut step = x.abs().max(1.0);
+    if sf_fn(x) > q {
+        for _ in 0..200 {
+            let next = if hi_bound.is_finite() {
+                (hi + step).min(hi_bound)
+            } else {
+                hi + step
+            };
+            hi = next;
+            if sf_fn(hi) <= q || (hi_bound.is_finite() && hi == hi_bound) {
+                break;
+            }
+            lo = hi;
+            step *= 2.0;
+        }
+    } else {
+        for _ in 0..200 {
+            let next = if lo_bound.is_finite() {
+                (lo - step).max(lo_bound)
+            } else {
+                lo - step
+            };
+            lo = next;
+            if sf_fn(lo) >= q || (lo_bound.is_finite() && lo == lo_bound) {
+                break;
+            }
+            hi = lo;
+            step *= 2.0;
+        }
+    }
+
+    x = 0.5 * (lo + hi);
+    for _ in 0..100 {
+        let fx = sf_fn(x) - q;
+        if fx.abs() <= 1e-14 * q.max(1e-300) {
+            return x;
+        }
+        if fx > 0.0 {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        if (hi - lo) <= 1e-14 * x.abs().max(1.0) {
+            return 0.5 * (lo + hi);
+        }
+        let df = pdf_fn(x);
+        let cand = if df > 0.0 && df.is_finite() {
+            x + fx / df
+        } else {
+            f64::NAN
+        };
+        if cand.is_finite() && cand > lo && cand < hi {
+            x = cand;
+        } else {
+            x = 0.5 * (lo + hi);
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Cancellation-free $\ln\bigl(\Phi(b) - \Phi(a)\bigr)$ for $-\infty \le a < b \le +\infty$.
+fn log_normal_interval_mass(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY && b == f64::INFINITY {
+        return 0.0;
+    }
+    if a == f64::NEG_INFINITY {
+        return log_ndtr(b);
+    }
+    if b == f64::INFINITY {
+        return log_norm_sf(a);
+    }
+    if a >= 0.0 {
+        return logsubexp(log_norm_sf(a), log_norm_sf(b));
+    }
+    if b <= 0.0 {
+        return logsubexp(log_ndtr(b), log_ndtr(a));
+    }
+    // a < 0 < b: sum of tails is < 1; avoid cancellation both near 0 and near 1.
+    let tails = norm_cdf(a) + norm_sf(b);
+    if tails < 0.5 {
+        (-tails).ln_1p()
+    } else {
+        let mass = 0.5 * (erf(b * FRAC_1_SQRT_2) + erf(-a * FRAC_1_SQRT_2));
+        mass.ln()
+    }
+}
+
+/// Standard Student-$t$ PPF for $p \in (0, 1)$ without center or tail cancellation.
+fn standard_student_t_ppf(df: f64, p: f64) -> f64 {
+    if p.is_nan() || !(0.0..=1.0).contains(&p) {
+        return f64::NAN;
+    }
+    if p == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p == 1.0 {
+        return f64::INFINITY;
+    }
+    if p == 0.5 {
+        return 0.0;
+    }
+    if p > 0.5 {
+        return -standard_student_t_ppf(df, 1.0 - p);
+    }
+    if p < 0.25 {
+        let z = betaincinv(0.5 * df, 0.5, 2.0 * p);
+        -(df * (1.0 - z) / z).sqrt()
+    } else {
+        let w = betaincinv(0.5, 0.5 * df, 1.0 - 2.0 * p);
+        -(df * w / (1.0 - w)).sqrt()
+    }
+}
+
+/// Exact standard Student-$t$ CDF and SF for $t \in \mathbb{R}$.
+fn standard_student_t_cdf(df: f64, t: f64) -> f64 {
+    if t.is_nan() {
+        return f64::NAN;
+    }
+    if t == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if t == f64::INFINITY {
+        return 1.0;
+    }
+    let t2 = t * t;
+    let z = df / (df + t2);
+    if t < 0.0 {
+        0.5 * betainc(0.5 * df, 0.5, z)
+    } else if t2 < df {
+        0.5 + 0.5 * betainc(0.5, 0.5 * df, t2 / (df + t2))
+    } else {
+        1.0 - 0.5 * betainc(0.5 * df, 0.5, z)
+    }
+}
+
+fn standard_student_t_sf(df: f64, t: f64) -> f64 {
+    standard_student_t_cdf(df, -t)
+}
+
+/// Evaluate numerical differential entropy $-\int f(x) \ln f(x)\,dx$ over the full
+/// distribution support via quantile-knot splitting and scale-adapted semi-infinite
+/// Gauss-Kronrod quadrature.
+fn numeric_entropy<D: ContinuousDist>(dist: &D) -> f64 {
+    let (lo, hi) = dist.support();
+    let integrand = |x: f64| -> f64 {
+        let lp = dist.log_pdf(x);
+        if !lp.is_finite() || lp < -740.0 {
+            0.0
+        } else {
+            -lp.exp() * lp
+        }
+    };
+
+    let mut knots = Vec::with_capacity(9);
+    knots.push(lo);
+    let candidates = [
+        dist.ppf(1e-6),
+        dist.ppf(1e-3),
+        dist.ppf(0.1),
+        dist.ppf(0.5),
+        dist.isf(0.1),
+        dist.isf(1e-3),
+        dist.isf(1e-6),
+    ];
+    for q in candidates {
+        if q.is_finite() && q < hi && knots.last().is_some_and(|&prev| q > prev) {
+            knots.push(q);
+        }
+    }
+    if knots.last().is_some_and(|&prev| hi > prev) {
+        knots.push(hi);
+    }
+
+    let mut total = 0.0;
+    for (idx, w) in knots.windows(2).enumerate() {
+        let a = w[0];
+        let b = w[1];
+        let val = if !a.is_finite() && b.is_finite() {
+            let raw_s = knots
+                .get(idx + 2)
+                .copied()
+                .filter(|v| v.is_finite())
+                .map_or(1.0, |next| (next - b).abs());
+            let s = if raw_s > 0.0 && raw_s.is_finite() {
+                raw_s
+            } else {
+                1.0
+            };
+            quad_adaptive(
+                |u| s * integrand(b - s * u),
+                0.0,
+                f64::INFINITY,
+                1e-13,
+                1e-12,
+                192,
+            )
+            .0
+        } else if a.is_finite() && !b.is_finite() {
+            let raw_s = idx
+                .checked_sub(1)
+                .and_then(|p| knots.get(p).copied())
+                .filter(|v| v.is_finite())
+                .map_or(1.0, |prev| (a - prev).abs());
+            let s = if raw_s > 0.0 && raw_s.is_finite() {
+                raw_s
+            } else {
+                1.0
+            };
+            quad_adaptive(
+                |u| s * integrand(a + s * u),
+                0.0,
+                f64::INFINITY,
+                1e-13,
+                1e-12,
+                192,
+            )
+            .0
+        } else {
+            quad_adaptive(integrand, a, b, 1e-13, 1e-12, 192).0
+        };
+        total += val;
+    }
+    total
+}
+
+// =============================================================================
+// 1. Core & Location-Scale Distributions
+// =============================================================================
+
+/// Normal (Gaussian) distribution $\mathcal{N}(\mu, \sigma^2)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Normal {
+    mu: f64,
+    sigma: f64,
+}
+
+impl Normal {
+    /// Construct $\mathcal{N}(\mu, \sigma^2)$ with finite `mu` and strictly positive `sigma`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(mu: f64, sigma: f64) -> SoResult<Self> {
+        validate_finite_scalar("mu", mu)?;
+        validate_positive("sigma", sigma)?;
+        Ok(Self { mu, sigma })
+    }
+
+    /// Standard normal distribution $\mathcal{N}(0, 1)$.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            mu: 0.0,
+            sigma: 1.0,
+        }
+    }
+
+    /// Mean parameter $\mu$.
+    #[must_use]
+    pub const fn mu(&self) -> f64 {
+        self.mu
+    }
+
+    /// Standard deviation parameter $\sigma > 0$.
+    #[must_use]
+    pub const fn sigma(&self) -> f64 {
+        self.sigma
+    }
+}
+
+impl ContinuousDist for Normal {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.mu) / self.sigma;
+        -0.5 * z * z - self.sigma.ln() - HALF_LN_2PI
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        norm_cdf((x - self.mu) / self.sigma)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        norm_sf((x - self.mu) / self.sigma)
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        log_ndtr((x - self.mu) / self.sigma)
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        log_norm_sf((x - self.mu) / self.sigma)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        let z = norm_ppf(p);
+        if z.is_finite() {
+            self.mu + self.sigma * z
+        } else {
+            z
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        let z = norm_isf(q);
+        if z.is_finite() {
+            self.mu + self.sigma * z
+        } else {
+            z
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.mu)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.sigma * self.sigma)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        0.5 + HALF_LN_2PI + self.sigma.ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.mu + self.sigma * rng.standard_normal()
+    }
+}
+
+/// Log-Normal distribution: $\ln X \sim \mathcal{N}(\mu, \sigma^2)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LogNormal {
+    mu: f64,
+    sigma: f64,
+}
+
+impl LogNormal {
+    /// Construct $\text{LogNormal}(\mu, \sigma)$ with finite `mu` and `sigma > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(mu: f64, sigma: f64) -> SoResult<Self> {
+        validate_finite_scalar("mu", mu)?;
+        validate_positive("sigma", sigma)?;
+        Ok(Self { mu, sigma })
+    }
+
+    /// Log-scale location $\mu$.
+    #[must_use]
+    pub const fn mu(&self) -> f64 {
+        self.mu
+    }
+
+    /// Log-scale standard deviation $\sigma > 0$.
+    #[must_use]
+    pub const fn sigma(&self) -> f64 {
+        self.sigma
+    }
+}
+
+impl ContinuousDist for LogNormal {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let lx = x.ln();
+        let z = (lx - self.mu) / self.sigma;
+        -lx - self.sigma.ln() - HALF_LN_2PI - 0.5 * z * z
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        norm_cdf((x.ln() - self.mu) / self.sigma)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        norm_sf((x.ln() - self.mu) / self.sigma)
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        log_ndtr((x.ln() - self.mu) / self.sigma)
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        log_norm_sf((x.ln() - self.mu) / self.sigma)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        (self.mu + self.sigma * norm_ppf(p)).exp()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        (self.mu + self.sigma * norm_isf(q)).exp()
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some((self.mu + 0.5 * self.sigma * self.sigma).exp())
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let s2 = self.sigma * self.sigma;
+        Some(s2.exp_m1() * (2.0 * self.mu + s2).exp())
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let s2 = self.sigma * self.sigma;
+        Some((s2.exp() + 2.0) * s2.exp_m1().sqrt())
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let s2 = self.sigma * self.sigma;
+        Some((4.0 * s2).exp_m1() + 2.0 * (3.0 * s2).exp_m1() + 3.0 * (2.0 * s2).exp_m1())
+    }
+
+    fn entropy(&self) -> f64 {
+        self.mu + 0.5 + HALF_LN_2PI + self.sigma.ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        (self.mu + self.sigma * rng.standard_normal()).exp()
+    }
+}
+
+/// Half-Normal distribution $|Z|$ for $Z \sim \mathcal{N}(0, \sigma^2)$ on $[0, \infty)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HalfNormal {
+    sigma: f64,
+}
+
+impl HalfNormal {
+    /// Construct $\text{HalfNormal}(\sigma)$ with `sigma > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid `sigma`.
+    pub fn new(sigma: f64) -> SoResult<Self> {
+        validate_positive("sigma", sigma)?;
+        Ok(Self { sigma })
+    }
+
+    /// Scale parameter $\sigma > 0$.
+    #[must_use]
+    pub const fn sigma(&self) -> f64 {
+        self.sigma
+    }
+}
+
+impl ContinuousDist for HalfNormal {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = x / self.sigma;
+        LN_2 - self.sigma.ln() - HALF_LN_2PI - 0.5 * z * z
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        erf(x / (self.sigma * SQRT_2))
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        erfc(x / (self.sigma * SQRT_2))
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        LN_2 + log_norm_sf(x / self.sigma)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.sigma * SQRT_2 * erfinv(p)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.sigma * SQRT_2 * erfcinv(q)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.sigma * FRAC_2_PI.sqrt())
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.sigma * self.sigma * (1.0 - FRAC_2_PI))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(SQRT_2 * (4.0 - PI) / (PI - 2.0).powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let pm2 = PI - 2.0;
+        Some(8.0 * (PI - 3.0) / (pm2 * pm2))
+    }
+
+    fn entropy(&self) -> f64 {
+        0.5 * (0.5 * PI * E).ln() + self.sigma.ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.sigma * rng.standard_normal().abs()
+    }
+}
+
+/// Truncated Normal distribution $\mathcal{N}(\mu, \sigma^2)$ restricted to $[\text{low}, \text{high}]$.
+///
+/// Supports one-sided (`low = -inf` or `high = +inf`) and two-sided truncation, with
+/// log-space normalization via [`so_special::logsubexp`] to avoid cancellation in far tails.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TruncatedNormal {
+    mu: f64,
+    sigma: f64,
+    low: f64,
+    high: f64,
+}
+
+impl TruncatedNormal {
+    /// Construct a truncated normal distribution on `[low, high]`.
+    ///
+    /// `low` may be `f64::NEG_INFINITY` and `high` may be `f64::INFINITY`, provided `low < high`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(mu: f64, sigma: f64, low: f64, high: f64) -> SoResult<Self> {
+        validate_finite_scalar("mu", mu)?;
+        validate_positive("sigma", sigma)?;
+        if low.is_nan() || low == f64::INFINITY {
+            return Err(SoError::InvalidInput(format!(
+                "TruncatedNormal `low` must be finite or -inf, got {low}"
+            )));
+        }
+        if high.is_nan() || high == f64::NEG_INFINITY {
+            return Err(SoError::InvalidInput(format!(
+                "TruncatedNormal `high` must be finite or +inf, got {high}"
+            )));
+        }
+        if low >= high {
+            return Err(SoError::InvalidInput(format!(
+                "TruncatedNormal requires low < high, got [{low}, {high}]"
+            )));
+        }
+        Ok(Self {
+            mu,
+            sigma,
+            low,
+            high,
+        })
+    }
+
+    /// Underlying normal mean $\mu$.
+    #[must_use]
+    pub const fn mu(&self) -> f64 {
+        self.mu
+    }
+
+    /// Underlying normal scale $\sigma > 0$.
+    #[must_use]
+    pub const fn sigma(&self) -> f64 {
+        self.sigma
+    }
+
+    /// Lower truncation bound.
+    #[must_use]
+    pub const fn low(&self) -> f64 {
+        self.low
+    }
+
+    /// Upper truncation bound.
+    #[must_use]
+    pub const fn high(&self) -> f64 {
+        self.high
+    }
+
+    #[inline]
+    fn std_bounds(&self) -> (f64, f64) {
+        let a = if self.low.is_infinite() {
+            f64::NEG_INFINITY
+        } else {
+            (self.low - self.mu) / self.sigma
+        };
+        let b = if self.high.is_infinite() {
+            f64::INFINITY
+        } else {
+            (self.high - self.mu) / self.sigma
+        };
+        (a, b)
+    }
+
+    #[inline]
+    fn boundary_ratios(&self) -> (f64, f64, f64, f64, f64) {
+        let (a, b) = self.std_bounds();
+        let log_z = log_normal_interval_mass(a, b);
+        let alpha = if a.is_finite() {
+            (-0.5 * a * a - HALF_LN_2PI - log_z).exp()
+        } else {
+            0.0
+        };
+        let beta = if b.is_finite() {
+            (-0.5 * b * b - HALF_LN_2PI - log_z).exp()
+        } else {
+            0.0
+        };
+        (a, b, log_z, alpha, beta)
+    }
+}
+
+impl ContinuousDist for TruncatedNormal {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if !(self.low..=self.high).contains(&x) || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let (a, b) = self.std_bounds();
+        let log_z = log_normal_interval_mass(a, b);
+        let z = (x - self.mu) / self.sigma;
+        -0.5 * z * z - HALF_LN_2PI - self.sigma.ln() - log_z
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.low {
+            return 0.0;
+        }
+        if x >= self.high {
+            return 1.0;
+        }
+        self.log_cdf(x).exp().clamp(0.0, 1.0)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.low {
+            return 1.0;
+        }
+        if x >= self.high {
+            return 0.0;
+        }
+        self.log_sf(x).exp().clamp(0.0, 1.0)
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.low {
+            return f64::NEG_INFINITY;
+        }
+        if x >= self.high {
+            return 0.0;
+        }
+        let (a, b) = self.std_bounds();
+        let z = (x - self.mu) / self.sigma;
+        (log_normal_interval_mass(a, z) - log_normal_interval_mass(a, b)).min(0.0)
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.low {
+            return 0.0;
+        }
+        if x >= self.high {
+            return f64::NEG_INFINITY;
+        }
+        let (a, b) = self.std_bounds();
+        let z = (x - self.mu) / self.sigma;
+        (log_normal_interval_mass(z, b) - log_normal_interval_mass(a, b)).min(0.0)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return self.low;
+        }
+        if p == 1.0 {
+            return self.high;
+        }
+        let (a, b) = self.std_bounds();
+        let z = if a >= 0.0 {
+            let log_sf_a = log_norm_sf(a);
+            if log_sf_a > -650.0 {
+                let sf_a = norm_sf(a);
+                let sf_b = norm_sf(b);
+                let target_sf = (1.0 - p) * sf_a + p * sf_b;
+                norm_isf(target_sf)
+            } else {
+                let init = if b.is_finite() {
+                    0.5 * (a + b)
+                } else {
+                    a + 1.0
+                };
+                return invert_cdf_bracketed(
+                    |xv| self.cdf(xv),
+                    |xv| self.pdf(xv),
+                    p,
+                    self.mu + self.sigma * init,
+                    self.low,
+                    self.high,
+                );
+            }
+        } else if b <= 0.0 {
+            let log_cdf_b = log_ndtr(b);
+            if log_cdf_b > -650.0 {
+                let cdf_a = norm_cdf(a);
+                let cdf_b = norm_cdf(b);
+                let target_cdf = (1.0 - p) * cdf_a + p * cdf_b;
+                norm_ppf(target_cdf)
+            } else {
+                let init = if a.is_finite() {
+                    0.5 * (a + b)
+                } else {
+                    b - 1.0
+                };
+                return invert_cdf_bracketed(
+                    |xv| self.cdf(xv),
+                    |xv| self.pdf(xv),
+                    p,
+                    self.mu + self.sigma * init,
+                    self.low,
+                    self.high,
+                );
+            }
+        } else {
+            let z_mass = log_normal_interval_mass(a, b).exp();
+            if p <= 0.5 {
+                norm_ppf(norm_cdf(a) + p * z_mass)
+            } else {
+                norm_isf(norm_sf(b) + (1.0 - p) * z_mass)
+            }
+        };
+        (self.mu + self.sigma * z).clamp(self.low, self.high)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return self.high;
+        }
+        if q == 1.0 {
+            return self.low;
+        }
+        let (a, b) = self.std_bounds();
+        let z = if a >= 0.0 {
+            if log_norm_sf(a) > -650.0 {
+                let sf_a = norm_sf(a);
+                let sf_b = norm_sf(b);
+                norm_isf(q * sf_a + (1.0 - q) * sf_b)
+            } else {
+                let init = if b.is_finite() {
+                    0.5 * (a + b)
+                } else {
+                    a + 1.0
+                };
+                return invert_sf_bracketed(
+                    |xv| self.sf(xv),
+                    |xv| self.pdf(xv),
+                    q,
+                    self.mu + self.sigma * init,
+                    self.low,
+                    self.high,
+                );
+            }
+        } else if b <= 0.0 {
+            if log_ndtr(b) > -650.0 {
+                let cdf_a = norm_cdf(a);
+                let cdf_b = norm_cdf(b);
+                norm_ppf(q * cdf_a + (1.0 - q) * cdf_b)
+            } else {
+                let init = if a.is_finite() {
+                    0.5 * (a + b)
+                } else {
+                    b - 1.0
+                };
+                return invert_sf_bracketed(
+                    |xv| self.sf(xv),
+                    |xv| self.pdf(xv),
+                    q,
+                    self.mu + self.sigma * init,
+                    self.low,
+                    self.high,
+                );
+            }
+        } else {
+            let z_mass = log_normal_interval_mass(a, b).exp();
+            if q <= 0.5 {
+                norm_isf(norm_sf(b) + q * z_mass)
+            } else {
+                norm_ppf(norm_cdf(a) + (1.0 - q) * z_mass)
+            }
+        };
+        (self.mu + self.sigma * z).clamp(self.low, self.high)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        let (_, _, _, alpha, beta) = self.boundary_ratios();
+        Some(self.mu + self.sigma * (alpha - beta))
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let (a, b, _, alpha, beta) = self.boundary_ratios();
+        let a_term = if a.is_finite() { a * alpha } else { 0.0 };
+        let b_term = if b.is_finite() { b * beta } else { 0.0 };
+        let m1 = alpha - beta;
+        let v0 = (1.0 + a_term - b_term - m1 * m1).max(0.0);
+        Some(self.sigma * self.sigma * v0)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let (a, b, _, alpha, beta) = self.boundary_ratios();
+        let a_p = |p: i32| {
+            if a.is_finite() {
+                a.powi(p) * alpha
+            } else {
+                0.0
+            }
+        };
+        let b_p = |p: i32| if b.is_finite() { b.powi(p) * beta } else { 0.0 };
+        let m1 = alpha - beta;
+        let m2 = 1.0 + a_p(1) - b_p(1);
+        let m3 = 2.0 * m1 + a_p(2) - b_p(2);
+        let m4 = 3.0 * m2 + a_p(3) - b_p(3);
+        Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let (a, b, _, alpha, beta) = self.boundary_ratios();
+        let a_p = |p: i32| {
+            if a.is_finite() {
+                a.powi(p) * alpha
+            } else {
+                0.0
+            }
+        };
+        let b_p = |p: i32| if b.is_finite() { b.powi(p) * beta } else { 0.0 };
+        let m1 = alpha - beta;
+        let m2 = 1.0 + a_p(1) - b_p(1);
+        let m3 = 2.0 * m1 + a_p(2) - b_p(2);
+        let m4 = 3.0 * m2 + a_p(3) - b_p(3);
+        Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
+    }
+
+    fn entropy(&self) -> f64 {
+        let (a, b, log_z, alpha, beta) = self.boundary_ratios();
+        let a_term = if a.is_finite() { a * alpha } else { 0.0 };
+        let b_term = if b.is_finite() { b * beta } else { 0.0 };
+        0.5 + HALF_LN_2PI + self.sigma.ln() + log_z + 0.5 * (a_term - b_term)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (self.low, self.high)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let (a, b) = self.std_bounds();
+        // Fast direct normal rejection when acceptance probability > 0.25.
+        if a <= 0.0 && b >= 0.0 && log_normal_interval_mass(a, b) > -1.38 {
+            loop {
+                let z = rng.standard_normal();
+                if (a..=b).contains(&z) {
+                    return self.mu + self.sigma * z;
+                }
+            }
+        }
+        // Robert (1995) shifted-exponential rejection for extreme far one-sided tails.
+        if a > 35.0 && b == f64::INFINITY {
+            let lam = 0.5 * (a + (a * a + 4.0).sqrt());
+            loop {
+                let z = a + rng.standard_exponential() / lam;
+                let diff = z - lam;
+                if rng.next_f64() <= (-0.5 * diff * diff).exp() {
+                    return self.mu + self.sigma * z;
+                }
+            }
+        }
+        if b < -35.0 && a == f64::NEG_INFINITY {
+            let a_pos = -b;
+            let lam = 0.5 * (a_pos + (a_pos * a_pos + 4.0).sqrt());
+            loop {
+                let z = a_pos + rng.standard_exponential() / lam;
+                let diff = z - lam;
+                if rng.next_f64() <= (-0.5 * diff * diff).exp() {
+                    return self.mu - self.sigma * z;
+                }
+            }
+        }
+        self.ppf(next_open_unit(rng))
+    }
+}
+
+/// Student's $t$ distribution with degrees of freedom $\nu > 0$, location $\mu$, and scale $s > 0$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StudentT {
+    df: f64,
+    loc: f64,
+    scale: f64,
+}
+
+impl StudentT {
+    /// Construct a standard Student-$t$ distribution ($\mu = 0, s = 1$) with `df > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] if `df <= 0`.
+    pub fn new(df: f64) -> SoResult<Self> {
+        Self::with_loc_scale(df, 0.0, 1.0)
+    }
+
+    /// Construct a location-scale Student-$t$ distribution with `df > 0`, finite `loc`, `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn with_loc_scale(df: f64, loc: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("df", df)?;
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { df, loc, scale })
+    }
+
+    /// Degrees of freedom $\nu > 0$.
+    #[must_use]
+    pub const fn df(&self) -> f64 {
+        self.df
+    }
+
+    /// Location parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $s > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for StudentT {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let t = (x - self.loc) / self.scale;
+        let nu = self.df;
+        lgamma(0.5 * (nu + 1.0))
+            - lgamma(0.5 * nu)
+            - 0.5 * (nu * PI).ln()
+            - self.scale.ln()
+            - 0.5 * (nu + 1.0) * (t * t / nu).ln_1p()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        standard_student_t_cdf(self.df, (x - self.loc) / self.scale)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        standard_student_t_sf(self.df, (x - self.loc) / self.scale)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        let t = standard_student_t_ppf(self.df, p);
+        if t.is_finite() {
+            self.loc + self.scale * t
+        } else {
+            t
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        let t = -standard_student_t_ppf(self.df, q);
+        if t.is_finite() {
+            self.loc + self.scale * t
+        } else {
+            t
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.df > 1.0 { Some(self.loc) } else { None }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.df > 2.0 {
+            Some(self.scale * self.scale * self.df / (self.df - 2.0))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.df > 3.0 { Some(0.0) } else { None }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.df > 4.0 {
+            Some(6.0 / (self.df - 4.0))
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        let nu = self.df;
+        self.scale.ln()
+            + 0.5 * (nu + 1.0) * (digamma(0.5 * (nu + 1.0)) - digamma(0.5 * nu))
+            + 0.5 * nu.ln()
+            + lbeta(0.5 * nu, 0.5)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let z = rng.standard_normal();
+        let v = 2.0 * sample_standard_gamma(0.5 * self.df, rng);
+        self.loc + self.scale * z / (v / self.df).sqrt()
+    }
+}
+
+/// Noncentral Student's $t$ distribution with degrees of freedom $\nu > 0$ and
+/// noncentrality parameter $\delta \in \mathbb{R}$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoncentralT {
+    df: f64,
+    nc: f64,
+}
+
+impl NoncentralT {
+    /// Construct $\text{NoncentralT}(\nu, \delta)$ with `df > 0` and finite `nc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(df: f64, nc: f64) -> SoResult<Self> {
+        validate_positive("df", df)?;
+        validate_finite_scalar("nc", nc)?;
+        Ok(Self { df, nc })
+    }
+
+    /// Degrees of freedom $\nu > 0$.
+    #[must_use]
+    pub const fn df(&self) -> f64 {
+        self.df
+    }
+
+    /// Noncentrality parameter $\delta$.
+    #[must_use]
+    pub const fn nc(&self) -> f64 {
+        self.nc
+    }
+
+    #[inline]
+    fn c_nu(&self) -> f64 {
+        let nu = self.df;
+        if nu > 1e5 {
+            let inv = 1.0 / nu;
+            1.0 + inv * (0.75 + inv * (25.0 / 32.0 + inv * (105.0 / 128.0)))
+        } else {
+            (0.5 * (0.5 * nu).ln() + lgamma(0.5 * (nu - 1.0)) - lgamma(0.5 * nu)).exp()
+        }
+    }
+}
+
+impl ContinuousDist for NoncentralT {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let nu = self.df;
+        let nc = self.nc;
+        if nc == 0.0 {
+            return lgamma(0.5 * (nu + 1.0))
+                - lgamma(0.5 * nu)
+                - 0.5 * (nu * PI).ln()
+                - 0.5 * (nu + 1.0) * (x * x / nu).ln_1p();
+        }
+        if x == 0.0 {
+            return lgamma(0.5 * (nu + 1.0))
+                - lgamma(0.5 * nu)
+                - 0.5 * (nu * PI).ln()
+                - 0.5 * nc * nc;
+        }
+
+        // Exact strictly positive log-shifted integral representation:
+        // f(x) = [2^(1 - nu/2) / (sqrt(2*pi*nu) * Gamma(nu/2))] * a^(-(nu+1)/2)
+        //        * exp(-nc^2 * nu / (2*(nu + x^2))) * int_0^inf u^nu * exp(-0.5*(u - b)^2) du
+        let sqrt_nu = nu.sqrt();
+        let r = x.hypot(sqrt_nu);
+        let a_ln = if x.abs() > 1e7 * sqrt_nu {
+            2.0 * r.ln() - nu.ln()
+        } else {
+            (x * x / nu).ln_1p()
+        };
+        let b = (x / r) * nc;
+        let ratio_nu = sqrt_nu / r;
+        let u_star = 0.5 * (b + (b * b + 4.0 * nu).sqrt());
+        let peak_log = nu * u_star.ln() - 0.5 * (u_star - b) * (u_star - b);
+
+        let integrand = |u: f64| -> f64 {
+            if u <= 0.0 {
+                return 0.0;
+            }
+            let lv = nu * u.ln() - 0.5 * (u - b) * (u - b) - peak_log;
+            if lv < -745.0 { 0.0 } else { lv.exp() }
+        };
+
+        let lo = (u_star - 12.0).max(0.0);
+        let hi = u_star + 12.0;
+        let integral = if u_star > lo && u_star < hi {
+            let (i1, _) = quad_adaptive(integrand, lo, u_star, 0.0, 1e-13, 64);
+            let (i2, _) = quad_adaptive(integrand, u_star, hi, 0.0, 1e-13, 64);
+            i1 + i2
+        } else {
+            quad_adaptive(integrand, lo, hi, 0.0, 1e-13, 96).0
+        };
+
+        let pre = (1.0 - 0.5 * nu) * LN_2
+            - HALF_LN_2PI
+            - 0.5 * nu.ln()
+            - lgamma(0.5 * nu)
+            - 0.5 * (nu + 1.0) * a_ln
+            - 0.5 * nc * nc * ratio_nu * ratio_nu;
+        pre + peak_log + integral.ln()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        nct_cdf(x, self.df, self.nc)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        // Exact symmetry P(T_{nu, nc} > x) = P(T_{nu, -nc} <= -x) avoids upper-tail cancellation.
+        nct_cdf(-x, self.df, -self.nc)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if self.nc == 0.0 {
+            return standard_student_t_ppf(self.df, p);
+        }
+        let init = self.nc + norm_ppf(p.clamp(1e-15, 1.0 - 1e-15));
+        invert_cdf_bracketed(
+            |x| self.cdf(x),
+            |x| self.pdf(x),
+            p,
+            init,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if self.nc == 0.0 {
+            return -standard_student_t_ppf(self.df, q);
+        }
+        let init = self.nc + norm_isf(q.clamp(1e-15, 1.0 - 1e-15));
+        invert_sf_bracketed(
+            |x| self.sf(x),
+            |x| self.pdf(x),
+            q,
+            init,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        )
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.df > 1.0 {
+            Some(self.nc * self.c_nu())
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.df > 2.0 {
+            let m1 = self.nc * self.c_nu();
+            let m2 = self.df * (1.0 + self.nc * self.nc) / (self.df - 2.0);
+            Some((m2 - m1 * m1).max(0.0))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.df > 3.0 {
+            let nu = self.df;
+            let nc = self.nc;
+            let m1 = nc * self.c_nu();
+            let m2 = nu * (1.0 + nc * nc) / (nu - 2.0);
+            let m3 = m1 * nu * (nc * nc + 3.0) / (nu - 3.0);
+            let var = (m2 - m1 * m1).max(0.0);
+            let mu3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3);
+            Some(mu3 / var.powf(1.5))
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.df > 4.0 {
+            let nu = self.df;
+            let nc = self.nc;
+            let nc2 = nc * nc;
+            let m1 = nc * self.c_nu();
+            let m2 = nu * (1.0 + nc2) / (nu - 2.0);
+            let m3 = m1 * nu * (nc2 + 3.0) / (nu - 3.0);
+            let m4 = nu * nu * (3.0 + 6.0 * nc2 + nc2 * nc2) / ((nu - 2.0) * (nu - 4.0));
+            Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        if self.nc == 0.0 {
+            let nu = self.df;
+            return 0.5 * (nu + 1.0) * (digamma(0.5 * (nu + 1.0)) - digamma(0.5 * nu))
+                + 0.5 * nu.ln()
+                + lbeta(0.5 * nu, 0.5);
+        }
+        numeric_entropy(self)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let z = rng.standard_normal() + self.nc;
+        let v = 2.0 * sample_standard_gamma(0.5 * self.df, rng);
+        z / (v / self.df).sqrt()
+    }
+}
+
+/// Cauchy (Lorentz) distribution with location $x_0$ and scale $\gamma > 0$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Cauchy {
+    loc: f64,
+    scale: f64,
+}
+
+impl Cauchy {
+    /// Construct $\text{Cauchy}(\text{loc}, \text{scale})$ with finite `loc` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { loc, scale })
+    }
+
+    /// Standard Cauchy distribution $\text{Cauchy}(0, 1)$.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            loc: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    /// Location parameter $x_0$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $\gamma > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for Cauchy {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        -PI.ln() - self.scale.ln() - (z * z).ln_1p()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 0.0;
+        }
+        if x == f64::INFINITY {
+            return 1.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        if z < -1.0 {
+            (-1.0 / z).atan() / PI
+        } else if z > 1.0 {
+            1.0 - (1.0 / z).atan() / PI
+        } else {
+            0.5 + z.atan() / PI
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 1.0;
+        }
+        if x == f64::INFINITY {
+            return 0.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        if z > 1.0 {
+            (1.0 / z).atan() / PI
+        } else if z < -1.0 {
+            1.0 - (-1.0 / z).atan() / PI
+        } else {
+            0.5 - z.atan() / PI
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        if p == 0.5 {
+            return self.loc;
+        }
+        if p < 0.5 {
+            self.loc - self.scale / (PI * p).tan()
+        } else {
+            self.loc + self.scale / (PI * (1.0 - p)).tan()
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        if q == 0.5 {
+            return self.loc;
+        }
+        if q < 0.5 {
+            self.loc + self.scale / (PI * q).tan()
+        } else {
+            self.loc - self.scale / (PI * (1.0 - q)).tan()
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        None
+    }
+
+    fn variance(&self) -> Option<f64> {
+        None
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        None
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        None
+    }
+
+    fn entropy(&self) -> f64 {
+        (4.0 * PI * self.scale).ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let u = next_open_unit(rng);
+        self.loc + self.scale * (PI * (u - 0.5)).tan()
+    }
+}
+
+/// Laplace (double exponential) distribution with location $\mu$ and scale $b > 0$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Laplace {
+    loc: f64,
+    scale: f64,
+}
+
+impl Laplace {
+    /// Construct $\text{Laplace}(\mu, b)$ with finite `loc` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { loc, scale })
+    }
+
+    /// Location parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $b > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for Laplace {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        -(2.0 * self.scale).ln() - (x - self.loc).abs() / self.scale
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let z = (x - self.loc) / self.scale;
+        if z <= 0.0 {
+            0.5 * z.exp()
+        } else {
+            0.5 - 0.5 * (-z).exp_m1()
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let z = (x - self.loc) / self.scale;
+        if z >= 0.0 {
+            0.5 * (-z).exp()
+        } else {
+            0.5 - 0.5 * z.exp_m1()
+        }
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let z = (x - self.loc) / self.scale;
+        if z <= 0.0 {
+            z - LN_2
+        } else {
+            (-0.5 * (-z).exp()).ln_1p()
+        }
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let z = (x - self.loc) / self.scale;
+        if z >= 0.0 {
+            -z - LN_2
+        } else {
+            (-0.5 * z.exp()).ln_1p()
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        if p <= 0.5 {
+            self.loc + self.scale * (2.0 * p).ln()
+        } else {
+            self.loc - self.scale * (2.0 * (1.0 - p)).ln()
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        if q <= 0.5 {
+            self.loc - self.scale * (2.0 * q).ln()
+        } else {
+            self.loc + self.scale * (2.0 * (1.0 - q)).ln()
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.loc)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(2.0 * self.scale * self.scale)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(3.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        1.0 + (2.0 * self.scale).ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let e = rng.standard_exponential();
+        let sign = if rng.next_f64() < 0.5 { -1.0 } else { 1.0 };
+        self.loc + sign * self.scale * e
+    }
+}
+
+/// Logistic distribution with location $\mu$ and scale $s > 0$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Logistic {
+    loc: f64,
+    scale: f64,
+}
+
+impl Logistic {
+    /// Construct $\text{Logistic}(\mu, s)$ with finite `loc` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { loc, scale })
+    }
+
+    /// Location parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $s > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for Logistic {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        -self.scale.ln() - softplus(z) - softplus(-z)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        expit((x - self.loc) / self.scale)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        expit(-(x - self.loc) / self.scale)
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        -softplus(-(x - self.loc) / self.scale)
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        -softplus((x - self.loc) / self.scale)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        let z = logit(p);
+        if z.is_finite() {
+            self.loc + self.scale * z
+        } else {
+            z
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        let z = -logit(q);
+        if z.is_finite() {
+            self.loc + self.scale * z
+        } else {
+            z
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.loc)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.scale * self.scale * PI * PI / 3.0)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(1.2)
+    }
+
+    fn entropy(&self) -> f64 {
+        2.0 + self.scale.ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.loc + self.scale * logit(next_open_unit(rng))
+    }
+}
+
+/// Continuous Uniform distribution on $[\text{low}, \text{high}]$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Uniform {
+    low: f64,
+    high: f64,
+}
+
+impl Uniform {
+    /// Construct $\text{Uniform}(\text{low}, \text{high})$ with finite `low < high`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid bounds.
+    pub fn new(low: f64, high: f64) -> SoResult<Self> {
+        validate_finite_scalar("low", low)?;
+        validate_finite_scalar("high", high)?;
+        if low >= high {
+            return Err(SoError::InvalidInput(format!(
+                "Uniform requires low < high, got [{low}, {high}]"
+            )));
+        }
+        if !(high - low).is_finite() {
+            return Err(SoError::InvalidInput(format!(
+                "Uniform span (high - low) overflows f64 for [{low}, {high}]"
+            )));
+        }
+        Ok(Self { low, high })
+    }
+
+    /// Lower bound $a$.
+    #[must_use]
+    pub const fn low(&self) -> f64 {
+        self.low
+    }
+
+    /// Upper bound $b$.
+    #[must_use]
+    pub const fn high(&self) -> f64 {
+        self.high
+    }
+}
+
+impl ContinuousDist for Uniform {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if !(self.low..=self.high).contains(&x) {
+            f64::NEG_INFINITY
+        } else {
+            -(self.high - self.low).ln()
+        }
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.low {
+            0.0
+        } else if x >= self.high {
+            1.0
+        } else {
+            (x - self.low) / (self.high - self.low)
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.low {
+            1.0
+        } else if x >= self.high {
+            0.0
+        } else {
+            (self.high - x) / (self.high - self.low)
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        self.low + p * (self.high - self.low)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        self.high - q * (self.high - self.low)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(0.5 * (self.low + self.high))
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let span = self.high - self.low;
+        Some(span * span / 12.0)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(-1.2)
+    }
+
+    fn entropy(&self) -> f64 {
+        (self.high - self.low).ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (self.low, self.high)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.low + rng.next_f64() * (self.high - self.low)
+    }
+}
+
+// =============================================================================
+// 2. Gamma, Beta & Sampling Distributions
+// =============================================================================
+
+/// Exponential distribution with rate $\lambda > 0$ (density $\lambda e^{-\lambda x}$ on $[0, \infty)$).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Exponential {
+    rate: f64,
+}
+
+impl Exponential {
+    /// Construct $\text{Exponential}(\text{rate})$ with `rate > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid `rate`.
+    pub fn new(rate: f64) -> SoResult<Self> {
+        validate_positive("rate", rate)?;
+        Ok(Self { rate })
+    }
+
+    /// Construct from mean/scale $\theta = 1 / \lambda > 0$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid `scale`.
+    pub fn from_scale(scale: f64) -> SoResult<Self> {
+        validate_positive("scale", scale)?;
+        Self::new(1.0 / scale)
+    }
+
+    /// Rate parameter $\lambda > 0$.
+    #[must_use]
+    pub const fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Scale parameter $\theta = 1 / \lambda$.
+    #[must_use]
+    pub fn scale(&self) -> f64 {
+        1.0 / self.rate
+    }
+}
+
+impl ContinuousDist for Exponential {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        self.rate.ln() - self.rate * x
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        -(-self.rate * x).exp_m1()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        (-self.rate * x).exp()
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 { 0.0 } else { -self.rate * x }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        -(-p).ln_1p() / self.rate
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        -q.ln() / self.rate
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(1.0 / self.rate)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(1.0 / (self.rate * self.rate))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(2.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(6.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        1.0 - self.rate.ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        rng.standard_exponential() / self.rate
+    }
+}
+
+/// Gamma distribution parameterized by shape $\alpha > 0$ and rate $\beta > 0$:
+/// $f(x) = \frac{\beta^\alpha}{\Gamma(\alpha)} x^{\alpha - 1} e^{-\beta x}$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Gamma {
+    shape: f64,
+    rate: f64,
+}
+
+impl Gamma {
+    /// Construct $\text{Gamma}(\alpha, \beta)$ with shape `shape > 0` and rate `rate > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(shape: f64, rate: f64) -> SoResult<Self> {
+        validate_positive("shape", shape)?;
+        validate_positive("rate", rate)?;
+        Ok(Self { shape, rate })
+    }
+
+    /// Construct $\text{Gamma}$ from shape $\alpha > 0$ and scale $\theta = 1 / \beta > 0$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn from_shape_scale(shape: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("shape", shape)?;
+        validate_positive("scale", scale)?;
+        Self::new(shape, 1.0 / scale)
+    }
+
+    /// Shape parameter $\alpha > 0$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+
+    /// Rate parameter $\beta > 0$.
+    #[must_use]
+    pub const fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Scale parameter $\theta = 1 / \beta$.
+    #[must_use]
+    pub fn scale(&self) -> f64 {
+        1.0 / self.rate
+    }
+}
+
+impl ContinuousDist for Gamma {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if self.shape < 1.0 {
+                f64::INFINITY
+            } else if self.shape == 1.0 {
+                self.rate.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        self.shape * self.rate.ln() - lgamma(self.shape) + (self.shape - 1.0) * x.ln()
+            - self.rate * x
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        gammainc(self.shape, self.rate * x)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        gammaincc(self.shape, self.rate * x)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        gammaincinv(self.shape, p) / self.rate
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        gammainccinv(self.shape, q) / self.rate
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.shape / self.rate)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.shape / (self.rate * self.rate))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(2.0 / self.shape.sqrt())
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(6.0 / self.shape)
+    }
+
+    fn entropy(&self) -> f64 {
+        self.shape - self.rate.ln() + lgamma(self.shape) + (1.0 - self.shape) * digamma(self.shape)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        sample_standard_gamma(self.shape, rng) / self.rate
+    }
+}
+
+/// Inverse-Gamma distribution with shape $\alpha > 0$ and scale $\beta > 0$:
+/// $f(x) = \frac{\beta^\alpha}{\Gamma(\alpha)} x^{-\alpha - 1} e^{-\beta / x}$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InverseGamma {
+    shape: f64,
+    scale: f64,
+}
+
+impl InverseGamma {
+    /// Construct $\text{InverseGamma}(\alpha, \beta)$ with `shape > 0` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(shape: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("shape", shape)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { shape, scale })
+    }
+
+    /// Shape parameter $\alpha > 0$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+
+    /// Scale parameter $\beta > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for InverseGamma {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        self.shape * self.scale.ln()
+            - lgamma(self.shape)
+            - (self.shape + 1.0) * x.ln()
+            - self.scale / x
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        gammaincc(self.shape, self.scale / x)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        gammainc(self.shape, self.scale / x)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale / gammainccinv(self.shape, p)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.scale / gammaincinv(self.shape, q)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.shape > 1.0 {
+            Some(self.scale / (self.shape - 1.0))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.shape > 2.0 {
+            let am1 = self.shape - 1.0;
+            Some(self.scale * self.scale / (am1 * am1 * (self.shape - 2.0)))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.shape > 3.0 {
+            Some(4.0 * (self.shape - 2.0).sqrt() / (self.shape - 3.0))
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.shape > 4.0 {
+            Some(6.0 * (5.0 * self.shape - 11.0) / ((self.shape - 3.0) * (self.shape - 4.0)))
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        self.shape + self.scale.ln() + lgamma(self.shape) - (1.0 + self.shape) * digamma(self.shape)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.scale / sample_standard_gamma(self.shape, rng)
+    }
+}
+
+/// Central Chi-Squared distribution $\chi^2_k = \text{Gamma}(k/2, \text{rate}=1/2)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChiSquared {
+    df: f64,
+}
+
+impl ChiSquared {
+    /// Construct $\chi^2_k$ with `df > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] if `df <= 0`.
+    pub fn new(df: f64) -> SoResult<Self> {
+        validate_positive("df", df)?;
+        Ok(Self { df })
+    }
+
+    /// Degrees of freedom $k > 0$.
+    #[must_use]
+    pub const fn df(&self) -> f64 {
+        self.df
+    }
+}
+
+impl ContinuousDist for ChiSquared {
+    fn log_pdf(&self, x: f64) -> f64 {
+        let a = 0.5 * self.df;
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if a < 1.0 {
+                f64::INFINITY
+            } else if a == 1.0 {
+                -LN_2
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        -a * LN_2 - lgamma(a) + (a - 1.0) * x.ln() - 0.5 * x
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        gammainc(0.5 * self.df, 0.5 * x)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        gammaincc(0.5 * self.df, 0.5 * x)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        2.0 * gammaincinv(0.5 * self.df, p)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        2.0 * gammainccinv(0.5 * self.df, q)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.df)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(2.0 * self.df)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some((8.0 / self.df).sqrt())
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(12.0 / self.df)
+    }
+
+    fn entropy(&self) -> f64 {
+        let a = 0.5 * self.df;
+        a + LN_2 + lgamma(a) + (1.0 - a) * digamma(a)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        2.0 * sample_standard_gamma(0.5 * self.df, rng)
+    }
+}
+
+/// Noncentral Chi-Squared distribution $\chi'^2_k(\lambda)$ with `df > 0` and `nc >= 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoncentralChiSquared {
+    df: f64,
+    nc: f64,
+}
+
+impl NoncentralChiSquared {
+    /// Construct $\chi'^2_k(\lambda)$ with `df > 0` and `nc >= 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(df: f64, nc: f64) -> SoResult<Self> {
+        validate_positive("df", df)?;
+        validate_non_negative("nc", nc)?;
+        Ok(Self { df, nc })
+    }
+
+    /// Degrees of freedom $k > 0$.
+    #[must_use]
+    pub const fn df(&self) -> f64 {
+        self.df
+    }
+
+    /// Noncentrality parameter $\lambda \ge 0$.
+    #[must_use]
+    pub const fn nc(&self) -> f64 {
+        self.nc
+    }
+
+    /// Log-space mode-centered Poisson-Gamma mixture fallback for extreme small $z = \sqrt{\lambda x}$.
+    fn log_pdf_series(&self, x: f64) -> f64 {
+        let a = 0.5 * self.df;
+        let m = 0.5 * self.nc;
+        let y = 0.5 * x;
+        let j_star = (0.5 * (-a + (a * a + 4.0 * m * y).sqrt())).floor().max(0.0) as u64;
+        let ln_term = |j: u64| -> f64 {
+            let jf = j as f64;
+            let aj = a + jf;
+            (jf * m.ln() - m - lgamma(jf + 1.0)) + (aj - 1.0) * y.ln() - y - lgamma(aj) - LN_2
+        };
+        let peak = ln_term(j_star);
+        if !peak.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let mut sum = 1.0_f64;
+        let mut j = j_star;
+        while j > 0 {
+            j -= 1;
+            let t = (ln_term(j) - peak).exp();
+            sum += t;
+            if t <= f64::EPSILON * sum {
+                break;
+            }
+        }
+        for step in 1..50_000u64 {
+            let t = (ln_term(j_star + step) - peak).exp();
+            sum += t;
+            if t <= f64::EPSILON * sum {
+                break;
+            }
+        }
+        peak + sum.ln()
+    }
+}
+
+impl ContinuousDist for NoncentralChiSquared {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let a = 0.5 * self.df;
+        if self.nc == 0.0 {
+            if x == 0.0 {
+                return if a < 1.0 {
+                    f64::INFINITY
+                } else if a == 1.0 {
+                    -LN_2
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+            return -a * LN_2 - lgamma(a) + (a - 1.0) * x.ln() - 0.5 * x;
+        }
+        if x == 0.0 {
+            return if a < 1.0 {
+                f64::INFINITY
+            } else if a == 1.0 {
+                -LN_2 - 0.5 * self.nc
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let nu = a - 1.0;
+        let z = self.nc.sqrt() * x.sqrt();
+        let ive = bessel_ive(nu, z);
+        if ive > 0.0 && ive.is_finite() {
+            let diff = x.sqrt() - self.nc.sqrt();
+            -LN_2 - 0.5 * diff * diff + 0.5 * nu * (x.ln() - self.nc.ln()) + ive.ln()
+        } else {
+            self.log_pdf_series(x)
+        }
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        nchisq_cdf(x, self.df, self.nc)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        nchisq_sf(x, self.df, self.nc)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if self.nc == 0.0 {
+            return 2.0 * gammaincinv(0.5 * self.df, p);
+        }
+        let mean = self.df + self.nc;
+        let sd = (2.0 * (self.df + 2.0 * self.nc)).sqrt();
+        let init = (mean + sd * norm_ppf(p.clamp(1e-15, 1.0 - 1e-15))).max(1e-8);
+        invert_cdf_bracketed(
+            |x| self.cdf(x),
+            |x| self.pdf(x),
+            p,
+            init,
+            0.0,
+            f64::INFINITY,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if self.nc == 0.0 {
+            return 2.0 * gammainccinv(0.5 * self.df, q);
+        }
+        let mean = self.df + self.nc;
+        let sd = (2.0 * (self.df + 2.0 * self.nc)).sqrt();
+        let init = (mean + sd * norm_isf(q.clamp(1e-15, 1.0 - 1e-15))).max(1e-8);
+        invert_sf_bracketed(|x| self.sf(x), |x| self.pdf(x), q, init, 0.0, f64::INFINITY)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.df + self.nc)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(2.0 * (self.df + 2.0 * self.nc))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let denom = (self.df + 2.0 * self.nc).powf(1.5);
+        Some(2.0 * SQRT_2 * (self.df + 3.0 * self.nc) / denom)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let d = self.df + 2.0 * self.nc;
+        Some(12.0 * (self.df + 4.0 * self.nc) / (d * d))
+    }
+
+    fn entropy(&self) -> f64 {
+        if self.nc == 0.0 {
+            let a = 0.5 * self.df;
+            return a + LN_2 + lgamma(a) + (1.0 - a) * digamma(a);
+        }
+        numeric_entropy(self)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        if self.nc == 0.0 {
+            return 2.0 * sample_standard_gamma(0.5 * self.df, rng);
+        }
+        if self.df > 1.0 {
+            let z = rng.standard_normal() + self.nc.sqrt();
+            let w = 2.0 * sample_standard_gamma(0.5 * (self.df - 1.0), rng);
+            z * z + w
+        } else {
+            let j = crate::discrete::sample_poisson_rate(0.5 * self.nc, rng);
+            2.0 * sample_standard_gamma(0.5 * self.df + (j as f64), rng)
+        }
+    }
+}
+
+/// Central Fisher-Snedecor $F$ distribution with degrees of freedom $d_1 > 0, d_2 > 0$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FisherF {
+    df1: f64,
+    df2: f64,
+}
+
+impl FisherF {
+    /// Construct $F(d_1, d_2)$ with `df1 > 0` and `df2 > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(df1: f64, df2: f64) -> SoResult<Self> {
+        validate_positive("df1", df1)?;
+        validate_positive("df2", df2)?;
+        Ok(Self { df1, df2 })
+    }
+
+    /// Numerator degrees of freedom $d_1 > 0$.
+    #[must_use]
+    pub const fn df1(&self) -> f64 {
+        self.df1
+    }
+
+    /// Denominator degrees of freedom $d_2 > 0$.
+    #[must_use]
+    pub const fn df2(&self) -> f64 {
+        self.df2
+    }
+}
+
+impl ContinuousDist for FisherF {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if a < 1.0 {
+                f64::INFINITY
+            } else if a == 1.0 {
+                (self.df1 / self.df2).ln() - lbeta(a, b)
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let r = self.df1 / self.df2;
+        let rx = r * x;
+        let ln_1p_rx = if rx > 1e8 {
+            rx.ln() + (1.0 / rx).ln_1p()
+        } else {
+            rx.ln_1p()
+        };
+        a * r.ln() + (a - 1.0) * x.ln() - (a + b) * ln_1p_rx - lbeta(a, b)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        let y = (self.df1 * x) / (self.df1 * x + self.df2);
+        betainc(0.5 * self.df1, 0.5 * self.df2, y)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        let y = (self.df1 * x) / (self.df1 * x + self.df2);
+        betaincc(0.5 * self.df1, 0.5 * self.df2, y)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        if p <= 0.5 {
+            let u = betaincinv(a, b, p);
+            (self.df2 / self.df1) * (u / (1.0 - u))
+        } else {
+            let v = betaincinv(b, a, 1.0 - p);
+            (self.df2 / self.df1) * ((1.0 - v) / v)
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        if q <= 0.5 {
+            let v = betaincinv(b, a, q);
+            (self.df2 / self.df1) * ((1.0 - v) / v)
+        } else {
+            let u = betaincinv(a, b, 1.0 - q);
+            (self.df2 / self.df1) * (u / (1.0 - u))
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.df2 > 2.0 {
+            Some(self.df2 / (self.df2 - 2.0))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.df2 > 4.0 {
+            let d1 = self.df1;
+            let d2 = self.df2;
+            let d2m2 = d2 - 2.0;
+            Some(2.0 * d2 * d2 * (d1 + d2 - 2.0) / (d1 * d2m2 * d2m2 * (d2 - 4.0)))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.df2 > 6.0 {
+            let d1 = self.df1;
+            let d2 = self.df2;
+            Some(
+                (2.0 * d1 + d2 - 2.0) * (8.0 * (d2 - 4.0)).sqrt()
+                    / ((d2 - 6.0) * (d1 * (d1 + d2 - 2.0)).sqrt()),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.df2 > 8.0 {
+            let d1 = self.df1;
+            let d2 = self.df2;
+            let num =
+                d1 * (5.0 * d2 - 22.0) * (d1 + d2 - 2.0) + (d2 - 4.0) * (d2 - 2.0) * (d2 - 2.0);
+            let den = d1 * (d2 - 6.0) * (d2 - 8.0) * (d1 + d2 - 2.0);
+            Some(12.0 * num / den)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        (self.df2 / self.df1).ln() + lbeta(a, b) + (1.0 - a) * digamma(a) - (1.0 + b) * digamma(b)
+            + (a + b) * digamma(a + b)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let g1 = sample_standard_gamma(0.5 * self.df1, rng);
+        let g2 = sample_standard_gamma(0.5 * self.df2, rng);
+        (g1 / self.df1) / (g2 / self.df2)
+    }
+}
+
+/// Noncentral $F$ distribution with `df1 > 0`, `df2 > 0`, and noncentrality `nc >= 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoncentralF {
+    df1: f64,
+    df2: f64,
+    nc: f64,
+}
+
+impl NoncentralF {
+    /// Construct noncentral $F(d_1, d_2, \lambda)$ with `df1 > 0`, `df2 > 0`, `nc >= 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(df1: f64, df2: f64, nc: f64) -> SoResult<Self> {
+        validate_positive("df1", df1)?;
+        validate_positive("df2", df2)?;
+        validate_non_negative("nc", nc)?;
+        Ok(Self { df1, df2, nc })
+    }
+
+    /// Numerator degrees of freedom $d_1 > 0$.
+    #[must_use]
+    pub const fn df1(&self) -> f64 {
+        self.df1
+    }
+
+    /// Denominator degrees of freedom $d_2 > 0$.
+    #[must_use]
+    pub const fn df2(&self) -> f64 {
+        self.df2
+    }
+
+    /// Noncentrality parameter $\lambda \ge 0$.
+    #[must_use]
+    pub const fn nc(&self) -> f64 {
+        self.nc
+    }
+
+    /// Saddlepoint-centered strictly positive Poisson-Beta upper-tail series for `sf(x)`.
+    fn sf_upper_series(&self, y: f64) -> f64 {
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        let m = 0.5 * self.nc;
+        let lin = a - m * y;
+        let quad_c = m * y * (a + b - 1.0).max(0.0);
+        let k_star = 0.5 * (-lin + (lin * lin + 4.0 * quad_c).sqrt());
+        let k0 = k_star.floor().max(0.0) as u64;
+        let ln_w = |k: u64| -> f64 {
+            let kf = k as f64;
+            kf * m.ln() - m - lgamma(kf + 1.0)
+        };
+        let mut total = ln_w(k0).exp() * betaincc(a + (k0 as f64), b, y);
+
+        let mut k = k0;
+        let mut prev = total;
+        while k > 0 {
+            k -= 1;
+            let term = ln_w(k).exp() * betaincc(a + (k as f64), b, y);
+            total += term;
+            if term <= f64::EPSILON * total && term <= prev && (k0 - k) >= 2 {
+                break;
+            }
+            prev = term;
+        }
+
+        let mut prev = total;
+        for step in 1..100_000u64 {
+            let kf = (k0 + step) as f64;
+            let w = ln_w(k0 + step).exp();
+            if w == 0.0 {
+                break;
+            }
+            let term = w * betaincc(a + kf, b, y);
+            total += term;
+            if term <= f64::EPSILON * total && term <= prev && step >= 2 {
+                break;
+            }
+            prev = term;
+        }
+
+        total.clamp(0.0, 1.0)
+    }
+}
+
+impl ContinuousDist for NoncentralF {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if self.nc == 0.0 {
+            return FisherF {
+                df1: self.df1,
+                df2: self.df2,
+            }
+            .log_pdf(x);
+        }
+        if x == 0.0 {
+            return if a < 1.0 {
+                f64::INFINITY
+            } else if a == 1.0 {
+                (self.df1 / self.df2).ln() - 0.5 * self.nc - lbeta(a, b)
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+
+        let m = 0.5 * self.nc;
+        let (y, ln_y, ln_om_y) = if x >= self.df2 / self.df1 {
+            let ratio = (self.df2 / self.df1) / x;
+            let l1p = ratio.ln_1p();
+            (
+                1.0 / (1.0 + ratio),
+                -l1p,
+                self.df2.ln() - self.df1.ln() - x.ln() - l1p,
+            )
+        } else {
+            let r = (self.df1 / self.df2) * x;
+            let l1p = r.ln_1p();
+            (
+                r / (1.0 + r),
+                self.df1.ln() - self.df2.ln() + x.ln() - l1p,
+                -l1p,
+            )
+        };
+        let ln_m = m.ln();
+
+        // Mode j* solving (j+1)(a+j) = m*y*(a+b+j)
+        let lin = a - m * y;
+        let j_star = (0.5 * (-lin + (lin * lin + 4.0 * m * y * (a + b)).sqrt()))
+            .floor()
+            .max(0.0) as u64;
+        let ln_term = |j: u64| -> f64 {
+            let jf = j as f64;
+            (self.df1 / self.df2).ln()
+                + (jf * ln_m - m - lgamma(jf + 1.0))
+                + (a + jf - 1.0) * ln_y
+                + (b + 1.0) * ln_om_y
+                - lbeta(a + jf, b)
+        };
+
+        let peak = ln_term(j_star);
+        if !peak.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let mut sum = 1.0_f64;
+        let mut ratio = 1.0_f64;
+        let mut j = j_star;
+        while j > 0 {
+            let jf = j as f64;
+            j -= 1;
+            ratio *= jf * (a + jf - 1.0) / (m * y * (a + b + jf - 1.0));
+            sum += ratio;
+            if ratio <= f64::EPSILON * sum {
+                break;
+            }
+        }
+        let mut ratio = 1.0_f64;
+        for step in 0..100_000u64 {
+            let jf = (j_star + step) as f64;
+            ratio *= m * y * (a + b + jf) / ((jf + 1.0) * (a + jf));
+            sum += ratio;
+            if ratio <= f64::EPSILON * sum {
+                break;
+            }
+        }
+        peak + sum.ln()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        ncf_cdf(x, self.df1, self.df2, self.nc)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        let y = (self.df1 * x) / (self.df1 * x + self.df2);
+        if self.nc == 0.0 {
+            return betaincc(a, b, y);
+        }
+        let m = 0.5 * self.nc;
+        if y <= (a + m) / (a + b + m) {
+            (1.0 - ncf_cdf(x, self.df1, self.df2, self.nc)).clamp(0.0, 1.0)
+        } else {
+            self.sf_upper_series(y)
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if self.nc == 0.0 {
+            return FisherF {
+                df1: self.df1,
+                df2: self.df2,
+            }
+            .ppf(p);
+        }
+        let init = self.mean().unwrap_or(1.0 + self.nc / self.df1).max(1e-6);
+        invert_cdf_bracketed(
+            |x| self.cdf(x),
+            |x| self.pdf(x),
+            p,
+            init,
+            0.0,
+            f64::INFINITY,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if self.nc == 0.0 {
+            return FisherF {
+                df1: self.df1,
+                df2: self.df2,
+            }
+            .isf(q);
+        }
+        let init = self.mean().unwrap_or(1.0 + self.nc / self.df1).max(1e-6);
+        invert_sf_bracketed(|x| self.sf(x), |x| self.pdf(x), q, init, 0.0, f64::INFINITY)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.df2 > 2.0 {
+            Some(self.df2 * (self.df1 + self.nc) / (self.df1 * (self.df2 - 2.0)))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.df2 > 4.0 {
+            let d1 = self.df1;
+            let d2 = self.df2;
+            let nc = self.nc;
+            let ratio = d2 / d1;
+            let num = (d1 + nc) * (d1 + nc) + (d1 + 2.0 * nc) * (d2 - 2.0);
+            let den = (d2 - 2.0) * (d2 - 2.0) * (d2 - 4.0);
+            Some(2.0 * ratio * ratio * num / den)
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.df2 > 6.0 {
+            let d1 = self.df1;
+            let d2 = self.df2;
+            let nc = self.nc;
+            let k1 = d1 + nc;
+            let k2 = 2.0 * (d1 + 2.0 * nc);
+            let k3 = 8.0 * (d1 + 3.0 * nc);
+            let r = d2 / d1;
+            let m1 = r * k1 / (d2 - 2.0);
+            let m2 = r * r * (k2 + k1 * k1) / ((d2 - 2.0) * (d2 - 4.0));
+            let m3 = r.powi(3) * (k3 + 3.0 * k2 * k1 + k1.powi(3))
+                / ((d2 - 2.0) * (d2 - 4.0) * (d2 - 6.0));
+            let var = (m2 - m1 * m1).max(0.0);
+            let mu3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3);
+            Some(mu3 / var.powf(1.5))
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.df2 > 8.0 {
+            let d1 = self.df1;
+            let d2 = self.df2;
+            let nc = self.nc;
+            let k1 = d1 + nc;
+            let k2 = 2.0 * (d1 + 2.0 * nc);
+            let k3 = 8.0 * (d1 + 3.0 * nc);
+            let k4 = 48.0 * (d1 + 4.0 * nc);
+            let r = d2 / d1;
+            let d22 = d2 - 2.0;
+            let d24 = d2 - 4.0;
+            let d26 = d2 - 6.0;
+            let d28 = d2 - 8.0;
+            let m1 = r * k1 / d22;
+            let m2 = r * r * (k2 + k1 * k1) / (d22 * d24);
+            let m3 = r.powi(3) * (k3 + 3.0 * k2 * k1 + k1.powi(3)) / (d22 * d24 * d26);
+            let m4 = r.powi(4)
+                * (k4 + 4.0 * k3 * k1 + 3.0 * k2 * k2 + 6.0 * k2 * k1 * k1 + k1.powi(4))
+                / (d22 * d24 * d26 * d28);
+            Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        if self.nc == 0.0 {
+            return FisherF {
+                df1: self.df1,
+                df2: self.df2,
+            }
+            .entropy();
+        }
+        numeric_entropy(self)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let x1 = NoncentralChiSquared {
+            df: self.df1,
+            nc: self.nc,
+        }
+        .sample(rng);
+        let x2 = 2.0 * sample_standard_gamma(0.5 * self.df2, rng);
+        (x1 / self.df1) / (x2 / self.df2)
+    }
+}
+
+/// Beta distribution on $[0, 1]$ with shape parameters $\alpha > 0, \beta > 0$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Beta {
+    alpha: f64,
+    beta: f64,
+}
+
+impl Beta {
+    /// Construct $\text{Beta}(\alpha, \beta)$ with `alpha > 0` and `beta > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(alpha: f64, beta: f64) -> SoResult<Self> {
+        validate_positive("alpha", alpha)?;
+        validate_positive("beta", beta)?;
+        Ok(Self { alpha, beta })
+    }
+
+    /// First shape parameter $\alpha > 0$.
+    #[must_use]
+    pub const fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Second shape parameter $\beta > 0$.
+    #[must_use]
+    pub const fn beta(&self) -> f64 {
+        self.beta
+    }
+}
+
+impl ContinuousDist for Beta {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if !(0.0..=1.0).contains(&x) {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if self.alpha < 1.0 {
+                f64::INFINITY
+            } else if self.alpha == 1.0 {
+                -lbeta(self.alpha, self.beta)
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        if x == 1.0 {
+            return if self.beta < 1.0 {
+                f64::INFINITY
+            } else if self.beta == 1.0 {
+                -lbeta(self.alpha, self.beta)
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        (self.alpha - 1.0) * x.ln() + (self.beta - 1.0) * (-x).ln_1p()
+            - lbeta(self.alpha, self.beta)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        betainc(self.alpha, self.beta, x)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x >= 1.0 {
+            return 0.0;
+        }
+        betaincc(self.alpha, self.beta, x)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        betaincinv(self.alpha, self.beta, p)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        betainccinv(self.alpha, self.beta, q)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.alpha / (self.alpha + self.beta))
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let ab = self.alpha + self.beta;
+        Some(self.alpha * self.beta / (ab * ab * (ab + 1.0)))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let a = self.alpha;
+        let b = self.beta;
+        let ab = a + b;
+        Some(2.0 * (b - a) * (ab + 1.0).sqrt() / ((ab + 2.0) * (a * b).sqrt()))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let a = self.alpha;
+        let b = self.beta;
+        let ab = a + b;
+        let diff = a - b;
+        let num = 6.0 * (diff * diff * (ab + 1.0) - a * b * (ab + 2.0));
+        let den = a * b * (ab + 2.0) * (ab + 3.0);
+        Some(num / den)
+    }
+
+    fn entropy(&self) -> f64 {
+        let a = self.alpha;
+        let b = self.beta;
+        lbeta(a, b) - (a - 1.0) * digamma(a) - (b - 1.0) * digamma(b)
+            + (a + b - 2.0) * digamma(a + b)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, 1.0)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        sample_standard_beta(self.alpha, self.beta, rng)
+    }
+}
+
+/// Beta-Prime (inverted Beta / Beta distribution of the second kind) distribution
+/// on $(0, \infty)$: $X = Y / (1 - Y)$ where $Y \sim \text{Beta}(\alpha, \beta)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BetaPrime {
+    alpha: f64,
+    beta: f64,
+}
+
+impl BetaPrime {
+    /// Construct $\text{BetaPrime}(\alpha, \beta)$ with `alpha > 0` and `beta > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(alpha: f64, beta: f64) -> SoResult<Self> {
+        validate_positive("alpha", alpha)?;
+        validate_positive("beta", beta)?;
+        Ok(Self { alpha, beta })
+    }
+
+    /// First shape parameter $\alpha > 0$.
+    #[must_use]
+    pub const fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Second shape parameter $\beta > 0$.
+    #[must_use]
+    pub const fn beta(&self) -> f64 {
+        self.beta
+    }
+}
+
+impl ContinuousDist for BetaPrime {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if self.alpha < 1.0 {
+                f64::INFINITY
+            } else if self.alpha == 1.0 {
+                -lbeta(self.alpha, self.beta)
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let ln_1px = if x > 1e8 {
+            x.ln() + (1.0 / x).ln_1p()
+        } else {
+            x.ln_1p()
+        };
+        (self.alpha - 1.0) * x.ln()
+            - (self.alpha + self.beta) * ln_1px
+            - lbeta(self.alpha, self.beta)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        betainc(self.alpha, self.beta, x / (1.0 + x))
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        betaincc(self.alpha, self.beta, x / (1.0 + x))
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        if p <= 0.5 {
+            let u = betaincinv(self.alpha, self.beta, p);
+            u / (1.0 - u)
+        } else {
+            let v = betaincinv(self.beta, self.alpha, 1.0 - p);
+            (1.0 - v) / v
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        if q <= 0.5 {
+            let v = betaincinv(self.beta, self.alpha, q);
+            (1.0 - v) / v
+        } else {
+            let u = betaincinv(self.alpha, self.beta, 1.0 - q);
+            u / (1.0 - u)
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.beta > 1.0 {
+            Some(self.alpha / (self.beta - 1.0))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.beta > 2.0 {
+            let bm1 = self.beta - 1.0;
+            Some(self.alpha * (self.alpha + bm1) / ((self.beta - 2.0) * bm1 * bm1))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.beta > 3.0 {
+            let a = self.alpha;
+            let b = self.beta;
+            Some(2.0 * (2.0 * a + b - 1.0) / (b - 3.0) * ((b - 2.0) / (a * (a + b - 1.0))).sqrt())
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.beta > 4.0 {
+            let a = self.alpha;
+            let b = self.beta;
+            let bm1 = b - 1.0;
+            let num = 6.0 * (a * (a + bm1) * (5.0 * b - 11.0) + bm1 * bm1 * (b - 2.0));
+            let den = a * (a + bm1) * (b - 3.0) * (b - 4.0);
+            Some(num / den)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        let a = self.alpha;
+        let b = self.beta;
+        lbeta(a, b) - (a - 1.0) * digamma(a) - (b + 1.0) * digamma(b) + (a + b) * digamma(a + b)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let g1 = sample_standard_gamma(self.alpha, rng);
+        let g2 = sample_standard_gamma(self.beta, rng);
+        g1 / g2
+    }
+}
+
+// =============================================================================
+// 3. Financial & Volatility Distributions (arch)
+// =============================================================================
+
+/// Exact standard Skew-Normal CDF $F(z; \alpha)$ with strictly positive tail
+/// quadrature in the compressed tail where $\Phi(z) - 2 T(z, \alpha)$ cancels.
+fn std_skew_normal_cdf(z: f64, alpha: f64) -> f64 {
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    if z == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if z == f64::INFINITY {
+        return 1.0;
+    }
+    if alpha == 0.0 {
+        return norm_cdf(z);
+    }
+    if z < 0.0 && alpha > 0.0 && alpha * z < -3.5 {
+        let log_f = |t: f64| LN_2 - 0.5 * t * t - HALF_LN_2PI + log_ndtr(alpha * t);
+        let scale = 1.0 / (1.0 + alpha * alpha).sqrt();
+        let lo = z - 16.0 * scale.max(0.25);
+        let (val, _) = quad_adaptive(
+            |t| {
+                let lv = log_f(t);
+                if lv < -745.0 { 0.0 } else { lv.exp() }
+            },
+            lo,
+            z,
+            0.0,
+            1e-13,
+            128,
+        );
+        return val.clamp(0.0, 1.0);
+    }
+    (norm_cdf(z) - 2.0 * owens_t(z, alpha)).clamp(0.0, 1.0)
+}
+
+/// Azzalini Skew-Normal distribution with location $\xi$, scale $\omega > 0$,
+/// and skewness parameter $\alpha \in \mathbb{R}$.
+///
+/// Exact CDF and survival function delegate to [`so_special::owens_t`] with
+/// cancellation-free compressed-tail quadrature.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SkewNormal {
+    loc: f64,
+    scale: f64,
+    alpha: f64,
+}
+
+impl SkewNormal {
+    /// Construct $\text{SkewNormal}(\xi, \omega, \alpha)$ with finite `loc`, `scale > 0`, finite `alpha`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64, alpha: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        validate_finite_scalar("alpha", alpha)?;
+        Ok(Self { loc, scale, alpha })
+    }
+
+    /// Location parameter $\xi$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $\omega > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Skewness (slant) parameter $\alpha \in \mathbb{R}$.
+    #[must_use]
+    pub const fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    #[inline]
+    fn delta(&self) -> f64 {
+        self.alpha / self.alpha.hypot(1.0)
+    }
+}
+
+impl ContinuousDist for SkewNormal {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        if !z.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        LN_2 - 0.5 * z * z - HALF_LN_2PI - self.scale.ln() + log_ndtr(self.alpha * z)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        std_skew_normal_cdf((x - self.loc) / self.scale, self.alpha)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        // Exact reflection symmetry: P(SN(alpha) > z) = P(SN(-alpha) <= -z).
+        std_skew_normal_cdf(-(x - self.loc) / self.scale, -self.alpha)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if self.alpha == 0.0 {
+            let z = norm_ppf(p);
+            return if z.is_finite() {
+                self.loc + self.scale * z
+            } else {
+                z
+            };
+        }
+        let m = self.mean().unwrap_or(self.loc);
+        let s = self.variance().map_or(self.scale, f64::sqrt);
+        let init = m + s * norm_ppf(p.clamp(1e-15, 1.0 - 1e-15));
+        invert_cdf_bracketed(
+            |x| self.cdf(x),
+            |x| self.pdf(x),
+            p,
+            init,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if self.alpha == 0.0 {
+            let z = norm_isf(q);
+            return if z.is_finite() {
+                self.loc + self.scale * z
+            } else {
+                z
+            };
+        }
+        let m = self.mean().unwrap_or(self.loc);
+        let s = self.variance().map_or(self.scale, f64::sqrt);
+        let init = m + s * norm_isf(q.clamp(1e-15, 1.0 - 1e-15));
+        invert_sf_bracketed(
+            |x| self.sf(x),
+            |x| self.pdf(x),
+            q,
+            init,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        )
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.loc + self.scale * self.delta() * FRAC_2_PI.sqrt())
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let d = self.delta();
+        Some(self.scale * self.scale * (1.0 - FRAC_2_PI * d * d))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let d = self.delta();
+        let mz = d * FRAC_2_PI.sqrt();
+        let vz = 1.0 - FRAC_2_PI * d * d;
+        Some(0.5 * (4.0 - PI) * mz.powi(3) / vz.powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let d = self.delta();
+        let mz = d * FRAC_2_PI.sqrt();
+        let vz = 1.0 - FRAC_2_PI * d * d;
+        Some(2.0 * (PI - 3.0) * mz.powi(4) / (vz * vz))
+    }
+
+    fn entropy(&self) -> f64 {
+        if self.alpha == 0.0 {
+            return 0.5 + HALF_LN_2PI + self.scale.ln();
+        }
+        numeric_entropy(self)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let u0 = rng.standard_normal();
+        let u1 = rng.standard_normal();
+        let norm = self.alpha.hypot(1.0);
+        let z = (self.alpha * u0.abs() + u1) / norm;
+        self.loc + self.scale * z
+    }
+}
+
+/// Hansen (1994) unit-variance Skewed-$t$ distribution with degrees of freedom $\nu > 2$
+/// and asymmetry parameter $\lambda \in (-1, 1)$.
+///
+/// Standardized to zero mean and unit variance for all valid $(\nu, \lambda)$, matching
+/// Hansen (1994) and `arch` GARCH skewed-$t$ innovations with exact closed-form PDF,
+/// CDF, SF, PPF, ISF, moments, entropy, and $O(1)$ sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HansenSkewT {
+    nu: f64,
+    lambda: f64,
+}
+
+impl HansenSkewT {
+    /// Construct Hansen's Skew-$t$ distribution with `nu > 2` and `-1 < lambda < 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(nu: f64, lambda: f64) -> SoResult<Self> {
+        validate_finite_scalar("nu", nu)?;
+        validate_finite_scalar("lambda", lambda)?;
+        if nu <= 2.0 {
+            return Err(SoError::InvalidInput(format!(
+                "HansenSkewT requires nu > 2, got {nu}"
+            )));
+        }
+        if lambda <= -1.0 || lambda >= 1.0 {
+            return Err(SoError::InvalidInput(format!(
+                "HansenSkewT requires lambda in (-1, 1), got {lambda}"
+            )));
+        }
+        Ok(Self { nu, lambda })
+    }
+
+    /// Degrees of freedom $\nu > 2$.
+    #[must_use]
+    pub const fn nu(&self) -> f64 {
+        self.nu
+    }
+
+    /// Asymmetry parameter $\lambda \in (-1, 1)$.
+    #[must_use]
+    pub const fn lambda(&self) -> f64 {
+        self.lambda
+    }
+
+    /// Hansen's normalizing constant $c = \frac{\Gamma((\nu+1)/2)}{\sqrt{\pi(\nu-2)}\,\Gamma(\nu/2)}$.
+    #[must_use]
+    pub fn const_c(&self) -> f64 {
+        self.ln_const_c().exp()
+    }
+
+    #[inline]
+    fn ln_const_c(&self) -> f64 {
+        lgamma(0.5 * (self.nu + 1.0)) - lgamma(0.5 * self.nu) - 0.5 * (PI * (self.nu - 2.0)).ln()
+    }
+
+    /// Hansen's location shift constant $a = 4 \lambda c \frac{\nu - 2}{\nu - 1}$.
+    #[must_use]
+    pub fn const_a(&self) -> f64 {
+        4.0 * self.lambda * self.const_c() * (self.nu - 2.0) / (self.nu - 1.0)
+    }
+
+    /// Hansen's scale constant $b = \sqrt{1 + 3\lambda^2 - a^2}$.
+    #[must_use]
+    pub fn const_b(&self) -> f64 {
+        let a = self.const_a();
+        (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt()
+    }
+}
+
+impl ContinuousDist for HansenSkewT {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let ln_c = self.ln_const_c();
+        let c = ln_c.exp();
+        let a = 4.0 * self.lambda * c * (self.nu - 2.0) / (self.nu - 1.0);
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        let u = b * x + a;
+        let denom = if u < 0.0 {
+            1.0 - self.lambda
+        } else {
+            1.0 + self.lambda
+        };
+        let ratio = u / denom;
+        b.ln() + ln_c - 0.5 * (self.nu + 1.0) * (ratio * ratio / (self.nu - 2.0)).ln_1p()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 0.0;
+        }
+        if x == f64::INFINITY {
+            return 1.0;
+        }
+        let a = self.const_a();
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        let u = b * x + a;
+        let scale_t = (self.nu / (self.nu - 2.0)).sqrt();
+        if u < 0.0 {
+            let t = scale_t * u / (1.0 - self.lambda);
+            (1.0 - self.lambda) * standard_student_t_cdf(self.nu, t)
+        } else {
+            let t = scale_t * u / (1.0 + self.lambda);
+            let sf = (1.0 + self.lambda) * standard_student_t_sf(self.nu, t);
+            (1.0 - sf).clamp(0.0, 1.0)
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 1.0;
+        }
+        if x == f64::INFINITY {
+            return 0.0;
+        }
+        let a = self.const_a();
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        let u = b * x + a;
+        let scale_t = (self.nu / (self.nu - 2.0)).sqrt();
+        if u >= 0.0 {
+            let t = scale_t * u / (1.0 + self.lambda);
+            (1.0 + self.lambda) * standard_student_t_sf(self.nu, t)
+        } else {
+            let t = scale_t * u / (1.0 - self.lambda);
+            let cdf = (1.0 - self.lambda) * standard_student_t_cdf(self.nu, t);
+            (1.0 - cdf).clamp(0.0, 1.0)
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        let a = self.const_a();
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        let inv_scale_t = ((self.nu - 2.0) / self.nu).sqrt();
+        let split = 0.5 * (1.0 - self.lambda);
+        if p < split {
+            let t = standard_student_t_ppf(self.nu, p / (1.0 - self.lambda));
+            ((1.0 - self.lambda) * inv_scale_t * t - a) / b
+        } else {
+            let q = 1.0 - p;
+            let t = -standard_student_t_ppf(self.nu, q / (1.0 + self.lambda));
+            ((1.0 + self.lambda) * inv_scale_t * t - a) / b
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        let a = self.const_a();
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        let inv_scale_t = ((self.nu - 2.0) / self.nu).sqrt();
+        let right_mass = 0.5 * (1.0 + self.lambda);
+        if q <= right_mass {
+            let t = -standard_student_t_ppf(self.nu, q / (1.0 + self.lambda));
+            ((1.0 + self.lambda) * inv_scale_t * t - a) / b
+        } else {
+            let p = 1.0 - q;
+            let t = standard_student_t_ppf(self.nu, p / (1.0 - self.lambda));
+            ((1.0 - self.lambda) * inv_scale_t * t - a) / b
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(1.0)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.nu <= 3.0 {
+            return None;
+        }
+        let c = self.const_c();
+        let a = 4.0 * self.lambda * c * (self.nu - 2.0) / (self.nu - 1.0);
+        let l2 = self.lambda * self.lambda;
+        let m2 = 1.0 + 3.0 * l2;
+        let b = (m2 - a * a).sqrt();
+        let m3 = 16.0 * c * self.lambda * (1.0 + l2) * (self.nu - 2.0).powi(2)
+            / ((self.nu - 1.0) * (self.nu - 3.0));
+        Some((m3 - 3.0 * a * m2 + 2.0 * a.powi(3)) / b.powi(3))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.nu <= 4.0 {
+            return None;
+        }
+        let c = self.const_c();
+        let a = 4.0 * self.lambda * c * (self.nu - 2.0) / (self.nu - 1.0);
+        let l2 = self.lambda * self.lambda;
+        let m2 = 1.0 + 3.0 * l2;
+        let b2 = m2 - a * a;
+        let m3 = 16.0 * c * self.lambda * (1.0 + l2) * (self.nu - 2.0).powi(2)
+            / ((self.nu - 1.0) * (self.nu - 3.0));
+        let m4 = 3.0 * (self.nu - 2.0) / (self.nu - 4.0) * (1.0 + 10.0 * l2 + 5.0 * l2 * l2);
+        let mu4 = m4 - 4.0 * a * m3 + 6.0 * a * a * m2 - 3.0 * a.powi(4);
+        Some(mu4 / (b2 * b2) - 3.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        let ln_c = self.ln_const_c();
+        let c = ln_c.exp();
+        let a = 4.0 * self.lambda * c * (self.nu - 2.0) / (self.nu - 1.0);
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        -(b.ln() + ln_c)
+            + 0.5 * (self.nu + 1.0) * (digamma(0.5 * (self.nu + 1.0)) - digamma(0.5 * self.nu))
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let a = self.const_a();
+        let b = (1.0 + 3.0 * self.lambda * self.lambda - a * a).sqrt();
+        let inv_scale_t = ((self.nu - 2.0) / self.nu).sqrt();
+        let z = rng.standard_normal();
+        let v = 2.0 * sample_standard_gamma(0.5 * self.nu, rng);
+        let half_t = (z / (v / self.nu).sqrt()).abs();
+        let u = rng.next_f64();
+        let y = if u < 0.5 * (1.0 - self.lambda) {
+            -(1.0 - self.lambda) * inv_scale_t * half_t
+        } else {
+            (1.0 + self.lambda) * inv_scale_t * half_t
+        };
+        (y - a) / b
+    }
+}
+
+/// Generalized Error Distribution (GED / Subbotin / Generalized Normal) with
+/// location $\mu$, scale $s > 0$, and shape $\beta > 0$:
+/// $f(x) = \frac{\beta}{2 s \Gamma(1/\beta)} \exp\bigl(-|(x - \mu)/s|^\beta\bigr)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeneralizedError {
+    loc: f64,
+    scale: f64,
+    beta: f64,
+}
+
+impl GeneralizedError {
+    /// Construct $\text{GED}(\mu, s, \beta)$ with finite `loc`, `scale > 0`, `beta > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64, beta: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        validate_positive("beta", beta)?;
+        Ok(Self { loc, scale, beta })
+    }
+
+    /// Construct zero-mean, unit-variance GED with shape $\beta > 0$ (standard `arch` GARCH innovation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] if `beta <= 0`.
+    pub fn unit_variance(beta: f64) -> SoResult<Self> {
+        validate_positive("beta", beta)?;
+        let scale = (0.5 * (lgamma(1.0 / beta) - lgamma(3.0 / beta))).exp();
+        Ok(Self {
+            loc: 0.0,
+            scale,
+            beta,
+        })
+    }
+
+    /// Location parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $s > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Shape parameter $\beta > 0$ ($\beta = 2$ Gaussian, $\beta = 1$ Laplace).
+    #[must_use]
+    pub const fn beta(&self) -> f64 {
+        self.beta
+    }
+}
+
+impl ContinuousDist for GeneralizedError {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc).abs() / self.scale;
+        self.beta.ln() - LN_2 - self.scale.ln() - lgamma(1.0 / self.beta) - z.powf(self.beta)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 0.0;
+        }
+        if x == f64::INFINITY {
+            return 1.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        let a = 1.0 / self.beta;
+        let u = z.abs().powf(self.beta);
+        if z < 0.0 {
+            0.5 * gammaincc(a, u)
+        } else {
+            0.5 + 0.5 * gammainc(a, u)
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 1.0;
+        }
+        if x == f64::INFINITY {
+            return 0.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        let a = 1.0 / self.beta;
+        let u = z.abs().powf(self.beta);
+        if z >= 0.0 {
+            0.5 * gammaincc(a, u)
+        } else {
+            0.5 + 0.5 * gammainc(a, u)
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        if p == 0.5 {
+            return self.loc;
+        }
+        let a = 1.0 / self.beta;
+        if p < 0.5 {
+            let u = if p < 0.25 {
+                gammainccinv(a, 2.0 * p)
+            } else {
+                gammaincinv(a, 1.0 - 2.0 * p)
+            };
+            self.loc - self.scale * u.powf(a)
+        } else {
+            let q = 1.0 - p;
+            let u = if q < 0.25 {
+                gammainccinv(a, 2.0 * q)
+            } else {
+                gammaincinv(a, 1.0 - 2.0 * q)
+            };
+            self.loc + self.scale * u.powf(a)
+        }
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        if q == 0.5 {
+            return self.loc;
+        }
+        let a = 1.0 / self.beta;
+        if q < 0.5 {
+            let u = if q < 0.25 {
+                gammainccinv(a, 2.0 * q)
+            } else {
+                gammaincinv(a, 1.0 - 2.0 * q)
+            };
+            self.loc + self.scale * u.powf(a)
+        } else {
+            let p = 1.0 - q;
+            let u = if p < 0.25 {
+                gammainccinv(a, 2.0 * p)
+            } else {
+                gammaincinv(a, 1.0 - 2.0 * p)
+            };
+            self.loc - self.scale * u.powf(a)
+        }
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.loc)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.scale * self.scale * (lgamma(3.0 / self.beta) - lgamma(1.0 / self.beta)).exp())
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let log_k =
+            lgamma(5.0 / self.beta) + lgamma(1.0 / self.beta) - 2.0 * lgamma(3.0 / self.beta);
+        Some(log_k.exp() - 3.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        let inv_b = 1.0 / self.beta;
+        inv_b + (2.0 * self.scale).ln() + lgamma(inv_b) - self.beta.ln()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let inv_b = 1.0 / self.beta;
+        let g = sample_standard_gamma(inv_b, rng);
+        let sign = if rng.next_f64() < 0.5 { -1.0 } else { 1.0 };
+        self.loc + sign * self.scale * g.powf(inv_b)
+    }
+}
+
+// =============================================================================
+// 4. Survival & Reliability Distributions (lifelines)
+// =============================================================================
+
+/// Weibull distribution with shape $k > 0$ and scale $\lambda > 0$:
+/// $S(x) = \exp\bigl(-(x / \lambda)^k\bigr)$ on $[0, \infty)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Weibull {
+    shape: f64,
+    scale: f64,
+}
+
+impl Weibull {
+    /// Construct $\text{Weibull}(k, \lambda)$ with `shape > 0` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(shape: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("shape", shape)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { shape, scale })
+    }
+
+    /// Shape parameter $k > 0$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+
+    /// Scale parameter $\lambda > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for Weibull {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if self.shape < 1.0 {
+                f64::INFINITY
+            } else if self.shape == 1.0 {
+                -self.scale.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let u = x / self.scale;
+        self.shape.ln() - self.scale.ln() + (self.shape - 1.0) * u.ln() - u.powf(self.shape)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        -(-(x / self.scale).powf(self.shape)).exp_m1()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        (-(x / self.scale).powf(self.shape)).exp()
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            0.0
+        } else {
+            -(x / self.scale).powf(self.shape)
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale * (-(-p).ln_1p()).powf(1.0 / self.shape)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.scale * (-q.ln()).powf(1.0 / self.shape)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.scale * lgamma(1.0 + 1.0 / self.shape).exp())
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let g1 = lgamma(1.0 + 1.0 / self.shape).exp();
+        let g2 = lgamma(1.0 + 2.0 / self.shape).exp();
+        Some(self.scale * self.scale * (g2 - g1 * g1).max(0.0))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let g1 = lgamma(1.0 + 1.0 / self.shape).exp();
+        let g2 = lgamma(1.0 + 2.0 / self.shape).exp();
+        let g3 = lgamma(1.0 + 3.0 / self.shape).exp();
+        let var = (g2 - g1 * g1).max(0.0);
+        Some((g3 - 3.0 * g1 * g2 + 2.0 * g1.powi(3)) / var.powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let g1 = lgamma(1.0 + 1.0 / self.shape).exp();
+        let g2 = lgamma(1.0 + 2.0 / self.shape).exp();
+        let g3 = lgamma(1.0 + 3.0 / self.shape).exp();
+        let g4 = lgamma(1.0 + 4.0 / self.shape).exp();
+        Some(raw_moments_to_skew_ekurt(g1, g2, g3, g4).1)
+    }
+
+    fn entropy(&self) -> f64 {
+        EULER_GAMMA * (1.0 - 1.0 / self.shape) + (self.scale / self.shape).ln() + 1.0
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.scale * rng.standard_exponential().powf(1.0 / self.shape)
+    }
+}
+
+/// Log-Logistic (Fisk) distribution with shape $\beta > 0$ and scale $\alpha > 0$:
+/// $F(x) = \bigl(1 + (x / \alpha)^{-\beta}\bigr)^{-1}$ on $[0, \infty)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LogLogistic {
+    shape: f64,
+    scale: f64,
+}
+
+impl LogLogistic {
+    /// Construct $\text{LogLogistic}(\beta, \alpha)$ with `shape > 0` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(shape: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("shape", shape)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { shape, scale })
+    }
+
+    /// Shape parameter $\beta > 0$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+
+    /// Scale (median) parameter $\alpha > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    #[inline]
+    fn raw_moment(&self, r: f64) -> f64 {
+        let t = r * PI / self.shape;
+        self.scale.powf(r) * (t / t.sin())
+    }
+}
+
+impl ContinuousDist for LogLogistic {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        if x == 0.0 {
+            return if self.shape < 1.0 {
+                f64::INFINITY
+            } else if self.shape == 1.0 {
+                -self.scale.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let u = self.shape * (x.ln() - self.scale.ln());
+        self.shape.ln() - x.ln() - softplus(u) - softplus(-u)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        expit(self.shape * (x.ln() - self.scale.ln()))
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        expit(-self.shape * (x.ln() - self.scale.ln()))
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        -softplus(-self.shape * (x.ln() - self.scale.ln()))
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        -softplus(self.shape * (x.ln() - self.scale.ln()))
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale * (logit(p) / self.shape).exp()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.scale * (-logit(q) / self.shape).exp()
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.shape > 1.0 {
+            Some(self.raw_moment(1.0))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.shape > 2.0 {
+            let m1 = self.raw_moment(1.0);
+            let m2 = self.raw_moment(2.0);
+            Some((m2 - m1 * m1).max(0.0))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.shape > 3.0 {
+            let m1 = self.raw_moment(1.0);
+            let m2 = self.raw_moment(2.0);
+            let m3 = self.raw_moment(3.0);
+            let var = (m2 - m1 * m1).max(0.0);
+            Some((m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3)) / var.powf(1.5))
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.shape > 4.0 {
+            let m1 = self.raw_moment(1.0);
+            let m2 = self.raw_moment(2.0);
+            let m3 = self.raw_moment(3.0);
+            let m4 = self.raw_moment(4.0);
+            Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        (self.scale / self.shape).ln() + 2.0
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.scale * (logit(next_open_unit(rng)) / self.shape).exp()
+    }
+}
+
+/// Inverse Gaussian (Wald) distribution with mean $\mu > 0$ and shape $\lambda > 0$.
+///
+/// Uses overflow-free log-space CDF/SF evaluation and the exact Michael-Schucany-Haas
+/// (1976) sampling algorithm with Vieta root selection to avoid cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InverseGaussian {
+    mu: f64,
+    lambda: f64,
+}
+
+impl InverseGaussian {
+    /// Construct $\text{InverseGaussian}(\mu, \lambda)$ with `mu > 0` and `lambda > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(mu: f64, lambda: f64) -> SoResult<Self> {
+        validate_positive("mu", mu)?;
+        validate_positive("lambda", lambda)?;
+        Ok(Self { mu, lambda })
+    }
+
+    /// Mean parameter $\mu > 0$.
+    #[must_use]
+    pub const fn mu(&self) -> f64 {
+        self.mu
+    }
+
+    /// Shape parameter $\lambda > 0$.
+    #[must_use]
+    pub const fn lambda(&self) -> f64 {
+        self.lambda
+    }
+}
+
+impl ContinuousDist for InverseGaussian {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let t = (x - self.mu) / x.sqrt() / self.mu;
+        0.5 * self.lambda.ln() - HALF_LN_2PI - 1.5 * x.ln() - 0.5 * self.lambda * t * t
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        let s = (self.lambda / x).sqrt();
+        let a = s * (x / self.mu - 1.0);
+        let b = -s * (x / self.mu + 1.0);
+        let c = 2.0 * self.lambda / self.mu;
+        if a <= 0.0 {
+            logaddexp(log_ndtr(a), c + log_ndtr(b))
+                .exp()
+                .clamp(0.0, 1.0)
+        } else {
+            (1.0 - self.sf(x)).clamp(0.0, 1.0)
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        let s = (self.lambda / x).sqrt();
+        let a = s * (x / self.mu - 1.0);
+        let b = -s * (x / self.mu + 1.0);
+        let c = 2.0 * self.lambda / self.mu;
+        if a >= 0.0 {
+            logsubexp(log_norm_sf(a), c + log_ndtr(b))
+                .exp()
+                .clamp(0.0, 1.0)
+        } else {
+            let t2 = (c + log_ndtr(b)).exp();
+            (norm_sf(a) - t2).clamp(0.0, 1.0)
+        }
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        let s = (self.lambda / x).sqrt();
+        let a = s * (x / self.mu - 1.0);
+        let b = -s * (x / self.mu + 1.0);
+        let c = 2.0 * self.lambda / self.mu;
+        if a <= 0.0 {
+            logaddexp(log_ndtr(a), c + log_ndtr(b)).min(0.0)
+        } else {
+            (-self.sf(x)).ln_1p()
+        }
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let s = (self.lambda / x).sqrt();
+        let a = s * (x / self.mu - 1.0);
+        let b = -s * (x / self.mu + 1.0);
+        let c = 2.0 * self.lambda / self.mu;
+        if a >= 0.0 {
+            logsubexp(log_norm_sf(a), c + log_ndtr(b)).min(0.0)
+        } else {
+            self.sf(x).ln()
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        let init = self.mu;
+        invert_cdf_bracketed(
+            |x| self.cdf(x),
+            |x| self.pdf(x),
+            p,
+            init,
+            0.0,
+            f64::INFINITY,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        let init = self.mu;
+        invert_sf_bracketed(|x| self.sf(x), |x| self.pdf(x), q, init, 0.0, f64::INFINITY)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.mu)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.mu.powi(3) / self.lambda)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(3.0 * (self.mu / self.lambda).sqrt())
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(15.0 * self.mu / self.lambda)
+    }
+
+    fn entropy(&self) -> f64 {
+        numeric_entropy(self)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        // Michael, Schucany & Haas (1976) with Vieta root selection for zero cancellation.
+        let v = rng.standard_normal();
+        let y = v * v;
+        let half_ratio = 0.5 * self.mu / self.lambda;
+        let disc = (4.0 * self.mu * self.lambda * y + self.mu * self.mu * y * y).sqrt();
+        let x_hi = self.mu + half_ratio * (self.mu * y + disc);
+        let x_lo = (self.mu * self.mu) / x_hi;
+        if rng.next_f64() <= self.mu / (self.mu + x_lo) {
+            x_lo
+        } else {
+            x_hi
+        }
+    }
+}
+
+/// Gompertz survival distribution with shape $c > 0$ and scale $s > 0$
+/// (matching `scipy.stats.gompertz(c, scale)`):
+/// $S(x) = \exp\bigl(-c (e^{x/s} - 1)\bigr)$ on $[0, \infty)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Gompertz {
+    shape: f64,
+    scale: f64,
+}
+
+impl Gompertz {
+    /// Construct $\text{Gompertz}(c, s)$ with `shape > 0` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(shape: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("shape", shape)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { shape, scale })
+    }
+
+    /// Shape parameter $c > 0$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+
+    /// Scale parameter $s > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Standard mean $E[Z] = \int_0^\infty e^{-u} \ln(1 + u / c)\,du = e^c E_1(c)$.
+    fn std_mean(&self) -> f64 {
+        let c = self.shape;
+        quad_adaptive(
+            |u| (-u).exp() * (u / c).ln_1p(),
+            0.0,
+            f64::INFINITY,
+            1e-13,
+            1e-13,
+            128,
+        )
+        .0
+    }
+}
+
+impl ContinuousDist for Gompertz {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = x / self.scale;
+        if z > 700.0 {
+            return f64::NEG_INFINITY;
+        }
+        self.shape.ln() - self.scale.ln() + z - self.shape * z.exp_m1()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        let z = x / self.scale;
+        if z > 700.0 {
+            return 1.0;
+        }
+        -(-self.shape * z.exp_m1()).exp_m1()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        let z = x / self.scale;
+        if z > 700.0 {
+            return 0.0;
+        }
+        (-self.shape * z.exp_m1()).exp()
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        let z = x / self.scale;
+        if z > 700.0 {
+            f64::NEG_INFINITY
+        } else {
+            -self.shape * z.exp_m1()
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale * (-(-p).ln_1p() / self.shape).ln_1p()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.scale * (-q.ln() / self.shape).ln_1p()
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.scale * self.std_mean())
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let c = self.shape;
+        let m = self.std_mean();
+        let v0 = quad_adaptive(
+            |u| {
+                let d = (u / c).ln_1p() - m;
+                (-u).exp() * d * d
+            },
+            0.0,
+            f64::INFINITY,
+            1e-12,
+            1e-12,
+            128,
+        )
+        .0;
+        Some(self.scale * self.scale * v0)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let c = self.shape;
+        let m = self.std_mean();
+        let v0 = quad_adaptive(
+            |u| {
+                let d = (u / c).ln_1p() - m;
+                (-u).exp() * d * d
+            },
+            0.0,
+            f64::INFINITY,
+            1e-12,
+            1e-12,
+            128,
+        )
+        .0;
+        let mu3 = quad_adaptive(
+            |u| {
+                let d = (u / c).ln_1p() - m;
+                (-u).exp() * d * d * d
+            },
+            0.0,
+            f64::INFINITY,
+            1e-12,
+            1e-12,
+            128,
+        )
+        .0;
+        Some(mu3 / v0.powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let c = self.shape;
+        let m = self.std_mean();
+        let v0 = quad_adaptive(
+            |u| {
+                let d = (u / c).ln_1p() - m;
+                (-u).exp() * d * d
+            },
+            0.0,
+            f64::INFINITY,
+            1e-12,
+            1e-12,
+            128,
+        )
+        .0;
+        let mu4 = quad_adaptive(
+            |u| {
+                let d = (u / c).ln_1p() - m;
+                (-u).exp() * d.powi(4)
+            },
+            0.0,
+            f64::INFINITY,
+            1e-12,
+            1e-12,
+            128,
+        )
+        .0;
+        Some(mu4 / (v0 * v0) - 3.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        1.0 + self.scale.ln() - self.shape.ln() - self.std_mean()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.scale * (rng.standard_exponential() / self.shape).ln_1p()
+    }
+}
+
+/// Stacy (1962) Generalized Gamma distribution with scale $a > 0$ and shape
+/// parameters $d > 0, p > 0$:
+/// $f(x) = \frac{p / a^d}{\Gamma(d / p)} x^{d - 1} \exp\bigl(-(x / a)^p\bigr)$ on $[0, \infty)$.
+///
+/// Unifies Gamma ($p = 1$), Weibull ($d = p$), Exponential ($d = p = 1$),
+/// Rayleigh ($d = 2, p = 2$), and Half-Normal ($d = 1, p = 2$).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeneralizedGamma {
+    scale: f64,
+    d: f64,
+    p: f64,
+}
+
+impl GeneralizedGamma {
+    /// Construct Stacy's $\text{GeneralizedGamma}(a = \text{scale}, d, p)$ with all parameters $> 0$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(scale: f64, d: f64, p: f64) -> SoResult<Self> {
+        validate_positive("scale", scale)?;
+        validate_positive("d", d)?;
+        validate_positive("p", p)?;
+        Ok(Self { scale, d, p })
+    }
+
+    /// Construct from SciPy `gengamma(a, c, scale)` parameters (`d = a * c`, `p = c`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn from_scipy(a: f64, c: f64, scale: f64) -> SoResult<Self> {
+        validate_positive("a", a)?;
+        validate_positive("c", c)?;
+        validate_positive("scale", scale)?;
+        Self::new(scale, a * c, c)
+    }
+
+    /// Scale parameter $a > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Power-gamma parameter $d > 0$.
+    #[must_use]
+    pub const fn d(&self) -> f64 {
+        self.d
+    }
+
+    /// Exponent parameter $p > 0$.
+    #[must_use]
+    pub const fn p(&self) -> f64 {
+        self.p
+    }
+
+    #[inline]
+    fn raw_moment_unit(&self, r: f64) -> f64 {
+        (lgamma((self.d + r) / self.p) - lgamma(self.d / self.p)).exp()
+    }
+}
+
+impl ContinuousDist for GeneralizedGamma {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let k = self.d / self.p;
+        if x == 0.0 {
+            return if self.d < 1.0 {
+                f64::INFINITY
+            } else if self.d == 1.0 {
+                self.p.ln() - self.scale.ln() - lgamma(k)
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let u = x / self.scale;
+        self.p.ln() - self.scale.ln() - lgamma(k) + (self.d - 1.0) * u.ln() - u.powf(self.p)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        gammainc(self.d / self.p, (x / self.scale).powf(self.p))
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        gammaincc(self.d / self.p, (x / self.scale).powf(self.p))
+    }
+
+    fn ppf(&self, prob: f64) -> f64 {
+        if prob.is_nan() || !(0.0..=1.0).contains(&prob) {
+            return f64::NAN;
+        }
+        if prob == 0.0 {
+            return 0.0;
+        }
+        if prob == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale * gammaincinv(self.d / self.p, prob).powf(1.0 / self.p)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.scale * gammainccinv(self.d / self.p, q).powf(1.0 / self.p)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.scale * self.raw_moment_unit(1.0))
+    }
+
+    fn variance(&self) -> Option<f64> {
+        let m1 = self.raw_moment_unit(1.0);
+        let m2 = self.raw_moment_unit(2.0);
+        Some(self.scale * self.scale * (m2 - m1 * m1).max(0.0))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        let m1 = self.raw_moment_unit(1.0);
+        let m2 = self.raw_moment_unit(2.0);
+        let m3 = self.raw_moment_unit(3.0);
+        let var = (m2 - m1 * m1).max(0.0);
+        Some((m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3)) / var.powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let m1 = self.raw_moment_unit(1.0);
+        let m2 = self.raw_moment_unit(2.0);
+        let m3 = self.raw_moment_unit(3.0);
+        let m4 = self.raw_moment_unit(4.0);
+        Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
+    }
+
+    fn entropy(&self) -> f64 {
+        let k = self.d / self.p;
+        self.scale.ln() + lgamma(k) - self.p.ln() + k + (1.0 / self.p - k) * digamma(k)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let g = sample_standard_gamma(self.d / self.p, rng);
+        self.scale * g.powf(1.0 / self.p)
+    }
+}
+
+/// Rayleigh distribution with scale $\sigma > 0$ on $[0, \infty)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rayleigh {
+    scale: f64,
+}
+
+impl Rayleigh {
+    /// Construct $\text{Rayleigh}(\sigma)$ with `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] if `scale <= 0`.
+    pub fn new(scale: f64) -> SoResult<Self> {
+        validate_positive("scale", scale)?;
+        Ok(Self { scale })
+    }
+
+    /// Scale parameter $\sigma > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for Rayleigh {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = x / self.scale;
+        x.ln() - 2.0 * self.scale.ln() - 0.5 * z * z
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        let z = x / self.scale;
+        -(-0.5 * z * z).exp_m1()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 1.0;
+        }
+        let z = x / self.scale;
+        (-0.5 * z * z).exp()
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            0.0
+        } else {
+            let z = x / self.scale;
+            -0.5 * z * z
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return 0.0;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale * (-2.0 * (-p).ln_1p()).sqrt()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return 0.0;
+        }
+        self.scale * (-2.0 * q.ln()).sqrt()
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.scale * (0.5 * PI).sqrt())
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.scale * self.scale * (2.0 - 0.5 * PI))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(2.0 * PI.sqrt() * (PI - 3.0) / (4.0 - PI).powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        let d = 4.0 - PI;
+        Some(-(6.0 * PI * PI - 24.0 * PI + 16.0) / (d * d))
+    }
+
+    fn entropy(&self) -> f64 {
+        1.0 + (self.scale / SQRT_2).ln() + 0.5 * EULER_GAMMA
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.scale * (2.0 * rng.standard_exponential()).sqrt()
+    }
+}
+
+// =============================================================================
+// 5. Extreme Value Theory (EVT) Distributions
+// =============================================================================
+
+/// Right-skewed Gumbel (Type I extreme value maxima) distribution:
+/// $F(x) = \exp\bigl(-e^{-(x - \mu)/\beta}\bigr)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Gumbel {
+    loc: f64,
+    scale: f64,
+}
+
+impl Gumbel {
+    /// Construct $\text{Gumbel}(\mu, \beta)$ with finite `loc` and `scale > 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        Ok(Self { loc, scale })
+    }
+
+    /// Location parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $\beta > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
+impl ContinuousDist for Gumbel {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        -self.scale.ln() - z - (-z).exp()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 0.0;
+        }
+        if x == f64::INFINITY {
+            return 1.0;
+        }
+        (-(-(x - self.loc) / self.scale).exp()).exp()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return 1.0;
+        }
+        if x == f64::INFINITY {
+            return 0.0;
+        }
+        let t = (-(x - self.loc) / self.scale).exp();
+        -(-t).exp_m1()
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x == f64::NEG_INFINITY {
+            return f64::NEG_INFINITY;
+        }
+        if x == f64::INFINITY {
+            return 0.0;
+        }
+        -(-(x - self.loc) / self.scale).exp()
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.loc - self.scale * (-p.ln()).ln()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        self.loc - self.scale * (-(-q).ln_1p()).ln()
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.loc + self.scale * EULER_GAMMA)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        Some(self.scale * self.scale * PI * PI / 6.0)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(12.0 * 6.0_f64.sqrt() * APERY_ZETA3 / PI.powi(3))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        Some(2.4)
+    }
+
+    fn entropy(&self) -> f64 {
+        self.scale.ln() + EULER_GAMMA + 1.0
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let e = -next_open_unit(rng).ln();
+        self.loc - self.scale * e.ln()
+    }
+}
+
+/// Smooth $\frac{\ln(1 + \xi z)}{\xi}$ continuous through $\xi = 0$ (requires $1 + \xi z > 0$).
+#[inline]
+fn evt_log1p_over_xi(z: f64, xi: f64) -> f64 {
+    let u = xi * z;
+    if u.abs() < 1e-5 || xi.abs() < 1e-12 {
+        z * (1.0 - u * (0.5 - u * (1.0 / 3.0 - u * (0.25 - 0.2 * u))))
+    } else {
+        u.ln_1p() / xi
+    }
+}
+
+/// Smooth $\frac{e^{\xi y} - 1}{\xi}$ continuous through $\xi = 0$.
+#[inline]
+fn evt_expm1_over_xi(y: f64, xi: f64) -> f64 {
+    let u = xi * y;
+    if u.abs() < 1e-5 || xi.abs() < 1e-12 {
+        y * (1.0 + u * (0.5 + u * (1.0 / 6.0 + u * (1.0 / 24.0 + u / 120.0))))
+    } else {
+        u.exp_m1() / xi
+    }
+}
+
+/// Generalized Extreme Value (GEV) distribution with location $\mu$, scale $\sigma > 0$,
+/// and shape $\xi \in \mathbb{R}$ (Coles 2001 convention: $\xi > 0$ Fréchet, $\xi = 0$
+/// Gumbel, $\xi < 0$ Weibull; note `scipy.stats.genextreme` uses $c = -\xi$).
+///
+/// Evaluates the exact continuous limit as $\xi \to 0$ across density, CDF, SF,
+/// PPF, ISF, and all four moments without subtractive cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeneralizedExtremeValue {
+    loc: f64,
+    scale: f64,
+    shape: f64,
+}
+
+impl GeneralizedExtremeValue {
+    /// Construct $\text{GEV}(\mu, \sigma, \xi)$ with finite `loc`, `scale > 0`, finite `shape`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64, shape: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        validate_finite_scalar("shape", shape)?;
+        Ok(Self { loc, scale, shape })
+    }
+
+    /// Location parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $\sigma > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Shape parameter $\xi$ ($\xi > 0$ Fréchet, $\xi = 0$ Gumbel, $\xi < 0$ Weibull).
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+
+    /// Cancellation-free central moments of standardized $Z = (E^{-\xi} - 1)/\xi$ for small $|\xi|$.
+    fn small_xi_std_moments(&self) -> (f64, f64, f64, f64) {
+        let xi = self.shape;
+        let z_of_e = |e: f64| evt_expm1_over_xi(-e.ln(), xi);
+        let mean = quad_adaptive(
+            |e| {
+                if e <= 0.0 {
+                    0.0
+                } else {
+                    (-e).exp() * z_of_e(e)
+                }
+            },
+            0.0,
+            f64::INFINITY,
+            1e-13,
+            1e-13,
+            128,
+        )
+        .0;
+        let central = |p: i32| {
+            quad_adaptive(
+                |e| {
+                    if e <= 0.0 {
+                        0.0
+                    } else {
+                        (-e).exp() * (z_of_e(e) - mean).powi(p)
+                    }
+                },
+                0.0,
+                f64::INFINITY,
+                1e-12,
+                1e-12,
+                128,
+            )
+            .0
+        };
+        (mean, central(2), central(3), central(4))
+    }
+}
+
+impl ContinuousDist for GeneralizedExtremeValue {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if !(lo..=hi).contains(&x) || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        let base = 1.0 + self.shape * z;
+        if base <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        let ln_t = -evt_log1p_over_xi(z, self.shape);
+        let t = ln_t.exp();
+        -self.scale.ln() + (1.0 + self.shape) * ln_t - t
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if x <= lo {
+            return 0.0;
+        }
+        if x >= hi {
+            return 1.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        let t = (-evt_log1p_over_xi(z, self.shape)).exp();
+        (-t).exp()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if x <= lo {
+            return 1.0;
+        }
+        if x >= hi {
+            return 0.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        let t = (-evt_log1p_over_xi(z, self.shape)).exp();
+        -(-t).exp_m1()
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if x <= lo {
+            return f64::NEG_INFINITY;
+        }
+        if x >= hi {
+            return 0.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        -(-evt_log1p_over_xi(z, self.shape)).exp()
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if p == 0.0 {
+            return lo;
+        }
+        if p == 1.0 {
+            return hi;
+        }
+        let w = -p.ln();
+        let z = evt_expm1_over_xi(-w.ln(), self.shape);
+        self.loc + self.scale * z
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if q == 0.0 {
+            return hi;
+        }
+        if q == 1.0 {
+            return lo;
+        }
+        let w = -(-q).ln_1p();
+        let z = evt_expm1_over_xi(-w.ln(), self.shape);
+        self.loc + self.scale * z
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.shape >= 1.0 {
+            return None;
+        }
+        if self.shape.abs() < 1e-12 {
+            return Some(self.loc + self.scale * EULER_GAMMA);
+        }
+        if self.shape.abs() < 1e-4 {
+            let (m, _, _, _) = self.small_xi_std_moments();
+            return Some(self.loc + self.scale * m);
+        }
+        Some(self.loc + self.scale * (tgamma(1.0 - self.shape) - 1.0) / self.shape)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.shape >= 0.5 {
+            return None;
+        }
+        if self.shape.abs() < 1e-12 {
+            return Some(self.scale * self.scale * PI * PI / 6.0);
+        }
+        if self.shape.abs() < 1e-3 {
+            let (_, mu2, _, _) = self.small_xi_std_moments();
+            return Some(self.scale * self.scale * mu2);
+        }
+        let g1 = tgamma(1.0 - self.shape);
+        let g2 = tgamma(1.0 - 2.0 * self.shape);
+        Some(self.scale * self.scale * (g2 - g1 * g1) / (self.shape * self.shape))
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.shape >= 1.0 / 3.0 {
+            return None;
+        }
+        if self.shape.abs() < 1e-12 {
+            return Some(GUMBEL_SKEWNESS);
+        }
+        if self.shape.abs() < 5e-3 {
+            let (_, mu2, mu3, _) = self.small_xi_std_moments();
+            return Some(mu3 / mu2.powf(1.5));
+        }
+        let g1 = tgamma(1.0 - self.shape);
+        let g2 = tgamma(1.0 - 2.0 * self.shape);
+        let g3 = tgamma(1.0 - 3.0 * self.shape);
+        let sign = self.shape.signum();
+        Some(sign * (g3 - 3.0 * g2 * g1 + 2.0 * g1.powi(3)) / (g2 - g1 * g1).powf(1.5))
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.shape >= 0.25 {
+            return None;
+        }
+        if self.shape.abs() < 1e-12 {
+            return Some(2.4);
+        }
+        if self.shape.abs() < 1e-2 {
+            let (_, mu2, _, mu4) = self.small_xi_std_moments();
+            return Some(mu4 / (mu2 * mu2) - 3.0);
+        }
+        let g1 = tgamma(1.0 - self.shape);
+        let g2 = tgamma(1.0 - 2.0 * self.shape);
+        let g3 = tgamma(1.0 - 3.0 * self.shape);
+        let g4 = tgamma(1.0 - 4.0 * self.shape);
+        let v = g2 - g1 * g1;
+        Some((g4 - 4.0 * g3 * g1 + 6.0 * g2 * g1 * g1 - 3.0 * g1.powi(4)) / (v * v) - 3.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        self.scale.ln() + (1.0 + self.shape) * EULER_GAMMA + 1.0
+    }
+
+    fn support(&self) -> (f64, f64) {
+        if self.shape > 0.0 {
+            (self.loc - self.scale / self.shape, f64::INFINITY)
+        } else if self.shape < 0.0 {
+            (f64::NEG_INFINITY, self.loc - self.scale / self.shape)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        }
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let e = -next_open_unit(rng).ln();
+        let z = evt_expm1_over_xi(-e.ln(), self.shape);
+        self.loc + self.scale * z
+    }
+}
+
+/// Generalized Pareto Distribution (GPD) for peaks-over-threshold modeling with
+/// threshold $\mu$, scale $\sigma > 0$, and shape $\xi \in \mathbb{R}$
+/// (matching both Coles 2001 and `scipy.stats.genpareto(c = xi)`).
+///
+/// Exact continuous limit as $\xi \to 0$ recovers the shifted Exponential distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeneralizedPareto {
+    loc: f64,
+    scale: f64,
+    shape: f64,
+}
+
+impl GeneralizedPareto {
+    /// Construct $\text{GPD}(\mu, \sigma, \xi)$ with finite `loc`, `scale > 0`, finite `shape`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(loc: f64, scale: f64, shape: f64) -> SoResult<Self> {
+        validate_finite_scalar("loc", loc)?;
+        validate_positive("scale", scale)?;
+        validate_finite_scalar("shape", shape)?;
+        Ok(Self { loc, scale, shape })
+    }
+
+    /// Threshold (location) parameter $\mu$.
+    #[must_use]
+    pub const fn loc(&self) -> f64 {
+        self.loc
+    }
+
+    /// Scale parameter $\sigma > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Shape parameter $\xi$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+}
+
+impl ContinuousDist for GeneralizedPareto {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if !(lo..=hi).contains(&x) || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        let base = 1.0 + self.shape * z;
+        if base <= 0.0 {
+            return if self.shape == -1.0 && (x - hi).abs() == 0.0 {
+                -self.scale.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let r = evt_log1p_over_xi(z, self.shape);
+        -self.scale.ln() - (1.0 + self.shape) * r
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if x <= lo {
+            return 0.0;
+        }
+        if x >= hi {
+            return 1.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        let r = evt_log1p_over_xi(z, self.shape);
+        -(-r).exp_m1()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if x <= lo {
+            return 1.0;
+        }
+        if x >= hi {
+            return 0.0;
+        }
+        let z = (x - self.loc) / self.scale;
+        let r = evt_log1p_over_xi(z, self.shape);
+        (-r).exp()
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if x <= lo {
+            return 0.0;
+        }
+        if x >= hi {
+            return f64::NEG_INFINITY;
+        }
+        let z = (x - self.loc) / self.scale;
+        -evt_log1p_over_xi(z, self.shape)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if p == 0.0 {
+            return lo;
+        }
+        if p == 1.0 {
+            return hi;
+        }
+        let w = -(-p).ln_1p();
+        self.loc + self.scale * evt_expm1_over_xi(w, self.shape)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        let (lo, hi) = self.support();
+        if q == 0.0 {
+            return hi;
+        }
+        if q == 1.0 {
+            return lo;
+        }
+        let w = -q.ln();
+        self.loc + self.scale * evt_expm1_over_xi(w, self.shape)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.shape < 1.0 {
+            Some(self.loc + self.scale / (1.0 - self.shape))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.shape < 0.5 {
+            let om = 1.0 - self.shape;
+            Some(self.scale * self.scale / (om * om * (1.0 - 2.0 * self.shape)))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.shape < 1.0 / 3.0 {
+            let xi = self.shape;
+            Some(2.0 * (1.0 + xi) * (1.0 - 2.0 * xi).sqrt() / (1.0 - 3.0 * xi))
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.shape < 0.25 {
+            let xi = self.shape;
+            let k = 3.0 * (1.0 - 2.0 * xi) * (2.0 * xi * xi + xi + 3.0)
+                / ((1.0 - 3.0 * xi) * (1.0 - 4.0 * xi));
+            Some(k - 3.0)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        self.scale.ln() + self.shape + 1.0
+    }
+
+    fn support(&self) -> (f64, f64) {
+        if self.shape < 0.0 {
+            (self.loc, self.loc - self.scale / self.shape)
+        } else {
+            (self.loc, f64::INFINITY)
+        }
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        let e = rng.standard_exponential();
+        self.loc + self.scale * evt_expm1_over_xi(e, self.shape)
+    }
+}
+
+/// Classical Type I Pareto distribution on $[x_m, \infty)$ with scale $x_m > 0$
+/// and tail index $\alpha > 0$: $S(x) = (x_m / x)^\alpha$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pareto {
+    scale: f64,
+    shape: f64,
+}
+
+impl Pareto {
+    /// Construct $\text{Pareto}(x_m = \text{scale}, \alpha = \text{shape})$ with both $> 0$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(scale: f64, shape: f64) -> SoResult<Self> {
+        validate_positive("scale", scale)?;
+        validate_positive("shape", shape)?;
+        Ok(Self { scale, shape })
+    }
+
+    /// Lower-bound scale parameter $x_m > 0$.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Tail-index shape parameter $\alpha > 0$.
+    #[must_use]
+    pub const fn shape(&self) -> f64 {
+        self.shape
+    }
+}
+
+impl ContinuousDist for Pareto {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x < self.scale || x.is_infinite() {
+            return f64::NEG_INFINITY;
+        }
+        self.shape.ln() + self.shape * self.scale.ln() - (self.shape + 1.0) * x.ln()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.scale {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return 1.0;
+        }
+        let log_sf = self.shape * (self.scale.ln() - x.ln());
+        -log_sf.exp_m1()
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.scale {
+            return 1.0;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        (self.shape * (self.scale.ln() - x.ln())).exp()
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.scale {
+            0.0
+        } else {
+            self.shape * (self.scale.ln() - x.ln())
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return self.scale;
+        }
+        if p == 1.0 {
+            return f64::INFINITY;
+        }
+        self.scale * (-(-p).ln_1p() / self.shape).exp()
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return f64::INFINITY;
+        }
+        if q == 1.0 {
+            return self.scale;
+        }
+        self.scale * (-q.ln() / self.shape).exp()
+    }
+
+    fn mean(&self) -> Option<f64> {
+        if self.shape > 1.0 {
+            Some(self.shape * self.scale / (self.shape - 1.0))
+        } else {
+            None
+        }
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.shape > 2.0 {
+            let am1 = self.shape - 1.0;
+            Some(self.scale * self.scale * self.shape / (am1 * am1 * (self.shape - 2.0)))
+        } else {
+            None
+        }
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        if self.shape > 3.0 {
+            Some(
+                2.0 * (1.0 + self.shape) / (self.shape - 3.0)
+                    * ((self.shape - 2.0) / self.shape).sqrt(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.shape > 4.0 {
+            let a = self.shape;
+            let num = 6.0 * (a.powi(3) + a * a - 6.0 * a - 2.0);
+            let den = a * (a - 3.0) * (a - 4.0);
+            Some(num / den)
+        } else {
+            None
+        }
+    }
+
+    fn entropy(&self) -> f64 {
+        (self.scale / self.shape).ln() + 1.0 + 1.0 / self.shape
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (self.scale, f64::INFINITY)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.scale * (rng.standard_exponential() / self.shape).exp()
+    }
+}
+
+// =============================================================================
+// 6. Circular & Specialty Distributions
+// =============================================================================
+
+/// Von Mises circular distribution on $[\mu - \pi, \mu + \pi]$ with mean direction
+/// $\mu$ and concentration $\kappa \ge 0$.
+///
+/// Uses overflow-free [`so_special::bessel_i0e`] / [`so_special::bessel_i1e`]
+/// normalization and the exact Best & Fisher (1979) wrapped-Cauchy rejection sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VonMises {
+    mu: f64,
+    kappa: f64,
+}
+
+impl VonMises {
+    /// Construct $\text{VonMises}(\mu, \kappa)$ with finite `mu` and `kappa >= 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
+    pub fn new(mu: f64, kappa: f64) -> SoResult<Self> {
+        validate_finite_scalar("mu", mu)?;
+        validate_non_negative("kappa", kappa)?;
+        Ok(Self { mu, kappa })
+    }
+
+    /// Mean direction $\mu$.
+    #[must_use]
+    pub const fn mu(&self) -> f64 {
+        self.mu
+    }
+
+    /// Concentration parameter $\kappa \ge 0$.
+    #[must_use]
+    pub const fn kappa(&self) -> f64 {
+        self.kappa
+    }
+
+    /// Strictly positive left-tail integral $\int_{-\pi}^{\theta} f(\mu + t)\,dt$ for $\theta \in [-\pi, 0]$.
+    fn left_half_cdf(&self, theta: f64) -> f64 {
+        if theta <= -PI {
+            return 0.0;
+        }
+        if theta >= 0.0 {
+            return 0.5;
+        }
+        if self.kappa == 0.0 {
+            return (theta + PI) / (2.0 * PI);
+        }
+        let ln_norm = -(2.0 * PI).ln() - bessel_i0e(self.kappa).ln();
+        let pdf_theta = |t: f64| -> f64 {
+            let lv = self.kappa * (t.cos() - 1.0) + ln_norm;
+            if lv < -745.0 { 0.0 } else { lv.exp() }
+        };
+        let width = 8.0 / self.kappa.sqrt();
+        let split = (theta - width).max(-PI);
+        let val = if split > -PI && split < theta {
+            let (i1, _) = quad_adaptive(pdf_theta, -PI, split, 0.0, 1e-13, 64);
+            let (i2, _) = quad_adaptive(pdf_theta, split, theta, 0.0, 1e-13, 64);
+            i1 + i2
+        } else {
+            quad_adaptive(pdf_theta, -PI, theta, 0.0, 1e-13, 96).0
+        };
+        val.clamp(0.0, 0.5)
+    }
+}
+
+impl ContinuousDist for VonMises {
+    fn log_pdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let theta = x - self.mu;
+        if !(-PI..=PI).contains(&theta) {
+            return f64::NEG_INFINITY;
+        }
+        self.kappa * (theta.cos() - 1.0) - (2.0 * PI).ln() - bessel_i0e(self.kappa).ln()
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let theta = x - self.mu;
+        if theta <= -PI {
+            return 0.0;
+        }
+        if theta >= PI {
+            return 1.0;
+        }
+        if theta <= 0.0 {
+            self.left_half_cdf(theta)
+        } else {
+            (1.0 - self.left_half_cdf(-theta)).clamp(0.5, 1.0)
+        }
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        let theta = x - self.mu;
+        if theta <= -PI {
+            return 1.0;
+        }
+        if theta >= PI {
+            return 0.0;
+        }
+        if theta >= 0.0 {
+            self.left_half_cdf(-theta)
+        } else {
+            (1.0 - self.left_half_cdf(theta)).clamp(0.5, 1.0)
+        }
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p == 0.0 {
+            return self.mu - PI;
+        }
+        if p == 1.0 {
+            return self.mu + PI;
+        }
+        if p == 0.5 {
+            return self.mu;
+        }
+        if self.kappa == 0.0 {
+            return self.mu + (2.0 * p - 1.0) * PI;
+        }
+        if p > 0.5 {
+            return 2.0 * self.mu - self.ppf(1.0 - p);
+        }
+        let init_theta = (norm_ppf(p) / self.kappa.sqrt()).clamp(-PI + 1e-6, -1e-6);
+        invert_cdf_bracketed(
+            |x| self.cdf(x),
+            |x| self.pdf(x),
+            p,
+            self.mu + init_theta,
+            self.mu - PI,
+            self.mu,
+        )
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q == 0.0 {
+            return self.mu + PI;
+        }
+        if q == 1.0 {
+            return self.mu - PI;
+        }
+        // Exact symmetry around mu: isf(q) - mu = -(ppf(q) - mu).
+        2.0 * self.mu - self.ppf(q)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        Some(self.mu)
+    }
+
+    fn variance(&self) -> Option<f64> {
+        if self.kappa == 0.0 {
+            return Some(PI * PI / 3.0);
+        }
+        let ln_norm = -(2.0 * PI).ln() - bessel_i0e(self.kappa).ln();
+        let (half_m2, _) = quad_adaptive(
+            |t| {
+                let lv = self.kappa * (t.cos() - 1.0) + ln_norm;
+                if lv < -745.0 { 0.0 } else { t * t * lv.exp() }
+            },
+            0.0,
+            PI,
+            1e-13,
+            1e-13,
+            128,
+        );
+        Some(2.0 * half_m2)
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        Some(0.0)
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        if self.kappa == 0.0 {
+            return Some(-1.2);
+        }
+        let ln_norm = -(2.0 * PI).ln() - bessel_i0e(self.kappa).ln();
+        let m2 = self.variance()?;
+        let (half_m4, _) = quad_adaptive(
+            |t| {
+                let lv = self.kappa * (t.cos() - 1.0) + ln_norm;
+                if lv < -745.0 {
+                    0.0
+                } else {
+                    t.powi(4) * lv.exp()
+                }
+            },
+            0.0,
+            PI,
+            1e-13,
+            1e-13,
+            128,
+        );
+        Some((2.0 * half_m4) / (m2 * m2) - 3.0)
+    }
+
+    fn entropy(&self) -> f64 {
+        let i0e = bessel_i0e(self.kappa);
+        if self.kappa == 0.0 {
+            return (2.0 * PI).ln();
+        }
+        let ratio = bessel_i1e(self.kappa) / i0e;
+        (2.0 * PI).ln() + i0e.ln() + self.kappa * (1.0 - ratio)
+    }
+
+    fn support(&self) -> (f64, f64) {
+        (self.mu - PI, self.mu + PI)
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        if self.kappa < 1e-8 {
+            return self.mu + (2.0 * rng.next_f64() - 1.0) * PI;
+        }
+        // Best & Fisher (1979) exact wrapped-Cauchy rejection sampler.
+        let tau = 1.0 + (1.0 + 4.0 * self.kappa * self.kappa).sqrt();
+        let rho = (tau - (2.0 * tau).sqrt()) / (2.0 * self.kappa);
+        let r = (1.0 + rho * rho) / (2.0 * rho);
+        loop {
+            let u1 = rng.next_f64();
+            let u2 = next_open_unit(rng);
+            let z = (PI * u1).cos();
+            let f = (1.0 + r * z) / (r + z);
+            let c = self.kappa * (r - f);
+            if c * (2.0 - c) - u2 > 0.0 || (c > 0.0 && (c / u2).ln() + 1.0 - c >= 0.0) {
+                let u3 = rng.next_f64();
+                let sign = if u3 >= 0.5 { 1.0 } else { -1.0 };
+                return self.mu + sign * f.clamp(-1.0, 1.0).acos();
+            }
+        }
+    }
+}

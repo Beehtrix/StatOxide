@@ -13,8 +13,15 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+numpy.workspace = true
 pyo3.workspace = true
+rayon.workspace = true
 so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-special.workspace = true
 
 [features]
 default = []

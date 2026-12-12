@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -38,26 +39,65 @@ def test_workspace_policy_passes_cleanly() -> None:
 def test_repo_policy_config_uses_three_tier_architecture() -> None:
     cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
     arch = cfg["architecture"]
-    assert arch["tiers"] == {
-        "so-core": "kernel",
-        "statoxide": "surface",
-        "so-py": "surface",
+    tiers: dict[str, str] = arch["tiers"]
+
+    workspace_cargo = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    workspace_crates = {
+        Path(member).name
+        for member in workspace_cargo["workspace"]["members"]
+        if member.startswith("crates/")
     }
-    assert arch["zero_workspace_deps"] == ["so-core"]
-    assert arch["no_build_rs"] == ["so-core"]
+
+    # Every workspace crate is assigned to one of the three architectural tiers.
+    assert set(tiers.keys()) == workspace_crates
+    assert set(tiers.values()) <= {"kernel", "domain", "surface"}
+
+    # Wave 1 kernel foundation and independent surface invariants hold across all waves.
+    required_kernel = {
+        "so-core",
+        "so-special",
+        "so-linalg",
+        "so-autodiff",
+        "so-optim",
+        "so-dist",
+        "so-formula",
+    }
+    kernel_crates = {name for name, tier in tiers.items() if tier == "kernel"}
+    surface_crates = {name for name, tier in tiers.items() if tier == "surface"}
+    assert required_kernel <= kernel_crates
+    assert surface_crates == {"statoxide", "so-py"}
+
+    # Root zero-dependency kernels and build-script prohibition on every kernel crate.
+    assert {"so-core", "so-special"} <= set(arch["zero_workspace_deps"])
+    assert kernel_crates <= set(arch["no_build_rs"])
+
+    # Sibling surfaces must never depend on each other in either direction.
     assert ["statoxide", "so-py"] in arch["independent_siblings"]
-    assert arch["heavy_deps"] == {
+
+    # Heavy dependencies remain strictly isolated to their designated owner crates.
+    required_heavy_deps = {
         "libm": ["so-special"],
         "faer": ["so-linalg"],
         "pyo3": ["so-py"],
         "numpy": ["so-py"],
     }
-    assert cfg["unsafe_audit"]["forbid_crates"] == [
-        "crates/so-core/src/lib.rs",
-        "crates/statoxide/src/lib.rs",
-        "crates/so-py/src/lib.rs",
-    ]
-    assert set(cfg["strict_lint_ratchet"]["required_lints"]) == {
+    for dep, expected_owners in required_heavy_deps.items():
+        assert arch["heavy_deps"][dep] == expected_owners
+
+    # Every pure-Rust crate (all non-FFI crates) forbids unsafe code; the sole audited
+    # unsafe allowlist entry is the Arrow C Data/Stream PyCapsule bridge in `so-py`.
+    pure_rust_lib_rs = {
+        f"crates/{crate}/src/lib.rs" for crate in workspace_crates if crate != "so-py"
+    }
+    assert pure_rust_lib_rs <= set(cfg["unsafe_audit"]["forbid_crates"])
+    allowed_files: dict[str, str] = cfg["unsafe_audit"]["allowed_files"]
+    assert set(allowed_files.keys()) == {"crates/so-py/src/arrow_bridge.rs"}
+    assert all(reason.strip() for reason in allowed_files.values())
+
+    # Strict lint ratchet covers every workspace crate and never drops baseline lints.
+    all_lib_rs = {f"crates/{crate}/src/lib.rs" for crate in workspace_crates}
+    assert all_lib_rs <= set(cfg["strict_lint_ratchet"]["crates"])
+    assert {
         "unreachable_pub",
         "unused_crate_dependencies",
         "clippy::expect_used",
@@ -66,7 +106,7 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
         "clippy::print_stderr",
         "clippy::unused_self",
         "clippy::allow_attributes_without_reason",
-    }
+    } <= set(cfg["strict_lint_ratchet"]["required_lints"])
 
 
 def test_arch_detects_same_tier_cycles_upward_edges_and_heavy_dep_leaks() -> None:

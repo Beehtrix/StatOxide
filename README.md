@@ -15,9 +15,9 @@
 ---
 
 > [!NOTE]
-> **Wave 0 — Clean-Slate Reboot (`0.3.0-alpha.1`):** StatOxide is undergoing a first-principles architectural reboot with a permanent zero-legacy policy. Legacy `v0.2` is preserved on git tag `archive/v0.2-final`.
+> **Wave 1 — Complete Numerical & Statistical Kernel (`0.3.0-alpha.1`):** StatOxide is undergoing a first-principles architectural reboot with a permanent zero-legacy policy. Legacy `v0.2` is preserved on git tag `archive/v0.2-final`.
 >
-> **Wave 0** establishes the 3-tier workspace layout, architecture & oracle verification specifications, supply-chain and lint gates, and minimal compiling workspace scaffolding. Full statistical modeling domains roll out vertically across **Waves 1–5** (see the [Capability Matrix](#capability-matrix--roadmap) below).
+> **Wave 1** ships the complete **Tier 1 Kernel** (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`), the **`statoxide`** pure-Rust kernel facade, and **`so-py`** zero-copy NumPy & Arrow PyCapsule bindings. Higher-level **Tier 2 Modeling Domains** roll out vertically across **Waves 2–5** (see the [Capability Matrix](#capability-matrix--roadmap) below).
 
 ---
 
@@ -62,22 +62,22 @@ StatOxide ships in **vertical closed-loop waves (W0 → W5)**: each wave deliver
 
 ### Tier 1 — Kernel (`kernel`)
 
-| Crate | Planned Scope | Target Wave | Current Status |
+| Crate | Scope | Target Wave | Current Status |
 | :--- | :--- | :---: | :--- |
-| `so-core` | Typed errors (`SoError`), zero-copy `ColumnView`/`TableView` & validity masks, deterministic `SoRng`, unified estimator/result/vcov traits | W0 / W1 | **Wave 0 — Bootstrap** |
-| `so-special` | Audited pure-Rust `libm`-backed special functions (gamma/beta/polygamma/erf/Bessel/non-central tail CDFs & inverses, log-sum-exp) | W1 | Planned (Wave 1) |
-| `so-linalg` | Single authoritative `faer` dense & sparse linalg core (pivoted QR, SVD, Cholesky/LDLT, eigen, CSC/CSR, sandwich contractions) | W1 | Planned (Wave 1) |
-| `so-optim` | L-BFGS-B, Trust-Region, IRLS, Coordinate Descent, Brent/Nelder-Mead, Mehrotra Interior-Point LP/QP | W1 / W2 | Planned (Wave 1–2) |
-| `so-dist` | Continuous, discrete & multivariate probability distributions (PDF/PMF/CDF/SF/ICDF/moments/sampling/bijector supports) | W1 | Planned (Wave 1) |
-| `so-formula` | R/Wilkinson formula parser & design matrix engine (interactions, contrasts, splines, HDFE `\|`, IV blocks, mixed random terms) | W1 | Planned (Wave 1) |
-| `so-autodiff` | Compiled static computation graph, forward/reverse AD & HVP, zero-alloc evaluation buffers, extensible backend trait | W5 | Planned (Wave 5) |
+| `so-core` | Typed `SoError`/`SoResult`, missing-data & domain validation policies, stream-splittable `SoRng`, zero-copy `ColumnView`/`TableView` & `Weights`, unified inference contracts (`ConfInt`, `HypothesisTest`, `VcovKind`, `FitDiagnostics`, `SummaryTable`) | W1 | **Shipped (Wave 1)** |
+| `so-special` | Pure-Rust `libm`-isolated special functions (gamma/beta/polygamma, incomplete gamma/beta & inverses, `erf`/`erfcx`/normal tails/Owen's $T$, Bessel & Lambert $W$, noncentral $\chi^2/t/F$, $_1F_1$/$_2F_1$, quadrature, Bluestein FFT) | W1 | **Shipped (Wave 1)** |
+| `so-linalg` | Single authoritative `faer` dense & sparse core (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`, Kronecker/Khatri–Rao, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, multi-way weighted HDFE) | W1 | **Shipped (Wave 1)** |
+| `so-autodiff` | Forward-mode `Dual` & second-order `HyperDual`, static compiled reverse-mode `CompiledGraph` with zero-alloc workspace, fused $N$-obs likelihood nodes, reverse Cholesky pullback, exact Forward-over-Reverse HVP, extensible backend trait | W1 | **Shipped (Wave 1)** |
+| `so-optim` | Brent/Golden 1D solvers, Strong Wolfe/Armijo line search, Nelder–Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Steihaug–Toint Trust-Region Newton-CG, QR-augmented Levenberg–Marquardt, QR-IRLS, Strong-Rules ElasticNet CD, FISTA, Mehrotra IPM LP/Quantile LP/Convex QP | W1 | **Shipped (Wave 1)** |
+| `so-dist` | 33 continuous, 14 discrete & 8 multivariate/matrix distributions (including Hansen Skew-$t$, GED, survival, continuous-limit GEV/GPD, CMP, Wishart/InverseWishart, LKJ Cholesky), exact samplers, unconstrained `Bijector` Jacobians & `so-autodiff` log-density lowering | W1 | **Shipped (Wave 1)** |
+| `so-formula` | Zero-dependency Wilkinson–Rogers + `fixest` HDFE/IV + `lme4` random-effects formula compiler, R-matching contrasts (`Treatment`/`Sum`/`Helmert`/`Poly`), B-splines & QR-projected natural cubic splines, zero-leakage stateful `FormulaEncoding` | W1 | **Shipped (Wave 1)** |
 
 ### Tier 2 — Modeling Domains (`domain`)
 
 | Crate | Planned Scope | Reference Oracles | Target Wave | Current Status |
 | :--- | :--- | :--- | :---: | :--- |
-| `so-stats` | Descriptive/robust stats, parametric & nonparametric tests, ANOVA, A/B testing (CUPED, mSPRT), multiple testing, resampling, Conformal Prediction | `scipy.stats`, R `stats`, NIST StRD | W1 | Planned (Wave 1) |
-| `so-reg` | OLS/WLS/GLS, GLM/GEE, Discrete Choice, Robust, QuantReg, MixedLM/GLMM, Penalized + Debiased Lasso, Nonparam/GAM, unified HC/HAC/Cluster SEs | `statsmodels`, NIST StRD, R `sandwich`/`lmtest`/`MASS`/`nlme`/`mgcv`, Stata | W1 | Planned (Wave 1) |
+| `so-stats` | Descriptive/robust stats, parametric & nonparametric tests, ANOVA, A/B testing (CUPED, mSPRT), multiple testing, resampling, Conformal Prediction | `scipy.stats`, R `stats`, NIST StRD | W2 | Planned (Wave 2) |
+| `so-reg` | OLS/WLS/GLS, GLM/GEE, Discrete Choice, Robust, QuantReg, MixedLM/GLMM, Penalized + Debiased Lasso, Nonparam/GAM, unified HC/HAC/Cluster SEs | `statsmodels`, NIST StRD, R `sandwich`/`lmtest`/`MASS`/`nlme`/`mgcv`, Stata | W2 | Planned (Wave 2) |
 | `so-panel` | HDFE (`fixest`-grade), FE/RE/FD, 2SLS/LIML/GMM/CUE, Fama-MacBeth, SUR, Staggered DiD (CS/SA/BJS), Synthetic Control/SDID, Sharp/Fuzzy RDD, Event Study | `linearmodels`, R `fixest`/`did`/`rdrobust`, Stata | W2 | Planned (Wave 2) |
 | `so-tsa` | ARIMA/SARIMAX/Auto-ARIMA, Kalman State-Space, ETS/UCM/DFM/Markov-Switching, VAR/SVAR/VECM/Johansen/Local Projections, STL/MSTL/HP, Unit Root, GARCH family/MIDAS/DCC, Realized Vol, MCS | `statsmodels.tsa`, `arch`, R `rugarch` | W2 | Planned (Wave 2) |
 | `so-survival` | Kaplan-Meier, Nelson-Aalen, Log-Rank, Cox PH (ties/strata/time-varying/penalized), Parametric AFT, Fine-Gray competing risks | `lifelines`, R `survival`, Stata | W3 | Planned (Wave 3) |
@@ -90,14 +90,14 @@ StatOxide ships in **vertical closed-loop waves (W0 → W5)**: each wave deliver
 
 | Crate | Scope | Target Wave | Current Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo feature flags | W0–W5 | **Wave 0 — Bootstrap** |
-| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade with zero-copy NumPy + Arrow PyCapsule interop | W0–W5 | **Wave 0 — Bootstrap** |
+| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo feature flags exposing all 7 Wave 1 kernel crates | W1–W5 | **Active (Wave 1 Kernel)** |
+| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing Wave 1 kernel bindings with zero-copy NumPy + Arrow PyCapsule interop | W1–W5 | **Active (Wave 1 Kernel)** |
 
 ---
 
-## Wave 0 Quickstart (Contributor & Verification Setup)
+## Wave 1 Quickstart (Build & Verification Setup)
 
-> Statistical modeling APIs arrive starting in **Wave 1 (`0.3.0-alpha.2`)**. During Wave 0, the commands below verify the workspace bootstrap, policy gates, and lint ratchet.
+> **Wave 1 (`0.3.0-alpha.1`)** ships the complete 7-crate Rust numerical/statistical kernel alongside the `statoxide` kernel facade and `so-py` zero-copy NumPy & Arrow PyCapsule bindings. Higher-level statistical modeling domains (`so-stats`, `so-reg`, `so-panel`, `so-tsa`, and beyond) arrive across **Waves 2–5**.
 
 ### Prerequisites
 

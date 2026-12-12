@@ -5,8 +5,8 @@
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, l2_norm,
-    validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice,
+    col_to_vec, gram_xtwx, l2_norm, validate_finite_mat,
 };
 
 use crate::traits::{OptimStatus, mat_t_vec_mul, mat_vec_mul, vec_dot};
@@ -520,10 +520,156 @@ pub fn solve_lp(
     })
 }
 
+enum QrNormalFactor {
+    Chol(CholeskySolver),
+    Svd(SvdSolver),
+}
+
+impl QrNormalFactor {
+    fn factor(xqx: MatRef<'_, f64>) -> SoResult<Self> {
+        if let Ok(chol) = factor_regularized_spd(xqx) {
+            return Ok(Self::Chol(chol));
+        }
+        Ok(Self::Svd(SvdSolver::factor_thin(xqx)?))
+    }
+
+    fn solve_into(&self, xqx_unreg: MatRef<'_, f64>, rhs: &[f64], out: &mut [f64]) -> SoResult<()> {
+        let sol = match self {
+            Self::Chol(chol) => solve_spd_refined(chol, xqx_unreg, rhs)?,
+            Self::Svd(svd) => col_to_vec(svd.solve_ls(col_ref_from_slice(rhs), None)?.as_ref()),
+        };
+        out.copy_from_slice(&sol);
+        Ok(())
+    }
+}
+
+struct QrSchurContext<'a> {
+    x: MatRef<'a, f64>,
+    y: &'a [f64],
+    xb: &'a [f64],
+    r_b: &'a [f64],
+    r_u: &'a [f64],
+    d: &'a [f64],
+    s: &'a [f64],
+    z: &'a [f64],
+    w: &'a [f64],
+    den: &'a [f64],
+    q: &'a [f64],
+    xqx: MatRef<'a, f64>,
+    factor: &'a QrNormalFactor,
+}
+
+struct QrStepBuf {
+    db: Vec<f64>,
+    dd: Vec<f64>,
+    ds: Vec<f64>,
+    dz: Vec<f64>,
+    dw: Vec<f64>,
+    q_xi: Vec<f64>,
+    rhs: Vec<f64>,
+    xdb: Vec<f64>,
+}
+
+impl QrStepBuf {
+    fn new(n: usize, p: usize) -> Self {
+        Self {
+            db: vec![0.0_f64; p],
+            dd: vec![0.0_f64; n],
+            ds: vec![0.0_f64; n],
+            dz: vec![0.0_f64; n],
+            dw: vec![0.0_f64; n],
+            q_xi: vec![0.0_f64; n],
+            rhs: vec![0.0_f64; p],
+            xdb: vec![0.0_f64; n],
+        }
+    }
+}
+
+/// Solve one Portnoy–Koenker Frisch–Newton step via the analytical diagonal Schur complement
+/// reducing the $(p + n) \times 2 n$ LP KKT system to a $p \times p$ SPD system
+/// $(X^\top Q X) \Delta \beta = X^\top (q \circ \xi) - r_b$.
+///
+/// All back-substitutions divide strictly by $\text{den}_i = z_i s_i + w_i d_i$ (zero
+/// division by tiny $d_i$ or $s_i$), preserving full machine precision at active vertices.
+fn solve_qr_schur_step(
+    ctx: &QrSchurContext<'_>,
+    cdz: &[f64],
+    csw: &[f64],
+    out: &mut QrStepBuf,
+) -> SoResult<()> {
+    for (((q_xi_i, (&di, &si)), ((&yi, &xbi), (&wi, &rui))), ((&cdz_i, &csw_i), &den_i)) in out
+        .q_xi
+        .iter_mut()
+        .zip(ctx.d.iter().zip(ctx.s.iter()))
+        .zip(
+            ctx.y
+                .iter()
+                .zip(ctx.xb.iter())
+                .zip(ctx.w.iter().zip(ctx.r_u.iter())),
+        )
+        .zip(cdz.iter().zip(csw.iter()).zip(ctx.den.iter()))
+    {
+        *q_xi_i = (di * si * (yi - xbi) + di * wi * rui + si * cdz_i - di * csw_i) / den_i;
+    }
+
+    mat_t_vec_mul(ctx.x, &out.q_xi, &mut out.rhs);
+    for (rhs_j, &rb_j) in out.rhs.iter_mut().zip(ctx.r_b.iter()) {
+        *rhs_j -= rb_j;
+    }
+
+    ctx.factor.solve_into(ctx.xqx, &out.rhs, &mut out.db)?;
+    mat_vec_mul(ctx.x, &out.db, &mut out.xdb);
+
+    for (
+        (((dd_i, ds_i), (dz_i, dw_i)), ((&q_xi_i, &qi), (&xdb_i, &rui))),
+        (((&yi, &xbi), (&di, &si)), ((&zi, &wi), ((&cdz_i, &csw_i), &den_i))),
+    ) in out
+        .dd
+        .iter_mut()
+        .zip(out.ds.iter_mut())
+        .zip(out.dz.iter_mut().zip(out.dw.iter_mut()))
+        .zip(
+            out.q_xi
+                .iter()
+                .zip(ctx.q.iter())
+                .zip(out.xdb.iter().zip(ctx.r_u.iter())),
+        )
+        .zip(
+            ctx.y
+                .iter()
+                .zip(ctx.xb.iter())
+                .zip(ctx.d.iter().zip(ctx.s.iter()))
+                .zip(
+                    ctx.z
+                        .iter()
+                        .zip(ctx.w.iter())
+                        .zip(cdz.iter().zip(csw.iter()).zip(ctx.den.iter())),
+                ),
+        )
+    {
+        let dd_val = q_xi_i - qi * xdb_i;
+        *dd_i = dd_val;
+        *ds_i = rui - dd_val;
+
+        let psi = yi - xbi - xdb_i;
+        let common = wi * cdz_i + zi * csw_i - zi * wi * rui;
+        *dz_i = -zi + (common - zi * si * psi) / den_i;
+        *dw_i = -wi + (common + wi * di * psi) / den_i;
+    }
+
+    Ok(())
+}
+
 /// Solve linear Quantile Regression $\min_\beta \sum_{i=1}^n \rho_\tau(y_i - x_i^\top \beta)$
-/// for $\tau \in (0, 1)$ via the Portnoy–Koenker bounded-dual LP formulation:
-/// $$\min_{z, w \ge 0} -y^\top z \quad \text{s.t.} \quad X^\top z = (1 - \tau) X^\top \mathbf{1}_n,\; z + w = \mathbf{1}_n,$$
-/// where the optimal dual multipliers on $X^\top z = (1 - \tau) X^\top \mathbf{1}_n$ equal $-\hat{\beta}$.
+/// for $\tau \in (0, 1)$ via the **Portnoy–Koenker (1997) Frisch–Newton Mehrotra
+/// predictor-corrector interior-point solver** on the bounded-dual LP:
+///
+/// $$\min_{d, s \ge 0} -y^\top d \quad \text{s.t.} \quad X^\top d = (1 - \tau) X^\top \mathbf{1}_n,\; d + s = \mathbf{1}_n.$$
+///
+/// Eliminating $(d, s, z, w)$ analytically via the diagonal weights
+/// $q_i = (z_i / d_i + w_i / s_i)^{-1} = d_i s_i / (z_i s_i + w_i d_i)$ reduces every
+/// Mehrotra predictor and corrector step to a single $p \times p$ SPD Cholesky solve on
+/// $X^\top Q X$ in $O(n p^2 + p^3)$ time with zero $n \times n$ matrix allocations.
 ///
 /// # Errors
 ///
@@ -535,6 +681,7 @@ pub fn solve_quantile_lp(
     tau: f64,
     config: &IpmConfig,
 ) -> SoResult<QuantileLpResult> {
+    config.validate()?;
     let n = x.nrows();
     let p = x.ncols();
     if n == 0 || p == 0 {
@@ -557,45 +704,268 @@ pub fn solve_quantile_lp(
         )));
     }
 
-    let m_lp = p + n;
-    let n_lp = 2 * n;
-    let mut a_lp = Mat::<f64>::zeros(m_lp, n_lp);
-    let mut b_lp = vec![0.0_f64; m_lp];
-    let mut c_lp = vec![0.0_f64; n_lp];
-
-    for (j, b_slot) in b_lp.iter_mut().enumerate().take(p) {
+    // Exact bounded-dual RHS: b_eq = (1 - tau) * X^T * 1_n
+    let mut b_eq = vec![0.0_f64; p];
+    for (j, b_slot) in b_eq.iter_mut().enumerate() {
         let mut col_sum = 0.0_f64;
         for i in 0..n {
-            let xij = x[(i, j)];
-            a_lp[(j, i)] = xij;
-            col_sum += xij;
+            col_sum += x[(i, j)];
         }
         *b_slot = (1.0 - tau) * col_sum;
     }
-    for (i, &yi) in y.iter().enumerate() {
-        a_lp[(p + i, i)] = 1.0;
-        a_lp[(p + i, n + i)] = 1.0;
-        b_lp[p + i] = 1.0;
-        c_lp[i] = -yi;
+
+    // Primal-feasible starting point: d = 1 - tau, s = tau (r_b = 0, r_u = 0 identically)
+    let mut d = vec![1.0 - tau; n];
+    let mut s = vec![tau; n];
+
+    // Dual-feasible OLS warm start via rank-revealing ColPivQrSolver (r_y = 0 identically)
+    let mut beta =
+        match ColPivQrSolver::factor(x, None).and_then(|qr| qr.solve_ls(col_ref_from_slice(y))) {
+            Ok(sol) => col_to_vec(sol.as_ref()),
+            Err(_) => vec![0.0_f64; p],
+        };
+
+    let mut xb = vec![0.0_f64; n];
+    mat_vec_mul(x, &beta, &mut xb);
+    let mean_abs_r: f64 = y
+        .iter()
+        .zip(xb.iter())
+        .map(|(&yi, &xbi)| (yi - xbi).abs())
+        .sum::<f64>()
+        / (n as f64);
+    let delta0 = 0.5 * mean_abs_r.max(1.0);
+    let mut w: Vec<f64> = y
+        .iter()
+        .zip(xb.iter())
+        .map(|(&yi, &xbi)| (yi - xbi).max(0.0) + delta0)
+        .collect();
+    let mut z: Vec<f64> = y
+        .iter()
+        .zip(xb.iter())
+        .map(|(&yi, &xbi)| (xbi - yi).max(0.0) + delta0)
+        .collect();
+
+    let b_norm = (vec_dot(&b_eq, &b_eq) + (n as f64)).sqrt();
+    let c_norm = l2_norm(y);
+
+    let mut xtd = vec![0.0_f64; p];
+    let mut r_b = vec![0.0_f64; p];
+    let mut r_u = vec![0.0_f64; n];
+    let mut r_y = vec![0.0_f64; n];
+    let mut den = vec![0.0_f64; n];
+    let mut q = vec![0.0_f64; n];
+    let zeros = vec![0.0_f64; n];
+    let mut cdz = vec![0.0_f64; n];
+    let mut csw = vec![0.0_f64; n];
+    let mut aff = QrStepBuf::new(n, p);
+    let mut step = QrStepBuf::new(n, p);
+
+    let mut iterations = 0usize;
+    let mut status = OptimStatus::MaxIterations;
+    let mut primal_residual = f64::INFINITY;
+    let mut dual_residual = f64::INFINITY;
+    let mut duality_gap = f64::INFINITY;
+    let mut complementarity = f64::INFINITY;
+
+    for iter in 0..config.max_iter {
+        mat_vec_mul(x, &beta, &mut xb);
+        mat_t_vec_mul(x, &d, &mut xtd);
+
+        for ((rb_j, &beq_j), &xtd_j) in r_b.iter_mut().zip(b_eq.iter()).zip(xtd.iter()) {
+            *rb_j = beq_j - xtd_j;
+        }
+        for ((ru_i, &di), &si) in r_u.iter_mut().zip(d.iter()).zip(s.iter()) {
+            *ru_i = 1.0 - di - si;
+        }
+        for ((((ry_i, &yi), &xbi), &wi), &zi) in r_y
+            .iter_mut()
+            .zip(y.iter())
+            .zip(xb.iter())
+            .zip(w.iter())
+            .zip(z.iter())
+        {
+            *ry_i = yi - xbi - wi + zi;
+        }
+
+        let p_obj = -vec_dot(y, &d);
+        let sum_w: f64 = w.iter().sum();
+        let d_obj = -vec_dot(&b_eq, &beta) - sum_w;
+        let mu = (vec_dot(&d, &z) + vec_dot(&s, &w)) / (2.0 * (n as f64));
+
+        primal_residual = (vec_dot(&r_b, &r_b) + vec_dot(&r_u, &r_u)).sqrt() / (1.0 + b_norm);
+        dual_residual = l2_norm(&r_y) / (1.0 + c_norm);
+        duality_gap = (p_obj - d_obj).abs() / (1.0 + p_obj.abs() + d_obj.abs());
+        complementarity = mu;
+
+        if primal_residual <= config.tol
+            && dual_residual <= config.tol
+            && duality_gap <= config.tol
+            && mu <= config.tol
+        {
+            iterations = iter;
+            status = OptimStatus::Converged;
+            break;
+        }
+        iterations = iter + 1;
+
+        if !p_obj.is_finite() || !d_obj.is_finite() || l2_norm(&beta) > 1e15 {
+            status = OptimStatus::Stagnated;
+            break;
+        }
+
+        for ((den_i, q_i), ((&di, &si), (&zi, &wi))) in den
+            .iter_mut()
+            .zip(q.iter_mut())
+            .zip(d.iter().zip(s.iter()).zip(z.iter().zip(w.iter())))
+        {
+            let denom = (zi * si + wi * di).max(1e-300);
+            *den_i = denom;
+            *q_i = (di * si) / denom;
+        }
+
+        // Form p x p weighted Gram matrix X^T Q X via SIMD GEMM and factor ONCE per iteration
+        let Ok(xqx) = gram_xtwx(x, &q) else {
+            status = OptimStatus::Stagnated;
+            break;
+        };
+        let Ok(factor) = QrNormalFactor::factor(xqx.as_ref()) else {
+            status = OptimStatus::Stagnated;
+            break;
+        };
+
+        let ctx = QrSchurContext {
+            x,
+            y,
+            xb: &xb,
+            r_b: &r_b,
+            r_u: &r_u,
+            d: &d,
+            s: &s,
+            z: &z,
+            w: &w,
+            den: &den,
+            q: &q,
+            xqx: xqx.as_ref(),
+            factor: &factor,
+        };
+
+        // 1. Mehrotra affine-scaling predictor step (cdz = 0, csw = 0)
+        if solve_qr_schur_step(&ctx, &zeros, &zeros, &mut aff).is_err() {
+            status = OptimStatus::Stagnated;
+            break;
+        }
+
+        let alpha_p_aff = max_positive_step(&d, &aff.dd).min(max_positive_step(&s, &aff.ds));
+        let alpha_d_aff = max_positive_step(&z, &aff.dz).min(max_positive_step(&w, &aff.dw));
+
+        let mut mu_aff = 0.0_f64;
+        for ((((&di, &ddi), (&zi, &dzi)), (&si, &dsi)), (&wi, &dwi)) in d
+            .iter()
+            .zip(aff.dd.iter())
+            .zip(z.iter().zip(aff.dz.iter()))
+            .zip(s.iter().zip(aff.ds.iter()))
+            .zip(w.iter().zip(aff.dw.iter()))
+        {
+            mu_aff += (di + alpha_p_aff * ddi) * (zi + alpha_d_aff * dzi)
+                + (si + alpha_p_aff * dsi) * (wi + alpha_d_aff * dwi);
+        }
+        mu_aff /= 2.0 * (n as f64);
+        let sigma = if mu > 0.0 {
+            (mu_aff / mu).powi(3).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // 2. Mehrotra corrector + centering step (reusing the same p x p Cholesky factor)
+        let target_mu = sigma * mu;
+        for ((cdz_i, csw_i), ((&ddi, &dzi), (&dsi, &dwi))) in
+            cdz.iter_mut().zip(csw.iter_mut()).zip(
+                aff.dd
+                    .iter()
+                    .zip(aff.dz.iter())
+                    .zip(aff.ds.iter().zip(aff.dw.iter())),
+            )
+        {
+            *cdz_i = target_mu - ddi * dzi;
+            *csw_i = target_mu - dsi * dwi;
+        }
+        if solve_qr_schur_step(&ctx, &cdz, &csw, &mut step).is_err() {
+            status = OptimStatus::Stagnated;
+            break;
+        }
+
+        let eta = config.step_fraction;
+        let alpha_p =
+            (eta * max_positive_step(&d, &step.dd).min(max_positive_step(&s, &step.ds))).min(1.0);
+        let alpha_d =
+            (eta * max_positive_step(&z, &step.dz).min(max_positive_step(&w, &step.dw))).min(1.0);
+
+        if alpha_p <= 1e-15 && alpha_d <= 1e-15 {
+            status = OptimStatus::Stagnated;
+            break;
+        }
+
+        for (bj, &dbj) in beta.iter_mut().zip(step.db.iter()) {
+            *bj += alpha_d * dbj;
+        }
+        for (((di, &ddi), (si, &dsi)), ((zi, &dzi), (wi, &dwi))) in d
+            .iter_mut()
+            .zip(step.dd.iter())
+            .zip(s.iter_mut().zip(step.ds.iter()))
+            .zip(
+                z.iter_mut()
+                    .zip(step.dz.iter())
+                    .zip(w.iter_mut().zip(step.dw.iter())),
+            )
+        {
+            *di = (*di + alpha_p * ddi).max(1e-30);
+            *si = (*si + alpha_p * dsi).max(1e-30);
+            *zi = (*zi + alpha_d * dzi).max(1e-30);
+            *wi = (*wi + alpha_d * dwi).max(1e-30);
+        }
     }
 
-    let lp = solve_lp(&c_lp, a_lp.as_ref(), &b_lp, config)?;
-    let coef: Vec<f64> = lp.y[..p].iter().map(|&v| -v).collect();
-
-    let mut fitted = vec![0.0_f64; n];
-    mat_vec_mul(x, &coef, &mut fitted);
+    mat_vec_mul(x, &beta, &mut xb);
     let mut check_loss = 0.0_f64;
-    for (&yi, &fi) in y.iter().zip(fitted.iter()) {
+    for (&yi, &fi) in y.iter().zip(xb.iter()) {
         let r = yi - fi;
         check_loss += if r >= 0.0 { tau * r } else { (tau - 1.0) * r };
     }
 
+    let objective = -vec_dot(y, &d);
+    let mut lp_x = Vec::with_capacity(2 * n);
+    lp_x.extend_from_slice(&d);
+    lp_x.extend_from_slice(&s);
+
+    let mut lp_y = Vec::with_capacity(p + n);
+    lp_y.extend(beta.iter().map(|&v| -v));
+    lp_y.extend(w.iter().map(|&v| -v));
+
+    let mut lp_s = Vec::with_capacity(2 * n);
+    lp_s.extend_from_slice(&z);
+    lp_s.extend_from_slice(&w);
+
+    let converged = status == OptimStatus::Converged;
+    let lp_result = LpResult {
+        x: lp_x,
+        y: lp_y,
+        s: lp_s,
+        objective,
+        primal_residual,
+        dual_residual,
+        duality_gap,
+        complementarity,
+        iterations,
+        converged,
+        status,
+    };
+
     Ok(QuantileLpResult {
-        coef,
+        coef: beta,
         check_loss,
-        iterations: lp.iterations,
-        converged: lp.converged,
-        lp_result: lp,
+        iterations,
+        converged,
+        lp_result,
     })
 }
 
@@ -1337,6 +1707,60 @@ mod tests {
                 assert!(loss_p >= q2.check_loss - 1e-10);
             }
         }
+
+        // 3. Large-scale N=2000, p=10 benchmark across extreme and median quantiles
+        //    (verifies O(n p^2 + p^3) Frisch-Newton Schur complement speed & 1e-11 KKT parity)
+        let n_big = 2000usize;
+        let p_big = 10usize;
+        let mut x_big_data = Vec::with_capacity(n_big * p_big);
+        let mut y_big = Vec::with_capacity(n_big);
+        for i in 0..n_big {
+            x_big_data.push(1.0);
+            let mut lin = 2.0;
+            for j in 1..p_big {
+                let v = (((i + 1) * (j + 1)) as f64 * 0.13).sin();
+                x_big_data.push(v);
+                lin += ((j + 1) as f64) * 0.5 * v;
+            }
+            y_big.push(lin + ((i as f64) * 0.37).cos() * 0.8);
+        }
+        let x_big = mat_from_row_major(&x_big_data, n_big, p_big).unwrap();
+        for &q_tau in &[0.05, 0.5, 0.95] {
+            let qr = solve_quantile_lp(x_big.as_ref(), &y_big, q_tau, &cfg).unwrap();
+            assert!(
+                qr.converged,
+                "tau={q_tau}: status={:?}, p={:.2e}, d={:.2e}, gap={:.2e}, mu={:.2e}",
+                qr.lp_result.status,
+                qr.lp_result.primal_residual,
+                qr.lp_result.dual_residual,
+                qr.lp_result.duality_gap,
+                qr.lp_result.complementarity
+            );
+            assert!(qr.lp_result.primal_residual < 1e-10);
+            assert!(qr.lp_result.dual_residual < 1e-10);
+            assert!(qr.lp_result.duality_gap < 1e-10);
+            assert!(qr.lp_result.complementarity < 1e-10);
+            assert!(
+                qr.iterations < 40,
+                "tau={q_tau} took {} iters",
+                qr.iterations
+            );
+        }
+
+        // 4. Rank-deficient design (col 2 = col 0 + col 1) handled cleanly without singularity failure
+        let mut x_def_data = Vec::with_capacity(12 * 3);
+        let mut y_def = Vec::with_capacity(12);
+        for i in 0..12 {
+            let xi = i as f64;
+            x_def_data.extend_from_slice(&[1.0, xi, 1.0 + xi]);
+            y_def.push(1.0 + 2.0 * xi + xi.sin());
+        }
+        let x_def = mat_from_row_major(&x_def_data, 12, 3).unwrap();
+        let qr_def = solve_quantile_lp(x_def.as_ref(), &y_def, 0.5, &cfg).unwrap();
+        assert!(qr_def.converged);
+        assert!(qr_def.lp_result.primal_residual < 1e-10);
+        assert!(qr_def.lp_result.dual_residual < 1e-10);
+        assert!(qr_def.lp_result.complementarity < 1e-10);
     }
 
     #[test]
