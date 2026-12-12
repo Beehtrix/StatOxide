@@ -1,0 +1,55 @@
+//! Pure-Rust nuisance learners, CART decision trees, Honest Random Forests,
+//! Generalized Random Forests (Regression, Quantile, Causal, IV), and 256-bin
+//! Histogram GBDT for StatOxide.
+//!
+//! `so-learners` lives in the `domain` tier and is 100% pure Rust + Rayon with
+//! zero C/C++ ML FFI dependencies, `#![forbid(unsafe_code)]`, and zero panics in
+//! library code.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::expect_used,
+        clippy::unwrap_used,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
+
+pub mod forest;
+pub mod gbdt;
+pub mod grf;
+pub mod linear_learners;
+pub mod traits;
+pub mod tree;
+pub(crate) mod utils;
+
+pub use forest::{
+    ForestConfig, RandomForestClassifier, RandomForestClassifierFactory, RandomForestRegressor,
+    RandomForestRegressorFactory, SparseForestWeights,
+};
+pub use gbdt::{
+    GbdtConfig, GbdtLoss, GbdtNode, GbdtTree, HistGbdtClassifier, HistGbdtClassifierFactory,
+    HistGbdtRegressor, HistGbdtRegressorFactory,
+};
+pub use grf::{
+    GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest,
+};
+pub use linear_learners::{
+    ElasticNetLearner, FittedElasticNet, FittedPenalizedLogit, FittedRidge,
+    FittedSplineGamClassifier, FittedSplineGamRegressor, PenalizedLogitLearner, RidgeLearner,
+    SplineBasisKind, SplineGamLearner,
+};
+pub use traits::{ClassifierFactory, LearnerSpec, Predictor, ProbPredictor, RegressorFactory};
+pub use tree::{
+    DecisionTreeClassifier, DecisionTreeClassifierFactory, DecisionTreeRegressor,
+    DecisionTreeRegressorFactory, TreeConfig, TreeCriterion, TreeNode,
+};
+
+#[cfg(test)]
+mod tests;

@@ -12,6 +12,7 @@ members = [
     "crates/so-reg",
     "crates/so-panel",
     "crates/so-tsa",
+    "crates/so-learners",
     "crates/statoxide",
     "crates/so-py",
 ]

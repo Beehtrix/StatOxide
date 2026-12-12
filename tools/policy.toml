@@ -34,6 +34,7 @@ so-stats = "domain"
 so-reg = "domain"
 so-panel = "domain"
 so-tsa = "domain"
+so-learners = "domain"
 statoxide = "surface"
 so-py = "surface"
 
@@ -56,6 +57,7 @@ forbid_crates = [
     "crates/so-reg/src/lib.rs",
     "crates/so-panel/src/lib.rs",
     "crates/so-tsa/src/lib.rs",
+    "crates/so-learners/src/lib.rs",
     "crates/statoxide/src/lib.rs",
 ]
 
@@ -86,6 +88,7 @@ crates = [
     "crates/so-reg/src/lib.rs",
     "crates/so-panel/src/lib.rs",
     "crates/so-tsa/src/lib.rs",
+    "crates/so-learners/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
 ]

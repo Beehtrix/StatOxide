@@ -1,0 +1,24 @@
+[package]
+name = "so-learners"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust nuisance learners, CART trees, Honest Random Forests, Generalized Random Forests (Causal, Quantile, IV), and 256-bin Histogram GBDT for StatOxide."
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-formula.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-reg.workspace = true
+so-special.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
