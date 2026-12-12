@@ -5,11 +5,17 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Kernel error types, missing-data policies, and numerical validation primitives for StatOxide."
+description = "Kernel error types, policies, deterministic RNG, zero-copy tabular views, and unified inference contracts for StatOxide."
 
 [dependencies]
+indexmap.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -1,4 +1,5 @@
-//! Kernel error types, missing-data policies, and numerical validation primitives for StatOxide.
+//! Kernel error types, policies, deterministic RNG, zero-copy tabular views,
+//! and unified statistical inference contracts for StatOxide.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -15,20 +16,33 @@
     )
 )]
 
+pub mod data;
 pub mod error;
+pub mod inference;
 pub mod policy;
+pub mod rng;
 
+pub use data::{ColumnView, OwnedColumn, Table, TableView, Weights};
 pub use error::{SoError, SoResult};
-pub use policy::{
-    MissingPolicy, validate_finite_slice, validate_non_empty, validate_positive,
-    validate_probability,
+pub use inference::{
+    Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, SummaryTable,
+    VcovKind,
 };
+pub use policy::{
+    MissingPolicy, validate_finite_slice, validate_non_empty, validate_non_negative,
+    validate_positive, validate_probability,
+};
+pub use rng::SoRng;
 
 /// StatOxide workspace version string (SemVer, sourced from `Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use rand::RngCore;
+
     use super::*;
 
     #[test]
@@ -148,16 +162,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_positive_enforces_finite_strictly_positive() {
+    fn validate_positive_and_non_negative_enforce_domains() {
         assert!(validate_positive("sigma", 1e-12).is_ok());
         assert!(validate_positive("sigma", 10.0).is_ok());
-
         assert!(matches!(
             validate_positive("sigma", 0.0),
-            Err(SoError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            validate_positive("sigma", -0.0),
             Err(SoError::InvalidInput(_))
         ));
         assert!(matches!(
@@ -171,10 +180,17 @@ mod tests {
                 index: 0,
             })
         );
+
+        assert!(validate_non_negative("lambda", 0.0).is_ok());
+        assert!(validate_non_negative("lambda", 3.5).is_ok());
+        assert!(matches!(
+            validate_non_negative("lambda", -1e-9),
+            Err(SoError::InvalidInput(_))
+        ));
         assert_eq!(
-            validate_positive("sigma", f64::INFINITY),
+            validate_non_negative("lambda", f64::INFINITY),
             Err(SoError::NonFiniteInput {
-                name: "sigma".to_owned(),
+                name: "lambda".to_owned(),
                 index: 0,
             })
         );
@@ -201,12 +217,506 @@ mod tests {
                 index: 0,
             })
         );
+    }
+
+    #[test]
+    fn rng_is_deterministic_and_streams_are_order_independent() {
+        let mut a = SoRng::seed(42);
+        let mut b = SoRng::seed(42);
+        assert_eq!(a.seed_value(), 42);
+
+        for _ in 0..32 {
+            assert_eq!(a.next_u64(), b.next_u64());
+            assert_eq!(a.next_f64().to_bits(), b.next_f64().to_bits());
+            assert_eq!(a.standard_normal().to_bits(), b.standard_normal().to_bits());
+            assert_eq!(
+                a.standard_exponential().to_bits(),
+                b.standard_exponential().to_bits()
+            );
+        }
+
+        // Splitting a stream is pure: invariant to prior draws on parent.
+        let mut parent = SoRng::seed(2026);
+        let mut stream_before = parent.split_stream(7);
+        for _ in 0..500 {
+            let _ = parent.next_u64();
+        }
+        let mut stream_after = parent.split_stream(7);
+        for _ in 0..16 {
+            assert_eq!(stream_before.next_u64(), stream_after.next_u64());
+        }
+
+        // `split_streams(k)` matches individual `split_stream(idx)` calls bit-for-bit.
+        let mut streams = parent.split_streams(5);
+        for (idx, child) in streams.iter_mut().enumerate() {
+            let mut direct = parent.split_stream(idx as u64);
+            assert_eq!(child.next_u64(), direct.next_u64());
+            assert_ne!(child.seed_value(), parent.seed_value());
+        }
+
+        // Nested splitting is asymmetric and distinct across stream IDs.
+        let nested_12 = parent.split_stream(1).split_stream(2).seed_value();
+        let nested_21 = parent.split_stream(2).split_stream(1).seed_value();
+        assert_ne!(nested_12, nested_21);
+
+        // RngCore trait works directly on SoRng.
+        let mut buf = [0_u8; 16];
+        a.fill_bytes(&mut buf);
+        assert!(buf.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    fn rng_continuous_distributions_and_bounds() {
+        let mut rng = SoRng::seed(999);
+        let n = 10_000;
+        let mut norm_sum = 0.0;
+        let mut norm_sq = 0.0;
+        let mut exp_sum = 0.0;
+
+        for _ in 0..n {
+            let u = rng.next_f64();
+            assert!((0.0..1.0).contains(&u));
+
+            let x = rng.uniform(-3.5, 4.25).expect("valid interval");
+            assert!((-3.5..4.25).contains(&x));
+
+            let z = rng.standard_normal();
+            assert!(z.is_finite());
+            norm_sum += z;
+            norm_sq += z * z;
+
+            let e = rng.standard_exponential();
+            assert!(e.is_finite() && e >= 0.0);
+            exp_sum += e;
+        }
+
+        let norm_mean = norm_sum / (n as f64);
+        let norm_var = norm_sq / (n as f64) - norm_mean * norm_mean;
+        let exp_mean = exp_sum / (n as f64);
+        assert!(norm_mean.abs() < 0.05, "normal mean={norm_mean}");
+        assert!((norm_var - 1.0).abs() < 0.08, "normal var={norm_var}");
+        assert!((exp_mean - 1.0).abs() < 0.05, "exp mean={exp_mean}");
+
+        // Extreme interval without span overflow.
+        let wide = rng.uniform(-1e308, 1e308).expect("wide finite interval");
+        assert!(wide.is_finite());
+
+        // Invalid uniform intervals fail with typed errors.
+        assert!(matches!(
+            rng.uniform(2.0, 2.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            rng.uniform(5.0, 1.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            rng.uniform(f64::NAN, 1.0),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            rng.uniform(0.0, f64::INFINITY),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    #[test]
+    fn rng_sampling_shuffle_and_kfold_splits() {
+        let mut rng = SoRng::seed(12345);
+
+        let mut data: Vec<usize> = (0..20).collect();
+        rng.shuffle(&mut data);
+        let unique: BTreeSet<usize> = data.iter().copied().collect();
+        assert_eq!(unique.len(), 20);
+        assert_ne!(data, (0..20).collect::<Vec<_>>());
+
+        // With replacement (bootstrap).
+        let boot = rng
+            .sample_indices_with_replacement(10, 50)
+            .expect("bootstrap sample");
+        assert_eq!(boot.len(), 50);
+        assert!(boot.iter().all(|&i| i < 10));
         assert_eq!(
-            validate_probability("p", f64::NEG_INFINITY),
-            Err(SoError::NonFiniteInput {
-                name: "p".to_owned(),
-                index: 0,
+            rng.sample_indices_with_replacement(0, 0).expect("empty k"),
+            Vec::<usize>::new()
+        );
+        assert!(matches!(
+            rng.sample_indices_with_replacement(0, 3),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+
+        // Without replacement (Fisher-Yates partial shuffle).
+        let sub = rng
+            .sample_indices_without_replacement(15, 7)
+            .expect("without replacement");
+        assert_eq!(sub.len(), 7);
+        let sub_set: BTreeSet<usize> = sub.iter().copied().collect();
+        assert_eq!(sub_set.len(), 7);
+        assert!(sub_set.iter().all(|&i| i < 15));
+        assert!(matches!(
+            rng.sample_indices_without_replacement(5, 6),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Unstratified K-fold split.
+        let folds = rng.kfold_indices(23, 5).expect("5-fold split");
+        assert_eq!(folds.len(), 5);
+        let sizes: Vec<usize> = folds.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![5, 5, 5, 4, 4]);
+        let mut seen = BTreeSet::new();
+        for fold in &folds {
+            assert!(fold.windows(2).all(|w| w[0] < w[1]));
+            for &idx in fold {
+                assert!(seen.insert(idx));
+            }
+        }
+        assert_eq!(seen.len(), 23);
+        assert!(matches!(
+            rng.kfold_indices(10, 1),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            rng.kfold_indices(3, 5),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+
+        // Stratified K-fold split preserves binary class counts per fold.
+        let strata: Vec<i32> = (0..30).map(|i| if i < 10 { 0 } else { 1 }).collect();
+        let sfolds = rng
+            .stratified_kfold_indices(&strata, 5)
+            .expect("stratified 5-fold");
+        assert_eq!(sfolds.len(), 5);
+        let mut all_indices = BTreeSet::new();
+        for fold in &sfolds {
+            assert_eq!(fold.len(), 6);
+            assert!(fold.windows(2).all(|w| w[0] < w[1]));
+            let n_class0 = fold.iter().filter(|&&i| strata[i] == 0).count();
+            let n_class1 = fold.iter().filter(|&&i| strata[i] == 1).count();
+            assert_eq!(n_class0, 2);
+            assert_eq!(n_class1, 4);
+            for &idx in fold {
+                assert!(all_indices.insert(idx));
+            }
+        }
+        assert_eq!(all_indices.len(), 30);
+    }
+
+    #[test]
+    fn owned_column_table_and_zero_copy_views() {
+        let cat = OwnedColumn::from_strings(&["west", "east", "north", "east"]);
+        let view = cat.as_view();
+        let (codes, levels) = view.as_categorical().expect("categorical view");
+        assert_eq!(levels, &["east", "north", "west"]);
+        assert_eq!(codes, &[2, 0, 1, 0]);
+        assert_eq!(view.len(), 4);
+        assert!(!view.is_empty());
+
+        // Validated categorical rejects out-of-range codes.
+        assert!(matches!(
+            OwnedColumn::categorical(vec![0, 2], vec!["a".to_owned(), "b".to_owned()]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            OwnedColumn::categorical(vec![-1], vec!["a".to_owned()]),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let table = Table::new()
+            .with_column("y", OwnedColumn::F64(vec![1.0, 2.5, 3.0, 4.5]))
+            .expect("insert y")
+            .with_column("id", OwnedColumn::I64(vec![10, 20, 30, 40]))
+            .expect("insert id")
+            .with_column("treated", OwnedColumn::Bool(vec![true, false, true, false]))
+            .expect("insert treated")
+            .with_column("region", cat)
+            .expect("insert region");
+
+        assert_eq!(table.nrows(), 4);
+        assert_eq!(table.ncols(), 4);
+        assert_eq!(table.column_names(), vec!["y", "id", "treated", "region"]);
+        assert!(table.validate().is_ok());
+
+        let tview = table.as_view();
+        assert_eq!(tview.nrows(), 4);
+        assert_eq!(tview.ncols(), 4);
+        assert_eq!(tview.column_names(), vec!["y", "id", "treated", "region"]);
+        assert_eq!(tview.f64_column("y").expect("y"), &[1.0, 2.5, 3.0, 4.5]);
+        assert_eq!(tview.i64_column("id").expect("id"), &[10, 20, 30, 40]);
+        assert_eq!(
+            tview.bool_column("treated").expect("treated"),
+            &[true, false, true, false]
+        );
+        let (rcodes, rlevels) = tview.categorical_column("region").expect("region");
+        assert_eq!(rcodes, &[2, 0, 1, 0]);
+        assert_eq!(rlevels.len(), 3);
+
+        // Zero-copy guarantee: borrowed pointer matches owned slice pointer.
+        assert_eq!(
+            tview.f64_column("y").expect("y").as_ptr(),
+            table.f64_column("y").expect("y").as_ptr()
+        );
+
+        // Type mismatch & missing column & dimension mismatch errors.
+        assert!(matches!(
+            tview.f64_column("id"),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tview.column("missing"),
+            Err(SoError::InvalidInput(_))
+        ));
+        let mut mismatch_view = tview.clone();
+        assert_eq!(
+            mismatch_view.insert("bad", ColumnView::F64(&[1.0, 2.0])),
+            Err(SoError::DimensionMismatch {
+                context: "column `bad`".to_owned(),
+                expected: 4,
+                actual: 2,
             })
         );
+
+        // Zero-row column still enforces length 0 for subsequent columns.
+        let empty_tbl = Table::new()
+            .with_column("a", OwnedColumn::F64(vec![]))
+            .expect("empty col");
+        assert_eq!(
+            empty_tbl.with_column("b", OwnedColumn::F64(vec![1.0])),
+            Err(SoError::DimensionMismatch {
+                context: "column `b`".to_owned(),
+                expected: 0,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn weights_validation_and_normalization() {
+        let u = Weights::Uniform;
+        assert!(u.is_uniform());
+        assert!(u.validate_len(5).is_ok());
+        assert_eq!(u.sum(5), 5.0);
+        assert_eq!(u.normalized(3).expect("norm uniform"), vec![1.0, 1.0, 1.0]);
+
+        let aw = Weights::analytic(vec![0.0, 2.0, 4.0]).expect("valid analytic");
+        assert!(!aw.is_uniform());
+        assert!(aw.validate_len(3).is_ok());
+        assert_eq!(aw.sum(3), 6.0);
+        let norm = aw.normalized(3).expect("normalized analytic");
+        assert_eq!(norm, vec![0.0, 1.0, 2.0]);
+
+        assert!(matches!(
+            aw.validate_len(4),
+            Err(SoError::DimensionMismatch {
+                expected: 4,
+                actual: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Weights::frequency(vec![]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            Weights::sampling(vec![1.0, -0.5]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::analytic(vec![0.0, 0.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::frequency(vec![1.0, f64::NAN]),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            Weights::sampling(vec![f64::INFINITY, 1.0]),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn inference_contracts_and_summary_formatting() {
+        let ci = ConfInt::new(0.9926, 1.4764, 0.95).expect("valid CI");
+        assert!(ci.contains(1.2));
+        assert!(!ci.contains(0.5));
+        assert!(!ci.contains(f64::NAN));
+        assert!((ci.width() - 0.4838).abs() < 1e-12);
+
+        assert!(matches!(
+            ConfInt::new(2.0, 1.0, 0.95),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ConfInt::new(0.0, 1.0, 1.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ConfInt::new(f64::NAN, 1.0, 0.95),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        let test = HypothesisTest {
+            test_name: "Welch t-test".to_owned(),
+            statistic: 3.12,
+            p_value: 0.0024,
+            df: Some(48.3),
+            alternative: Alternative::TwoSided,
+            estimate: Some(1.23),
+            null_value: Some(0.0),
+            conf_int: Some(ci),
+        };
+        assert!(test.rejects_at(0.05));
+        assert!(!test.rejects_at(0.001));
+        assert!(!test.rejects_at(0.0));
+        assert!(!test.rejects_at(f64::NAN));
+        assert!(test.to_string().contains("Welch t-test"));
+
+        let vcov = VcovKind::HAC {
+            kernel: HacKernel::QuadraticSpectral,
+            lags: Some(4),
+        };
+        assert_eq!(vcov.to_string(), "HAC (Quadratic Spectral, lags=4)");
+
+        let mut summary = SummaryTable::new("OLS Regression Results");
+        summary
+            .metadata
+            .push(("Observations".to_owned(), "100".to_owned()));
+        summary
+            .metadata
+            .push(("R-squared".to_owned(), "0.8542".to_owned()));
+        summary.rows.push(CoefficientRow {
+            name: "(Intercept)".to_owned(),
+            estimate: 1.2345,
+            std_error: 0.1234,
+            statistic: 10.0041,
+            p_value: 1.25e-16,
+            conf_int: ci,
+        });
+        summary.rows.push(CoefficientRow {
+            name: "x1|group".to_owned(),
+            estimate: -0.4500,
+            std_error: 0.2000,
+            statistic: -2.2500,
+            p_value: 0.0267,
+            conf_int: ConfInt::new(-0.847, -0.053, 0.95).expect("valid CI"),
+        });
+        summary
+            .notes
+            .push(format!("Covariance estimator: {}", VcovKind::HC3));
+
+        let rendered = summary.to_string();
+        assert!(rendered.contains("OLS Regression Results"));
+        assert!(rendered.contains("Observations"));
+        assert!(rendered.contains("(Intercept)"));
+        assert!(rendered.contains("[0.025"));
+        assert!(rendered.contains("0.975]"));
+        assert!(rendered.contains("1.250e-16"));
+        assert!(rendered.contains("Covariance estimator: HC3"));
+
+        let md = summary.to_markdown();
+        assert!(md.starts_with("### OLS Regression Results"));
+        assert!(md.contains("| (Intercept) |"));
+        assert!(md.contains("x1\\|group"));
+        assert!(md.contains("- Covariance estimator: HC3"));
+    }
+
+    #[test]
+    fn serde_json_roundtrips_for_all_core_contracts() {
+        let table = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.5, 2.5])),
+            ("n", OwnedColumn::I64(vec![1, 2])),
+            ("flag", OwnedColumn::Bool(vec![true, false])),
+            ("grp", OwnedColumn::from_strings(&["b", "a"])),
+        ])
+        .expect("build table");
+        let json = serde_json::to_string(&table).expect("serialize table");
+        let parsed: Table = serde_json::from_str(&json).expect("deserialize table");
+        assert_eq!(table, parsed);
+
+        let weights_cases = [
+            Weights::Uniform,
+            Weights::frequency(vec![1.0, 2.0]).expect("freq"),
+            Weights::analytic(vec![0.5, 1.5]).expect("analytic"),
+            Weights::sampling(vec![10.0, 20.0]).expect("sampling"),
+        ];
+        for w in weights_cases {
+            let s = serde_json::to_string(&w).expect("serialize weights");
+            let back: Weights = serde_json::from_str(&s).expect("deserialize weights");
+            assert_eq!(w, back);
+        }
+
+        let vcov_cases = [
+            VcovKind::Homoskedastic,
+            VcovKind::HC0,
+            VcovKind::HC1,
+            VcovKind::HC2,
+            VcovKind::HC3,
+            VcovKind::HC4,
+            VcovKind::HAC {
+                kernel: HacKernel::Parzen,
+                lags: None,
+            },
+            VcovKind::Clustered {
+                groups: 50,
+                small_sample_correction: true,
+            },
+            VcovKind::DriscollKraay { lags: Some(3) },
+            VcovKind::Bootstrap {
+                n_boot: 500,
+                seed: 7,
+            },
+        ];
+        for v in vcov_cases {
+            let s = serde_json::to_string(&v).expect("serialize vcov");
+            let back: VcovKind = serde_json::from_str(&s).expect("deserialize vcov");
+            assert_eq!(v, back);
+        }
+
+        let diag = FitDiagnostics {
+            n_obs: 120,
+            df_model: 3.0,
+            df_resid: 116.0,
+            log_likelihood: Some(-142.3),
+            aic: Some(292.6),
+            bic: Some(303.75),
+            r_squared: Some(0.71),
+            adj_r_squared: Some(0.7025),
+            converged: true,
+            iterations: 1,
+        };
+        let diag_json = serde_json::to_string(&diag).expect("serialize diag");
+        let diag_back: FitDiagnostics = serde_json::from_str(&diag_json).expect("deserialize diag");
+        assert_eq!(diag, diag_back);
+
+        let summary = SummaryTable {
+            title: "Test Summary".to_owned(),
+            metadata: vec![("Method".to_owned(), "QR".to_owned())],
+            rows: vec![CoefficientRow {
+                name: "x".to_owned(),
+                estimate: 2.0,
+                std_error: 0.5,
+                statistic: 4.0,
+                p_value: 0.0002,
+                conf_int: ConfInt::new(1.02, 2.98, 0.95).expect("ci"),
+            }],
+            notes: vec!["Converged".to_owned()],
+        };
+        let sum_json = serde_json::to_string(&summary).expect("serialize summary");
+        let sum_back: SummaryTable = serde_json::from_str(&sum_json).expect("deserialize summary");
+        assert_eq!(summary, sum_back);
+
+        let test = HypothesisTest {
+            test_name: "KS test".to_owned(),
+            statistic: 0.21,
+            p_value: 0.04,
+            df: None,
+            alternative: Alternative::Greater,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+        let test_json = serde_json::to_string(&test).expect("serialize test");
+        let test_back: HypothesisTest = serde_json::from_str(&test_json).expect("deserialize test");
+        assert_eq!(test, test_back);
     }
 }

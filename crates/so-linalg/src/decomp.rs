@@ -1,0 +1,1252 @@
+//! Numerically stable dense matrix decompositions and linear solvers backed by `faer`.
+//!
+//! All solvers validate non-empty dimensions and finite entries up front and return
+//! typed [`SoError`] diagnostics rather than silently corrupting results or panicking.
+
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::LltError;
+use faer::linalg::householder::{
+    apply_block_householder_sequence_on_the_left_in_place_scratch,
+    apply_block_householder_sequence_on_the_left_in_place_with_conj,
+    apply_block_householder_sequence_transpose_on_the_left_in_place_scratch,
+    apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj,
+};
+use faer::linalg::matmul::matmul;
+use faer::linalg::solvers::{ColPivQr, DenseSolveCore, Llt, PartialPivLu, Solve};
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Col, ColRef, Conj, Mat, MatRef, Side};
+use so_core::{SoError, SoResult};
+
+use crate::view::{symmetrize_in_place, validate_finite_col, validate_finite_mat};
+
+fn validate_non_empty_mat(context: &str, a: MatRef<'_, f64>) -> SoResult<()> {
+    if a.nrows() == 0 || a.ncols() == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: matrix must be non-empty, got {}x{}",
+            a.nrows(),
+            a.ncols()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_square_mat(context: &str, a: MatRef<'_, f64>) -> SoResult<()> {
+    validate_non_empty_mat(context, a)?;
+    if a.nrows() != a.ncols() {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} (must be square)"),
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_opt_tol(name: &str, tol: Option<f64>) -> SoResult<Option<f64>> {
+    if let Some(t) = tol {
+        if !t.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: name.to_owned(),
+                index: 0,
+            });
+        }
+        if t < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "`{name}` must be non-negative, got {t}"
+            )));
+        }
+        Ok(Some(t))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Rank-revealing column-pivoted QR solver ($A \Pi = Q R$).
+///
+/// Preferred solver for ordinary/weighted least squares and ill-conditioned design
+/// matrices (e.g., NIST StRD benchmarks) because it avoids squaring the condition
+/// number via normal equations $X^\top X$.
+///
+/// Rank-deficient systems are solved via the basic pivoted least-squares convention
+/// (aliased / linearly dependent columns receive coefficient `0.0`, matching LINPACK
+/// `dqrdc2` and R `lm.fit`).
+#[derive(Debug, Clone)]
+pub struct ColPivQrSolver {
+    inner: ColPivQr<f64>,
+    nrows: usize,
+    ncols: usize,
+    rank: usize,
+    effective_tol: f64,
+}
+
+impl ColPivQrSolver {
+    /// Compute the column-pivoted QR factorization of `a`.
+    ///
+    /// `tol` is a relative tolerance multiplied by $\max_i |R_{ii}|$; when `None`,
+    /// defaults to $\max(m, n) \cdot \varepsilon_{\text{mach}}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `a` is empty or `tol` is negative, or
+    /// [`SoError::NonFiniteInput`] if `a` or `tol` contains non-finite values.
+    pub fn factor(a: MatRef<'_, f64>, tol: Option<f64>) -> SoResult<Self> {
+        validate_non_empty_mat("ColPivQrSolver::factor", a)?;
+        validate_finite_mat("a", a)?;
+        let tol = validate_opt_tol("tol", tol)?;
+
+        let nrows = a.nrows();
+        let ncols = a.ncols();
+        let inner = a.col_piv_qr();
+
+        let r = inner.thin_R();
+        let k = nrows.min(ncols);
+        let mut max_diag = 0.0_f64;
+        for i in 0..k {
+            max_diag = max_diag.max(r[(i, i)].abs());
+        }
+
+        let rel = tol.unwrap_or_else(|| (nrows.max(ncols) as f64) * f64::EPSILON);
+        let effective_tol = rel * max_diag;
+
+        let mut rank = 0usize;
+        if max_diag > 0.0 {
+            for i in 0..k {
+                if r[(i, i)].abs() > effective_tol {
+                    rank = i + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok(Self {
+            inner,
+            nrows,
+            ncols,
+            rank,
+            effective_tol,
+        })
+    }
+
+    /// Number of rows $m$ of the factored matrix.
+    #[must_use]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    /// Number of columns $p$ of the factored matrix.
+    #[must_use]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Numerical rank $r \le \min(m, p)$ determined from the diagonal of $R$.
+    #[must_use]
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Effective absolute diagonal threshold applied to $|R_{ii}|$ for rank detection.
+    #[must_use]
+    pub fn tolerance(&self) -> f64 {
+        self.effective_tol
+    }
+
+    /// Returns `true` if `self.rank() == self.nrows().min(self.ncols())`.
+    #[must_use]
+    pub fn is_full_rank(&self) -> bool {
+        self.rank == self.nrows.min(self.ncols)
+    }
+
+    /// Column pivot order: `pivot_order()[j]` is the original column index placed
+    /// at pivoted position `j`.
+    #[must_use]
+    pub fn pivot_order(&self) -> Vec<usize> {
+        self.inner.P().arrays().0.to_vec()
+    }
+
+    /// Indices of the `rank()` linearly independent original columns selected by pivoting.
+    #[must_use]
+    pub fn independent_columns(&self) -> Vec<usize> {
+        self.inner.P().arrays().0[..self.rank].to_vec()
+    }
+
+    /// Solve the least-squares problem $\min_x \|A x - b\|_2$ for a single RHS column.
+    ///
+    /// When $A$ is rank-deficient ($r < p$), returns the basic pivoted solution where
+    /// the $p - r$ dependent columns are set to `0.0` while minimizing $\|A x - b\|_2$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.nrows()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite values.
+    pub fn solve_ls(&self, b: ColRef<'_, f64>) -> SoResult<Col<f64>> {
+        let sol = self.solve_ls_mat(b.as_mat())?;
+        Ok(Col::from_fn(self.ncols, |i| sol[(i, 0)]))
+    }
+
+    /// Solve the least-squares problem $\min_X \|A X - B\|_F$ for multiple RHS columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.nrows()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite values.
+    pub fn solve_ls_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        if b.nrows() != self.nrows {
+            return Err(SoError::DimensionMismatch {
+                context: "ColPivQrSolver::solve_ls_mat rhs rows".to_owned(),
+                expected: self.nrows,
+                actual: b.nrows(),
+            });
+        }
+        validate_finite_mat("b", b)?;
+
+        let nrhs = b.ncols();
+        let p = self.ncols;
+        let r = self.rank;
+        if nrhs == 0 || r == 0 {
+            return Ok(Mat::<f64>::zeros(p, nrhs));
+        }
+
+        let mut qtb = b.to_owned();
+        let par = faer::get_global_parallelism();
+        let block_size = self.inner.Q_coeff().nrows();
+        let mut mem = MemBuffer::new(
+            apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
+                self.nrows, block_size, nrhs,
+            ),
+        );
+        apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
+            self.inner.Q_basis(),
+            self.inner.Q_coeff(),
+            Conj::No,
+            qtb.as_mut(),
+            par,
+            MemStack::new(&mut mem),
+        );
+
+        let r11 = self.inner.thin_R().get(..r, ..r);
+        solve_upper_triangular_in_place(r11, qtb.as_mut().subrows_mut(0, r), par);
+
+        let fwd = self.inner.P().arrays().0;
+        let mut out = Mat::<f64>::zeros(p, nrhs);
+        for col in 0..nrhs {
+            for (j, &orig_idx) in fwd[..r].iter().enumerate() {
+                out[(orig_idx, col)] = qtb[(j, col)];
+            }
+        }
+        if !out.as_ref().is_all_finite() {
+            return Err(SoError::NumericalInstability(
+                "ColPivQrSolver::solve_ls_mat produced non-finite solution".to_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Compute the pivoted generalized inverse $(X^\top X)^+$ via $R_{11}^{-1} R_{11}^{-\top}$
+    /// without ever forming $X^\top X$.
+    ///
+    /// For full column rank ($r = p$), this equals the exact inverse $(X^\top X)^{-1}$.
+    /// For rank-deficient designs ($r < p$), it returns the symmetric reflexive generalized
+    /// inverse $\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ matching
+    /// the basic pivoted least-squares estimator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] if inverting $R_{11}$ overflows to non-finite values.
+    pub fn xtx_pinv(&self) -> SoResult<Mat<f64>> {
+        let p = self.ncols;
+        let r = self.rank;
+        let mut out = Mat::<f64>::zeros(p, p);
+        if r == 0 {
+            return Ok(out);
+        }
+
+        let par = faer::get_global_parallelism();
+        let r11 = self.inner.thin_R().get(..r, ..r);
+        let mut r11_inv = Mat::<f64>::identity(r, r);
+        solve_upper_triangular_in_place(r11, r11_inv.as_mut(), par);
+
+        let mut gram_inv_piv = Mat::<f64>::zeros(r, r);
+        matmul(
+            gram_inv_piv.as_mut(),
+            Accum::Replace,
+            r11_inv.as_ref(),
+            r11_inv.as_ref().transpose(),
+            1.0,
+            par,
+        );
+
+        let fwd = self.inner.P().arrays().0;
+        for (j, &orig_j) in fwd[..r].iter().enumerate() {
+            out[(orig_j, orig_j)] = gram_inv_piv[(j, j)];
+            for (offset, &orig_i) in fwd[(j + 1)..r].iter().enumerate() {
+                let i = j + 1 + offset;
+                let avg = 0.5 * (gram_inv_piv[(i, j)] + gram_inv_piv[(j, i)]);
+                out[(orig_i, orig_j)] = avg;
+                out[(orig_j, orig_i)] = avg;
+            }
+        }
+
+        if !out.as_ref().is_all_finite() {
+            return Err(SoError::NumericalInstability(
+                "ColPivQrSolver::xtx_pinv overflowed while inverting R11".to_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Compute the leverage diagonal $h_{ii} = \|Q_{i, 0..r}\|_2^2$ directly from the first
+    /// $r$ columns of thin $Q$ in $O(m r)$ time without forming the $m \times m$ hat matrix.
+    #[must_use]
+    pub fn hat_diag(&self) -> Vec<f64> {
+        let mut h = vec![0.0_f64; self.nrows];
+        if self.rank == 0 {
+            return h;
+        }
+
+        let mut q_r = Mat::<f64>::identity(self.nrows, self.rank);
+        let par = faer::get_global_parallelism();
+        let q_basis = self.inner.Q_basis().get(.., ..self.rank);
+        let q_coeff = self.inner.Q_coeff().get(.., ..self.rank);
+        let block_size = q_coeff.nrows();
+        let mut mem = MemBuffer::new(
+            apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(
+                self.nrows, block_size, self.rank,
+            ),
+        );
+        apply_block_householder_sequence_on_the_left_in_place_with_conj(
+            q_basis,
+            q_coeff,
+            Conj::No,
+            q_r.as_mut(),
+            par,
+            MemStack::new(&mut mem),
+        );
+
+        for j in 0..self.rank {
+            for (i, slot) in h.iter_mut().enumerate() {
+                let v = q_r[(i, j)];
+                *slot += v * v;
+            }
+        }
+        h
+    }
+}
+
+/// Thin Singular Value Decomposition solver ($A = U \Sigma V^\top$).
+///
+/// Singular values are guaranteed non-negative and sorted in non-increasing order
+/// ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$).
+#[derive(Debug, Clone)]
+pub struct SvdSolver {
+    u: Mat<f64>,
+    v: Mat<f64>,
+    s: Vec<f64>,
+    nrows: usize,
+    ncols: usize,
+}
+
+impl SvdSolver {
+    /// Compute the thin SVD of `a` with $U \in \mathbb{R}^{m \times k}$,
+    /// $\Sigma \in \mathbb{R}^{k \times k}$, and $V \in \mathbb{R}^{n \times k}$,
+    /// where $k = \min(m, n)$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `a` is empty, [`SoError::NonFiniteInput`]
+    /// if `a` contains non-finite entries, or [`SoError::ConvergenceFailure`] if the
+    /// underlying bidiagonal SVD fails to converge.
+    pub fn factor_thin(a: MatRef<'_, f64>) -> SoResult<Self> {
+        validate_non_empty_mat("SvdSolver::factor_thin", a)?;
+        validate_finite_mat("a", a)?;
+
+        let svd = a.thin_svd().map_err(|_| SoError::ConvergenceFailure {
+            algorithm: "thin SVD".to_owned(),
+            iterations: 0,
+            detail: "bidiagonal SVD iteration failed to converge".to_owned(),
+        })?;
+
+        let s: Vec<f64> = svd.S().column_vector().iter().copied().collect();
+        let u = svd.U().to_owned();
+        let v = svd.V().to_owned();
+
+        Ok(Self {
+            u,
+            v,
+            s,
+            nrows: a.nrows(),
+            ncols: a.ncols(),
+        })
+    }
+
+    /// Number of rows $m$ of the factored matrix.
+    #[must_use]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    /// Number of columns $n$ of the factored matrix.
+    #[must_use]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Singular values in non-increasing order.
+    #[must_use]
+    pub fn singular_values(&self) -> &[f64] {
+        &self.s
+    }
+
+    /// Thin left singular vector matrix $U \in \mathbb{R}^{m \times \min(m, n)}$.
+    #[must_use]
+    pub fn u(&self) -> MatRef<'_, f64> {
+        self.u.as_ref()
+    }
+
+    /// Thin right singular vector matrix $V \in \mathbb{R}^{n \times \min(m, n)}$.
+    #[must_use]
+    pub fn v(&self) -> MatRef<'_, f64> {
+        self.v.as_ref()
+    }
+
+    fn effective_threshold(&self, tol: Option<f64>) -> f64 {
+        let s_max = self.s.first().copied().unwrap_or(0.0);
+        if s_max <= 0.0 {
+            return 0.0;
+        }
+        let rel = match tol {
+            Some(t) if t.is_finite() && t >= 0.0 => t,
+            _ => (self.nrows.max(self.ncols) as f64) * f64::EPSILON,
+        };
+        rel * s_max
+    }
+
+    /// Numerical rank counting singular values strictly exceeding `tol * sigma_max`.
+    ///
+    /// When `tol` is `None`, uses the standard relative threshold
+    /// $\max(m, n) \cdot \varepsilon_{\text{mach}} \cdot \sigma_{\max}$.
+    #[must_use]
+    pub fn rank(&self, tol: Option<f64>) -> usize {
+        let s_max = self.s.first().copied().unwrap_or(0.0);
+        if s_max <= 0.0 {
+            return 0;
+        }
+        let thresh = self.effective_threshold(tol);
+        self.s.iter().filter(|&&sv| sv > thresh).count()
+    }
+
+    /// Spectral condition number $\kappa_2(A) = \sigma_{\max} / \sigma_{\min}$
+    /// (`f64::INFINITY` if singular or zero).
+    #[must_use]
+    pub fn condition_number(&self) -> f64 {
+        let (Some(&s_max), Some(&s_min)) = (self.s.first(), self.s.last()) else {
+            return f64::INFINITY;
+        };
+        if s_max <= 0.0 || s_min <= 0.0 {
+            f64::INFINITY
+        } else {
+            s_max / s_min
+        }
+    }
+
+    /// Minimum-norm least-squares solution $x = V \Sigma^+ U^\top b$.
+    ///
+    /// Singular values $\le \text{tol} \cdot \sigma_{\max}$ are truncated to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.nrows()`,
+    /// [`SoError::InvalidInput`] if `tol` is negative, or [`SoError::NonFiniteInput`]
+    /// if `b` or `tol` contains non-finite values.
+    pub fn solve_ls(&self, b: ColRef<'_, f64>, tol: Option<f64>) -> SoResult<Col<f64>> {
+        if b.nrows() != self.nrows {
+            return Err(SoError::DimensionMismatch {
+                context: "SvdSolver::solve_ls rhs length".to_owned(),
+                expected: self.nrows,
+                actual: b.nrows(),
+            });
+        }
+        validate_finite_col("b", b)?;
+        let tol = validate_opt_tol("tol", tol)?;
+
+        let k = self.s.len();
+        let par = faer::get_global_parallelism();
+        let mut ut_b = Mat::<f64>::zeros(k, 1);
+        matmul(
+            ut_b.as_mut(),
+            Accum::Replace,
+            self.u.as_ref().transpose(),
+            b.as_mat(),
+            1.0,
+            par,
+        );
+
+        let s_max = self.s.first().copied().unwrap_or(0.0);
+        let thresh = self.effective_threshold(tol);
+        for (i, &sv) in self.s.iter().enumerate() {
+            if s_max > 0.0 && sv > thresh {
+                ut_b[(i, 0)] /= sv;
+            } else {
+                ut_b[(i, 0)] = 0.0;
+            }
+        }
+
+        let mut x = Mat::<f64>::zeros(self.ncols, 1);
+        matmul(
+            x.as_mut(),
+            Accum::Replace,
+            self.v.as_ref(),
+            ut_b.as_ref(),
+            1.0,
+            par,
+        );
+        Ok(Col::from_fn(self.ncols, |i| x[(i, 0)]))
+    }
+
+    /// Moore-Penrose pseudoinverse $A^+ = V \Sigma^+ U^\top \in \mathbb{R}^{n \times m}$.
+    #[must_use]
+    pub fn pinv(&self, tol: Option<f64>) -> Mat<f64> {
+        let k = self.s.len();
+        let s_max = self.s.first().copied().unwrap_or(0.0);
+        let thresh = self.effective_threshold(tol);
+
+        let mut v_sinv = Mat::<f64>::zeros(self.ncols, k);
+        for (j, &sv) in self.s.iter().enumerate() {
+            if s_max > 0.0 && sv > thresh {
+                let inv_s = 1.0 / sv;
+                for i in 0..self.ncols {
+                    v_sinv[(i, j)] = self.v[(i, j)] * inv_s;
+                }
+            }
+        }
+
+        let mut out = Mat::<f64>::zeros(self.ncols, self.nrows);
+        let par = faer::get_global_parallelism();
+        matmul(
+            out.as_mut(),
+            Accum::Replace,
+            v_sinv.as_ref(),
+            self.u.as_ref().transpose(),
+            1.0,
+            par,
+        );
+        out
+    }
+}
+
+/// Symmetric Positive Definite (SPD) Cholesky solver ($A = L L^\top$).
+#[derive(Debug, Clone)]
+pub struct CholeskySolver {
+    inner: Llt<f64>,
+    dim: usize,
+}
+
+impl CholeskySolver {
+    /// Factor a symmetric positive definite matrix $A = L L^\top$ using its lower triangle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `a` is empty, [`SoError::DimensionMismatch`]
+    /// if `a` is not square, [`SoError::NonFiniteInput`] if any entry is non-finite,
+    /// or [`SoError::SingularMatrix`] if `a` is not strictly positive definite.
+    pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
+        validate_square_mat("CholeskySolver::factor", a)?;
+        validate_finite_mat("a", a)?;
+
+        let inner = a.llt(Side::Lower).map_err(|err| match err {
+            LltError::NonPositivePivot { index } => SoError::SingularMatrix(format!(
+                "matrix is not symmetric positive definite (non-positive pivot at index {index})"
+            )),
+        })?;
+        Ok(Self {
+            inner,
+            dim: a.nrows(),
+        })
+    }
+
+    /// Matrix dimension $n$.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Solve $A x = b$ for a single RHS column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.dim()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite entries.
+    pub fn solve(&self, b: ColRef<'_, f64>) -> SoResult<Col<f64>> {
+        let sol = self.solve_mat(b.as_mat())?;
+        Ok(Col::from_fn(self.dim, |i| sol[(i, 0)]))
+    }
+
+    /// Solve $A X = B$ for multiple RHS columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.dim()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite entries.
+    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        if b.nrows() != self.dim {
+            return Err(SoError::DimensionMismatch {
+                context: "CholeskySolver::solve_mat rhs rows".to_owned(),
+                expected: self.dim,
+                actual: b.nrows(),
+            });
+        }
+        validate_finite_mat("b", b)?;
+        Ok(self.inner.solve(b))
+    }
+
+    /// Solve the lower triangular system $L x = b$ (e.g., whitening $L^{-1} v$ in GLS/MVN/HMC).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.dim()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite entries.
+    pub fn solve_lower(&self, b: ColRef<'_, f64>) -> SoResult<Col<f64>> {
+        let sol = self.solve_lower_mat(b.as_mat())?;
+        Ok(Col::from_fn(self.dim, |i| sol[(i, 0)]))
+    }
+
+    /// Solve the lower triangular system $L X = B$ for multiple RHS columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.dim()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite entries.
+    pub fn solve_lower_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        if b.nrows() != self.dim {
+            return Err(SoError::DimensionMismatch {
+                context: "CholeskySolver::solve_lower_mat rhs rows".to_owned(),
+                expected: self.dim,
+                actual: b.nrows(),
+            });
+        }
+        validate_finite_mat("b", b)?;
+        let mut out = b.to_owned();
+        if b.ncols() > 0 {
+            let par = faer::get_global_parallelism();
+            solve_lower_triangular_in_place(self.inner.L(), out.as_mut(), par);
+        }
+        Ok(out)
+    }
+
+    /// Compute the symmetric inverse $A^{-1}$.
+    #[must_use]
+    pub fn inverse(&self) -> Mat<f64> {
+        self.inner.inverse()
+    }
+
+    /// Overflow-free log-determinant $\ln |A| = 2 \sum_{i=0}^{n-1} \ln L_{ii}$.
+    #[must_use]
+    pub fn log_det(&self) -> f64 {
+        let l = self.inner.L();
+        let mut sum = 0.0_f64;
+        for i in 0..self.dim {
+            sum += l[(i, i)].ln();
+        }
+        2.0 * sum
+    }
+
+    /// View of the lower triangular Cholesky factor $L$ ($A = L L^\top$).
+    #[must_use]
+    pub fn lower_factor(&self) -> MatRef<'_, f64> {
+        self.inner.L()
+    }
+}
+
+/// Symmetric eigendecomposition solver ($A = U \Lambda U^\top$).
+///
+/// Eigenvalues are sorted in **non-decreasing (ascending)** order
+/// ($\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$), matching LAPACK `dsyevd`,
+/// NumPy/SciPy `eigh`, and `faer`.
+#[derive(Debug, Clone)]
+pub struct SymEigSolver {
+    eigenvalues: Vec<f64>,
+    eigenvectors: Mat<f64>,
+}
+
+impl SymEigSolver {
+    /// Compute the symmetric eigendecomposition of `a`.
+    ///
+    /// Input is explicitly symmetrized as $\frac{1}{2}(A + A^\top)$ before factorization
+    /// to eliminate floating-point asymmetry. Eigenvalues are returned in non-decreasing
+    /// order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `a` is empty, [`SoError::DimensionMismatch`]
+    /// if `a` is not square, [`SoError::NonFiniteInput`] if any entry is non-finite,
+    /// or [`SoError::ConvergenceFailure`] if the tridiagonal EVD fails to converge.
+    pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
+        validate_square_mat("SymEigSolver::factor", a)?;
+        validate_finite_mat("a", a)?;
+
+        let n = a.nrows();
+        let sym = Mat::from_fn(n, n, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+        let evd = sym
+            .self_adjoint_eigen(Side::Lower)
+            .map_err(|_| SoError::ConvergenceFailure {
+                algorithm: "symmetric EVD".to_owned(),
+                iterations: 0,
+                detail: "symmetric eigendecomposition failed to converge".to_owned(),
+            })?;
+
+        let eigenvalues: Vec<f64> = evd.S().column_vector().iter().copied().collect();
+        let eigenvectors = evd.U().to_owned();
+        Ok(Self {
+            eigenvalues,
+            eigenvectors,
+        })
+    }
+
+    /// Matrix dimension $n$.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.eigenvalues.len()
+    }
+
+    /// Eigenvalues in non-decreasing (ascending) order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+    #[must_use]
+    pub fn eigenvalues(&self) -> &[f64] {
+        &self.eigenvalues
+    }
+
+    /// Orthonormal eigenvector matrix $U$, where column `j` corresponds to `eigenvalues()[j]`.
+    #[must_use]
+    pub fn eigenvectors(&self) -> MatRef<'_, f64> {
+        self.eigenvectors.as_ref()
+    }
+
+    fn reconstruct_from_diag(&self, diag: &[f64]) -> Mat<f64> {
+        let n = self.eigenvalues.len();
+        let mut scaled = Mat::<f64>::zeros(n, n);
+        for (j, &dj) in diag.iter().enumerate() {
+            for i in 0..n {
+                scaled[(i, j)] = self.eigenvectors[(i, j)] * dj;
+            }
+        }
+        let mut out = Mat::<f64>::zeros(n, n);
+        let par = faer::get_global_parallelism();
+        matmul(
+            out.as_mut(),
+            Accum::Replace,
+            scaled.as_ref(),
+            self.eigenvectors.as_ref().transpose(),
+            1.0,
+            par,
+        );
+        symmetrize_in_place(&mut out);
+        out
+    }
+
+    /// Spectral projection onto the symmetric positive-semidefinite cone
+    /// $\{S \succeq \max(\text{min\_eig}, 0) I\}$ by clipping eigenvalues below
+    /// `min_eig.max(0.0)` and reconstructing $U \operatorname{diag}(\tilde{\lambda}) U^\top$.
+    ///
+    /// For `min_eig == 0.0`, this is the unique Frobenius-norm nearest PSD matrix
+    /// and is idempotent.
+    #[must_use]
+    pub fn nearest_psd(&self, min_eig: f64) -> Mat<f64> {
+        let floor = if min_eig.is_finite() {
+            min_eig.max(0.0)
+        } else {
+            0.0
+        };
+        let clipped: Vec<f64> = self.eigenvalues.iter().map(|&ev| ev.max(floor)).collect();
+        self.reconstruct_from_diag(&clipped)
+    }
+
+    /// Roy–Vetterli (2007) spectral-entropy effective rank:
+    /// $\operatorname{erank}(A) = \exp\!\left(-\sum_i p_i \ln p_i\right)$ where
+    /// $p_i = |\lambda_i| / \sum_j |\lambda_j|$.
+    ///
+    /// Returns `0.0` for the zero matrix and a value in $[1, n]$ otherwise.
+    #[must_use]
+    pub fn effective_rank(&self) -> f64 {
+        let sum_abs: f64 = self.eigenvalues.iter().map(|&ev| ev.abs()).sum();
+        if sum_abs <= 0.0 || !sum_abs.is_finite() {
+            return 0.0;
+        }
+        let mut entropy = 0.0_f64;
+        for &ev in &self.eigenvalues {
+            let p = ev.abs() / sum_abs;
+            if p > 0.0 {
+                entropy -= p * p.ln();
+            }
+        }
+        entropy.exp()
+    }
+
+    /// Symmetric positive-semidefinite matrix square root
+    /// $A^{1/2} = U \operatorname{diag}(\sqrt{\max(\lambda_i, 0)}) U^\top$.
+    #[must_use]
+    pub fn sqrt_psd(&self) -> Mat<f64> {
+        let roots: Vec<f64> = self
+            .eigenvalues
+            .iter()
+            .map(|&ev| ev.max(0.0).sqrt())
+            .collect();
+        self.reconstruct_from_diag(&roots)
+    }
+}
+
+/// General square LU solver with partial row pivoting ($P A = L U$).
+#[derive(Debug, Clone)]
+pub struct LuSolver {
+    inner: PartialPivLu<f64>,
+    dim: usize,
+    parity_sign: f64,
+}
+
+fn permutation_sign(perm: &[usize]) -> f64 {
+    let n = perm.len();
+    let mut visited = vec![false; n];
+    let mut cycles = 0usize;
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        cycles += 1;
+        let mut cur = start;
+        while !visited[cur] {
+            visited[cur] = true;
+            cur = perm[cur];
+        }
+    }
+    if (n - cycles).is_multiple_of(2) {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+impl LuSolver {
+    /// Compute the partial-pivoting LU factorization of square matrix `a`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `a` is empty, [`SoError::DimensionMismatch`]
+    /// if `a` is not square, [`SoError::NonFiniteInput`] if any entry is non-finite,
+    /// or [`SoError::SingularMatrix`] if `a` is numerically singular.
+    pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
+        validate_square_mat("LuSolver::factor", a)?;
+        validate_finite_mat("a", a)?;
+
+        let dim = a.nrows();
+        let inner = a.partial_piv_lu();
+        let u = inner.U();
+
+        let mut max_diag = 0.0_f64;
+        let mut min_diag = f64::INFINITY;
+        for i in 0..dim {
+            let d = u[(i, i)].abs();
+            if !d.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "LU factorization produced non-finite pivot".to_owned(),
+                ));
+            }
+            max_diag = max_diag.max(d);
+            min_diag = min_diag.min(d);
+        }
+
+        let singular_tol = (dim as f64) * f64::EPSILON * max_diag;
+        if max_diag == 0.0 || min_diag <= singular_tol {
+            return Err(SoError::SingularMatrix(format!(
+                "LU pivot below singularity threshold (min |U_ii| = {min_diag:.3e}, max |U_ii| = {max_diag:.3e})"
+            )));
+        }
+
+        let parity_sign = permutation_sign(inner.P().arrays().0);
+        Ok(Self {
+            inner,
+            dim,
+            parity_sign,
+        })
+    }
+
+    /// Matrix dimension $n$.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Solve $A x = b$ for a single RHS column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.dim()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite values.
+    pub fn solve(&self, b: ColRef<'_, f64>) -> SoResult<Col<f64>> {
+        let sol = self.solve_mat(b.as_mat())?;
+        Ok(Col::from_fn(self.dim, |i| sol[(i, 0)]))
+    }
+
+    /// Solve $A X = B$ for multiple RHS columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `b.nrows() != self.dim()`, or
+    /// [`SoError::NonFiniteInput`] if `b` contains non-finite values.
+    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        if b.nrows() != self.dim {
+            return Err(SoError::DimensionMismatch {
+                context: "LuSolver::solve_mat rhs rows".to_owned(),
+                expected: self.dim,
+                actual: b.nrows(),
+            });
+        }
+        validate_finite_mat("b", b)?;
+        Ok(self.inner.solve(b))
+    }
+
+    /// Compute the explicit matrix inverse $A^{-1}$.
+    #[must_use]
+    pub fn inverse(&self) -> Mat<f64> {
+        self.inner.inverse()
+    }
+
+    /// Determinant $\det(A) = \det(P) \prod_{i=0}^{n-1} U_{ii}$.
+    #[must_use]
+    pub fn det(&self) -> f64 {
+        let u = self.inner.U();
+        let mut prod = self.parity_sign;
+        for i in 0..self.dim {
+            prod *= u[(i, i)];
+        }
+        prod
+    }
+
+    /// Overflow-safe sign and log absolute determinant `(sign, ln |det(A)|)`.
+    ///
+    /// Matches `numpy.linalg.slogdet`: `sign` is `+1.0` or `-1.0`, and the second
+    /// element is $\sum_{i=0}^{n-1} \ln |U_{ii}|$.
+    #[must_use]
+    pub fn log_abs_det(&self) -> (f64, f64) {
+        let u = self.inner.U();
+        let mut sign = self.parity_sign;
+        let mut log_abs = 0.0_f64;
+        for i in 0..self.dim {
+            let d = u[(i, i)];
+            if d < 0.0 {
+                sign = -sign;
+            }
+            log_abs += d.abs().ln();
+        }
+        (sign, log_abs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::{frobenius_norm, gram_xtx, mat_from_row_major};
+
+    fn hilbert(n: usize) -> Mat<f64> {
+        Mat::from_fn(n, n, |i, j| 1.0 / ((i + j + 1) as f64))
+    }
+
+    #[test]
+    fn col_piv_qr_matches_svd_on_ill_conditioned_hilbert() {
+        let n = 8;
+        let h = hilbert(n);
+        let x_true = Col::from_fn(n, |i| (i as f64 + 1.0) * 0.5 - 1.5);
+        let b_mat = &h * x_true.as_ref().as_mat();
+        let b = Col::from_fn(n, |i| b_mat[(i, 0)]);
+
+        let qr = ColPivQrSolver::factor(h.as_ref(), None).unwrap();
+        let svd = SvdSolver::factor_thin(h.as_ref()).unwrap();
+
+        assert_eq!(qr.rank(), n);
+        assert!(qr.is_full_rank());
+        assert_eq!(svd.rank(None), n);
+        assert!(svd.condition_number() > 1e9);
+
+        let x_qr = qr.solve_ls(b.as_ref()).unwrap();
+        let x_svd = svd.solve_ls(b.as_ref(), None).unwrap();
+
+        for i in 0..n {
+            assert!(
+                (x_qr[i] - x_true[i]).abs() < 1e-5,
+                "qr error at {i}: got {}, expected {}",
+                x_qr[i],
+                x_true[i]
+            );
+            assert!(
+                (x_qr[i] - x_svd[i]).abs() < 1e-5,
+                "qr vs svd diff at {i}: {} vs {}",
+                x_qr[i],
+                x_svd[i]
+            );
+        }
+    }
+
+    #[test]
+    fn col_piv_qr_longley_style_collinear_and_rank_deficient() {
+        // Longley-scale covariates (large uncentered year + GNP scale) plus an exact collinear column.
+        let years = [
+            1947.0, 1948.0, 1949.0, 1950.0, 1951.0, 1952.0, 1953.0, 1954.0, 1955.0, 1956.0,
+        ];
+        let gnp = [
+            234_289.0, 259_426.0, 258_054.0, 284_599.0, 328_975.0, 346_999.0, 365_385.0, 363_112.0,
+            397_469.0, 419_180.0,
+        ];
+        let n = years.len();
+        // Column 3 = 2 * col0 + 0.01 * col1 (exact collinearity!)
+        let x = Mat::from_fn(n, 4, |i, j| match j {
+            0 => 1.0,
+            1 => years[i],
+            2 => gnp[i],
+            _ => 2.0 + 0.01 * years[i],
+        });
+        let y = Col::from_fn(n, |i| {
+            10.0 + 0.25 * years[i] + 1e-4 * gnp[i] + ((i % 3) as f64 - 1.0) * 0.5
+        });
+
+        let qr = ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+        let svd = SvdSolver::factor_thin(x.as_ref()).unwrap();
+
+        assert_eq!(qr.rank(), 3);
+        assert!(!qr.is_full_rank());
+        assert_eq!(svd.rank(None), 3);
+        assert_eq!(qr.independent_columns().len(), 3);
+
+        let beta_qr = qr.solve_ls(y.as_ref()).unwrap();
+        let beta_svd = svd.solve_ls(y.as_ref(), None).unwrap();
+
+        // Fitted values X * beta must match identically between QR basic and SVD min-norm solutions.
+        let fit_qr = &x * beta_qr.as_ref().as_mat();
+        let fit_svd = &x * beta_svd.as_ref().as_mat();
+        let diff = &fit_qr - &fit_svd;
+        assert!(frobenius_norm(diff.as_ref()) < 1e-9);
+
+        // Hat diagonal sum equals rank and matches exact rational leverage and
+        // column-equilibrated SVD U_r U_r^T to < 1e-11.
+        // Note: on this uncentered Longley-scale matrix, unscaled kappa_2(X) ~ 6.8e8
+        // (while column-equilibrated kappa_2(X D) ~ 6.8e2), so unscaled X * pinv(X)
+        // suffers ~1e-7 cancellation loss whereas ColPivQR (column-scale invariant)
+        // and equilibrated SVD U_r U_r^T both retain ~12 digits of accuracy.
+        let h_diag = qr.hat_diag();
+        let h_sum: f64 = h_diag.iter().sum();
+        assert!((h_sum - 3.0).abs() < 1e-12);
+
+        let h_exact = [
+            0.348_412_821_111_795,
+            0.286_881_770_830_491,
+            0.434_654_016_480_775,
+            0.231_153_437_963_186,
+            0.290_938_594_074_663,
+            0.224_102_445_605_630,
+            0.202_338_770_417_646,
+            0.386_947_144_734_857,
+            0.249_043_363_609_631,
+            0.345_527_635_171_326,
+        ];
+
+        // Column-equilibrated SVD spans the exact same column space with kappa ~ 680.
+        let col_norms: Vec<f64> = (0..4).map(|j| x.as_ref().col(j).norm_l2()).collect();
+        let x_eq = Mat::from_fn(n, 4, |i, j| x[(i, j)] / col_norms[j]);
+        let svd_eq = SvdSolver::factor_thin(x_eq.as_ref()).unwrap();
+        assert_eq!(svd_eq.rank(None), 3);
+        let u_eq = svd_eq.u();
+
+        for (i, (&hi, &h_ref)) in h_diag.iter().zip(h_exact.iter()).enumerate() {
+            let h_svd_eq: f64 = (0..3).map(|j| u_eq[(i, j)] * u_eq[(i, j)]).sum();
+            assert!(
+                (hi - h_ref).abs() < 1e-11,
+                "hat_diag vs exact rational at {i}: qr={hi}, exact={h_ref}"
+            );
+            assert!(
+                (hi - h_svd_eq).abs() < 1e-11,
+                "hat_diag vs equilibrated SVD at {i}: qr={hi}, svd_eq={h_svd_eq}"
+            );
+        }
+
+        // Unscaled X * pinv(X) still matches within the expected kappa_2(X) * eps bound (~1e-7).
+        let pinv = svd.pinv(None);
+        let hat_unscaled = &x * &pinv;
+        for (i, &hi) in h_diag.iter().enumerate() {
+            assert!((hi - hat_unscaled[(i, i)]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn col_piv_qr_handles_exact_zero_columns_cleanly() {
+        let x = mat_from_row_major(
+            &[
+                1.0, 0.0, 2.0, //
+                1.0, 0.0, -1.0, //
+                1.0, 0.0, 3.0, //
+                1.0, 0.0, 0.0,
+            ],
+            4,
+            3,
+        )
+        .unwrap();
+        let y = Col::from_fn(4, |i| [5.0, -1.0, 7.0, 1.0][i]);
+
+        let qr = ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+        assert_eq!(qr.rank(), 2);
+        let beta = qr.solve_ls(y.as_ref()).unwrap();
+        assert!((beta[0] - 1.0).abs() < 1e-13);
+        assert_eq!(beta[1], 0.0);
+        assert!((beta[2] - 2.0).abs() < 1e-13);
+
+        let h_diag = qr.hat_diag();
+        assert!(h_diag.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!((h_diag.iter().sum::<f64>() - 2.0).abs() < 1e-13);
+
+        let pinv = qr.xtx_pinv().unwrap();
+        assert_eq!(pinv[(1, 1)], 0.0);
+        assert!(pinv.as_ref().is_all_finite());
+    }
+
+    #[test]
+    fn col_piv_qr_xtx_pinv_and_hat_diag_match_exact_full_rank() {
+        let x = mat_from_row_major(
+            &[
+                1.0, 2.0, -1.0, //
+                1.0, -1.0, 3.0, //
+                1.0, 4.0, 2.0, //
+                1.0, 0.5, -2.5, //
+                1.0, -3.0, 1.5, //
+                1.0, 2.5, 0.5,
+            ],
+            6,
+            3,
+        )
+        .unwrap();
+
+        let qr = ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+        let xtx = gram_xtx(x.as_ref());
+        let chol = CholeskySolver::factor(xtx.as_ref()).unwrap();
+        let expected_inv = chol.inverse();
+        let qr_inv = qr.xtx_pinv().unwrap();
+
+        let err = &qr_inv - &expected_inv;
+        assert!(frobenius_norm(err.as_ref()) < 1e-12);
+
+        let hat_full = &x * &expected_inv * x.as_ref().transpose();
+        let h_diag = qr.hat_diag();
+        for (i, &hi) in h_diag.iter().enumerate() {
+            assert!((hi - hat_full[(i, i)]).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn cholesky_log_det_solve_lower_and_inverse() {
+        let a = mat_from_row_major(
+            &[
+                4.0, 1.0, -0.5, //
+                1.0, 3.0, 0.5, //
+                -0.5, 0.5, 2.5,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let chol = CholeskySolver::factor(a.as_ref()).unwrap();
+
+        let inv = chol.inverse();
+        let eye = &a * &inv;
+        for i in 0..3 {
+            for j in 0..3 {
+                let target = if i == j { 1.0 } else { 0.0 };
+                assert!((eye[(i, j)] - target).abs() < 1e-13);
+            }
+        }
+
+        let lu = LuSolver::factor(a.as_ref()).unwrap();
+        assert!((chol.log_det() - lu.det().ln()).abs() < 1e-13);
+
+        let v = Col::from_fn(3, |i| (i as f64) + 1.5);
+        let z = chol.solve_lower(v.as_ref()).unwrap();
+        let l = chol.lower_factor();
+        let lz = l * z.as_ref().as_mat();
+        for i in 0..3 {
+            assert!((lz[(i, 0)] - v[i]).abs() < 1e-13);
+        }
+
+        // Indefinite matrix must return SingularMatrix.
+        let indef = mat_from_row_major(&[1.0, 2.0, 2.0, 1.0], 2, 2).unwrap();
+        assert!(matches!(
+            CholeskySolver::factor(indef.as_ref()),
+            Err(SoError::SingularMatrix(_))
+        ));
+    }
+
+    #[test]
+    fn sym_eig_nearest_psd_idempotent_effective_rank_and_sqrt() {
+        // Symmetric matrix with one negative eigenvalue (-1.0) and two positive eigenvalues.
+        let a = mat_from_row_major(
+            &[
+                1.0, 2.0, 0.0, //
+                2.0, 1.0, 0.0, //
+                0.0, 0.0, 4.0,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let eig = SymEigSolver::factor(a.as_ref()).unwrap();
+        let evals = eig.eigenvalues();
+        // Ascending order: -1, 3, 4
+        assert!((evals[0] - (-1.0)).abs() < 1e-13);
+        assert!((evals[1] - 3.0).abs() < 1e-13);
+        assert!((evals[2] - 4.0).abs() < 1e-13);
+
+        let psd1 = eig.nearest_psd(0.0);
+        let eig_psd1 = SymEigSolver::factor(psd1.as_ref()).unwrap();
+        assert!(eig_psd1.eigenvalues()[0] >= -1e-13);
+        let psd2 = eig_psd1.nearest_psd(0.0);
+        assert!(frobenius_norm((&psd1 - &psd2).as_ref()) < 1e-13);
+
+        // sqrt_psd squared reconstructs psd1.
+        let root = eig_psd1.sqrt_psd();
+        let recon = &root * &root;
+        assert!(frobenius_norm((&recon - &psd1).as_ref()) < 1e-12);
+
+        // Identity effective rank equals dimension.
+        let eye = Mat::<f64>::identity(4, 4);
+        let eig_eye = SymEigSolver::factor(eye.as_ref()).unwrap();
+        assert!((eig_eye.effective_rank() - 4.0).abs() < 1e-13);
+    }
+
+    #[test]
+    fn lu_solver_det_log_abs_det_and_singularity() {
+        let a = mat_from_row_major(
+            &[
+                0.0, 2.0, 1.0, //
+                3.0, -1.0, 2.0, //
+                1.0, 4.0, -2.0,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let lu = LuSolver::factor(a.as_ref()).unwrap();
+        // Exact determinant = 0 - 2*(-6-2) + 1*(12+1) = 16 + 13 = 29
+        assert!((lu.det() - 29.0).abs() < 1e-12);
+        let (sign, log_abs) = lu.log_abs_det();
+        assert_eq!(sign, 1.0);
+        assert!((log_abs - 29.0_f64.ln()).abs() < 1e-12);
+
+        let b = Col::from_fn(3, |i| (i + 1) as f64);
+        let x = lu.solve(b.as_ref()).unwrap();
+        let ax = &a * x.as_ref().as_mat();
+        for i in 0..3 {
+            assert!((ax[(i, 0)] - b[i]).abs() < 1e-13);
+        }
+
+        let singular = mat_from_row_major(&[1.0, 2.0, 2.0, 4.0], 2, 2).unwrap();
+        assert!(matches!(
+            LuSolver::factor(singular.as_ref()),
+            Err(SoError::SingularMatrix(_))
+        ));
+    }
+}

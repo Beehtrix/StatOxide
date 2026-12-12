@@ -1,0 +1,120 @@
+# Crate Specification: `so-linalg`
+
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 (Stage 1A) &bull; **Status:** Active Implementation
+
+`so-linalg` is the single authoritative linear algebra kernel for StatOxide. It encapsulates all direct dependencies on `faer` so upper kernel, domain, and surface crates operate exclusively through StatOxide's numerically hardened linear algebra abstractions.
+
+---
+
+## 1. Scope & Non-Goals
+
+### In Scope
+
+1. **Vocabulary Re-Exports & Zero-Copy Views (`view`):**
+   - Re-export core `faer` matrix/vector vocabulary types (`Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`).
+   - Zero-copy column-major and strided row-major `MatRef` views, finite-entry validation (`validate_finite_mat`), column-major SIMD-aligned copies (`mat_from_row_major`), and basic symmetric Gram ($X^\top X$, $X^\top W X$), inner-product, norm, trace, and outer-product kernels.
+2. **Dense Numerically Stable Decompositions (`decomp`):**
+   - `ColPivQrSolver`: Rank-revealing column-pivoted QR ($A \Pi = Q R$) for ill-conditioned and rank-deficient least squares, $(X^\top X)^+$ via $R_{11}^{-1} R_{11}^{-\top}$, and $O(m r)$ leverage diagonal $h_{ii}$.
+   - `SvdSolver`: Thin SVD ($A = U \Sigma V^\top$) with relative rank detection, spectral condition number $\kappa_2$, minimum-norm least squares, and Moore–Penrose pseudoinverse.
+   - `CholeskySolver`: SPD $L L^\top$ factorization, linear solve, lower-triangular whitening solve $L^{-1} b$, symmetric inverse, and overflow-free log-determinant $2 \sum_i \ln L_{ii}$.
+   - `SymEigSolver`: Symmetric eigendecomposition ($A = U \Lambda U^\top$, eigenvalues sorted non-decreasing), spectral nearest-PSD projection, Roy–Vetterli effective rank, and symmetric PSD square root.
+   - `LuSolver`: Partial-pivoting LU ($P A = L U$), singularity rejection, solve, inverse, determinant, and overflow-safe `(sign, log_abs_det)`.
+3. **Matrix Products & Control/Econometric Equations (`matrix_eq`):**
+   - Kronecker ($A \otimes B$) and Khatri–Rao ($A \odot B$) products.
+   - Discrete Lyapunov ($X = A X A^\top + Q$) via Smith doubling and discrete Sylvester ($X - A X B = C$) via norm-balanced Smith doubling with Kronecker LU fallback.
+   - Sherman–Morrison–Woodbury low-rank inverse update $(A + U C V)^{-1}$.
+4. **Sparse CSC & Banded SPD Solvers (`sparse`):**
+   - `SparseCsc`: Triplet construction with deterministic duplicate summation, CSC SpMV, Jacobi-preconditioned Conjugate Gradient (`solve_spd_cg`), and exact AMD-ordered sparse Cholesky (`solve_spd_cholesky`).
+   - `solve_banded_spd`: Exact $O(n b^2)$ banded Cholesky solver for tridiagonal and pentadiagonal SPD systems (Hodrick–Prescott filter, smoothing splines).
+5. **High-Dimensional Fixed-Effects Engine (`hdfe`):**
+   - `HdfeSpec`, `HdfeResult`, `HdfeDemeanOutput`: Iterative singleton pruning (Correia 2015), Union–Find connected-component absorbed degrees of freedom, exact $O(n)$ 1-way weighted demeaning, and CG-accelerated symmetric alternating projections for $G \ge 2$ fixed-effect dimensions.
+
+### Explicit Non-Goals
+
+- No statistical estimators (OLS/GLM/panel inference, standard errors, hypothesis tests belong in `so-reg` / `so-panel`).
+- No system BLAS/LAPACK FFI (`blas-src`, `lapack-src`, `openblas-src`), `nalgebra`, or `ndarray` copy loops.
+- No Python/PyO3 or Arrow FFI types (strictly isolated in `so-py`).
+- No `unsafe` code anywhere in the crate (`#![forbid(unsafe_code)]`).
+
+### Dependency Boundary
+
+Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
+
+- Allowed workspace dependencies: `so-core` only.
+- Allowed external dependencies: `faer` (sole workspace owner).
+- Parallel execution delegates internally to `faer`'s global Rayon pool without exposing a separate direct `rayon` dependency.
+
+---
+
+## 2. Public Rust API Contract
+
+### Crate-Root Re-Exports (`so_linalg`)
+
+- `faer` vocabulary types: `Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`.
+- `view`: `mat_ref_col_major`, `mat_ref_row_major`, `col_ref_from_slice`, `mat_from_row_major`, `validate_finite_mat`, `mat_to_row_major`, `col_to_vec`, `gram_xtx`, `gram_xtwx`, `dot`, `l2_norm`, `outer_product`, `trace`, `frobenius_norm`.
+- `decomp`: `ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`.
+- `matrix_eq`: `kronecker`, `khatri_rao`, `solve_discrete_lyapunov`, `solve_discrete_sylvester`, `woodbury_update`.
+- `sparse`: `SparseCsc`, `solve_banded_spd`.
+- `hdfe`: `HdfeSpec`, `HdfeResult`, `HdfeDemeanOutput`.
+
+### Error Taxonomy (`so_core::SoError`)
+
+| Condition | Returned `SoError` Variant |
+| :--- | :--- |
+| Empty matrix/vector, negative tolerance/weights, out-of-bounds triplet, `max_iter == 0`, bandwidth $\ge n$, overflowed shape product | `SoError::InvalidInput` |
+| Incompatible slice length, non-square matrix where square required, mismatched RHS/LHS/weight dimensions | `SoError::DimensionMismatch` |
+| Any `NaN`, `+inf`, or `-inf` in input matrices, vectors, weights, triplets, or tolerances | `SoError::NonFiniteInput` |
+| Zero active observations before or after HDFE singleton pruning | `SoError::InsufficientObservations` |
+| Non-SPD pivot in dense/sparse/banded Cholesky, non-positive curvature in sparse CG, numerically singular LU pivot, singular Woodbury capacitance | `SoError::SingularMatrix` |
+| Non-convergent SVD/EVD, Schur-unstable Lyapunov ($\rho(A) \ge 1$), exceeded iteration budget in sparse CG or multi-way HDFE | `SoError::ConvergenceFailure` |
+| Intermediate overflow/non-finite solve output (e.g., overflowing $R_{11}^{-1}$) or sparse allocation failure | `SoError::NumericalInstability` |
+
+---
+
+## 3. Mathematical & Numerical Invariants
+
+1. **Up-Front Input Validation (No Silent Corruption):** Every factorization, solver, and iterative routine validates shapes and finiteness before calling lower-level kernels. Non-finite inputs never silently enter `faer` or produce silent `NaN` outputs.
+2. **Scale-Invariant Relative Rank Thresholds:** Both `ColPivQrSolver::factor(a, tol)` and `SvdSolver::{rank, solve_ls, pinv}(tol)` interpret `tol` as a **relative** threshold multiplied by $\max_i |R_{ii}|$ or $\sigma_{\max}$ respectively, defaulting to $\max(m, n) \cdot \varepsilon_{\text{mach}}$ when `tol` is `None`. Rank is invariant under nonzero scalar scaling $c A$.
+3. **Basic Pivoted vs. Minimum-Norm Rank-Deficient LS:**
+   - `ColPivQrSolver::solve_ls` returns the **basic pivoted solution** (aliased dependent columns receive `0.0`, matching LINPACK `dqrdc2` and R `lm.fit`) while achieving the exact minimal residual $\|A x - b\|_2$. Its `xtx_pinv` returns the matching symmetric reflexive generalized inverse $\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without ever forming $X^\top X$.
+   - `SvdSolver::solve_ls` returns the **minimum-$\ell_2$-norm** solution $V \Sigma^+ U^\top b$, and `SvdSolver::pinv` returns the exact Moore–Penrose pseudoinverse $A^+$.
+4. **Eigenvalue Ordering & Bitwise Symmetry:**
+   - `SymEigSolver` explicitly symmetrizes $\frac{1}{2}(A + A^\top)$ prior to factorization and exposes eigenvalues in **non-decreasing (ascending)** order $\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$, matching LAPACK `dsyevd` and NumPy/SciPy `eigh`.
+   - `gram_xtx`, `gram_xtwx`, `ColPivQrSolver::xtx_pinv`, `SymEigSolver::nearest_psd`, `SymEigSolver::sqrt_psd`, and symmetric-input `solve_discrete_lyapunov` explicitly symmetrize off-diagonal entries so output matrices are bitwise symmetric.
+5. **Overflow-Free Determinants & Norms:**
+   - `CholeskySolver::log_det` computes $2 \sum_i \ln L_{ii}$ without forming $\det(A)$.
+   - `LuSolver::log_abs_det` returns `(sign, sum_i ln |U_ii|)` matching `numpy.linalg.slogdet`.
+   - `l2_norm` and `frobenius_norm` delegate to `faer`'s 3-accumulator scaled SIMD pairwise reduction.
+6. **Zero-Allocation Hot Loops:** Smith doubling (`solve_discrete_lyapunov`, `solve_discrete_sylvester`), Jacobi-PCG (`SparseCsc::solve_spd_cg`), and CG-accelerated HDFE demeaning (`HdfeResult::demean_columns`) pre-allocate all scratch buffers outside their iteration loops.
+7. **HDFE Exactness & DOF Contract:**
+   - Iterative singleton pruning runs to a deterministic fixed point (Correia 2015).
+   - Absorbed degrees of freedom are **exact** for 1-way ($K_0$) and 2-way ($K_0 + K_1 - C(0, 1)$ via bipartite Union–Find; Abowd–Creecy–Kramarz 2002), and use the standard pairwise Union–Find deduction $\sum_g K_g - \sum_{g=1}^{G-1} \max_{h < g} C(h, g)$ for $G \ge 3$ (matching `reghdfe`/`fixest`).
+   - Detailed derivations and stability analyses live in [HDFE & Decompositions Algorithm Note](../../algorithms/kernel/hdfe-and-decompositions.md).
+
+---
+
+## 4. Surface Exposure Contract
+
+- **Rust Umbrella (`statoxide`):** `so-linalg` is a core kernel dependency of domain crates (`so-reg`, `so-panel`, `so-tsa`, `so-multivar`, `so-survival`, `so-bayes`). Selective re-export of matrix view types (`Mat`, `MatRef`, `Col`, `ColRef`) and `HdfeSpec` in `statoxide` is governed by the Wave 1–2 surface slices.
+- **Python Facade (`so-py`):** `so-linalg` is not exposed directly as a general-purpose Python linear algebra library (NumPy/SciPy already fill that role); instead, `so-py` constructs zero-copy `MatRef` / `ColRef` views over NumPy C-contiguous and F-contiguous buffers via `mat_ref_row_major` / `mat_ref_col_major` / `col_ref_from_slice` and passes them into domain estimators while releasing the GIL.
+
+---
+
+## 5. Oracle Verification Plan
+
+Verification tolerances follow [Verification & Oracles](../../architecture/verification-and-oracles.md) ($\le 10^{-12} \cdot \kappa(A)$ for dense linear algebra, $\le 10^{-10}$ to $10^{-11}$ for well-conditioned HDFE and banded/sparse solves):
+
+| Routine | Reference Oracle / Identity | Target Tolerance |
+| :--- | :--- | :--- |
+| `ColPivQrSolver` vs. `SvdSolver` | Ill-conditioned Hilbert $H_8$, Longley-scale rank-deficient design, exact $X(X^\top X)^{-1} X^\top$ hat diagonal | Fitted/projection parity $\le 10^{-9}$; full-rank $(X^\top X)^{-1}$ & $h_{ii}$ $\le 10^{-12}$ |
+| `CholeskySolver`, `LuSolver` | Exact inverse $A A^{-1} = I$, $\ln \det(A) = 2 \sum \ln L_{ii}$, $L(L^{-1} v) = v$, analytic determinant | $\le 10^{-12}$ |
+| `SymEigSolver` | Exact spectrum, idempotency of `nearest_psd`, $(A^{1/2})^2 = A$, $\operatorname{erank}(I_n) = n$ | $\le 10^{-12}$ |
+| `solve_discrete_lyapunov`, `solve_discrete_sylvester` | Direct residual $\|X - A X A^\top - Q\|_F$, $\|X - A X B - C\|_F$, Kronecker reference | $\le 10^{-12}$ |
+| `woodbury_update` | Direct LU inversion of $A + U C V$ | $\le 10^{-12}$ |
+| `SparseCsc::{solve_spd_cg, solve_spd_cholesky}` | Dense `CholeskySolver` reference & residual $\|A x - b\|_2$ | $\le 10^{-10}$ (CG), $\le 10^{-12}$ (Cholesky) |
+| `solve_banded_spd` | Dense `CholeskySolver` on pentadiagonal HP filter ($\lambda = 1600$) & linear trend fixed-point identity | $\le 10^{-11}$ |
+| `HdfeSpec` / `HdfeResult` | Exact dummy-variable weighted OLS projection via `ColPivQrSolver` (1-way, 2-way disconnected, 3-way weighted), Correia cascading singletons, exact rank = `absorbed_dof` | Residual parity $\le 10^{-11}$; exact integer DOF & active mask |
+
+---
+
+[Architecture Overview](../../architecture/overview.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [HDFE & Decompositions Algorithm Note](../../algorithms/kernel/hdfe-and-decompositions.md) &bull; [Crate Specifications](../README.md)

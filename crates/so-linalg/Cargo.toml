@@ -1,0 +1,15 @@
+[package]
+name = "so-linalg"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Authoritative dense, sparse, banded, matrix-equation, and HDFE linear algebra kernel for StatOxide."
+
+[dependencies]
+faer.workspace = true
+so-core.workspace = true
+
+[lints]
+workspace = true

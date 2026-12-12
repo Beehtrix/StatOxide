@@ -71,6 +71,27 @@ pub fn validate_positive(name: &str, value: f64) -> SoResult<()> {
     Ok(())
 }
 
+/// Validate that `value` is finite and non-negative (`value >= 0.0`).
+///
+/// # Errors
+///
+/// Returns [`SoError::NonFiniteInput`] if `value` is `NaN` or infinite, or
+/// [`SoError::InvalidInput`] if `value < 0.0`.
+pub fn validate_non_negative(name: &str, value: f64) -> SoResult<()> {
+    if !value.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: name.to_owned(),
+            index: 0,
+        });
+    }
+    if value < 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "`{name}` must be non-negative, got {value}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that `value` is a finite probability within the closed interval `[0.0, 1.0]`.
 ///
 /// # Errors

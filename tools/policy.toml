@@ -9,8 +9,8 @@
 #   surface (2) -> public Rust umbrella (`statoxide`) and thin Python extension (`so-py`)
 # Dependency edges must be acyclic (including within the same tier) and monotonic:
 # rank(crate) >= rank(dependency).
-no_build_rs = ["so-core"]
-zero_workspace_deps = ["so-core"]
+no_build_rs = ["so-core", "so-special", "so-linalg"]
+zero_workspace_deps = ["so-core", "so-special"]
 
 # Independent sibling crates must not depend on each other in either direction.
 # `so-py` binds directly to kernel/domain crates rather than going through `statoxide`,
@@ -22,6 +22,8 @@ independent_siblings = [
 
 [architecture.tiers]
 so-core = "kernel"
+so-special = "kernel"
+so-linalg = "kernel"
 statoxide = "surface"
 so-py = "surface"
 
@@ -34,6 +36,8 @@ numpy = ["so-py"]
 [unsafe_audit]
 forbid_crates = [
     "crates/so-core/src/lib.rs",
+    "crates/so-special/src/lib.rs",
+    "crates/so-linalg/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
 ]
@@ -54,6 +58,8 @@ required_lints = [
 ]
 crates = [
     "crates/so-core/src/lib.rs",
+    "crates/so-special/src/lib.rs",
+    "crates/so-linalg/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
 ]
