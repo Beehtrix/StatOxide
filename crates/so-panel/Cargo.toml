@@ -1,0 +1,21 @@
+[package]
+name = "so-panel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles panel econometrics (HDFE, RE, Dynamic Panel GMM), instrumental variables (2SLS/LIML/Fuller/GMM/CUE), equation systems (SUR/3SLS/Fama-MacBeth), and quasi-experimental causal inference (DiD, Synthetic Control/SDID, RDD) for StatOxide."
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-reg.workspace = true
+
+[lints]
+workspace = true

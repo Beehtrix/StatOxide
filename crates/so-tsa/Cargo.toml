@@ -1,0 +1,21 @@
+[package]
+name = "so-tsa"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles time series analysis, state-space Kalman/Durbin-Koopman engine, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM/Johansen, Markov regime-switching, GARCH/DCC volatility, and time-series bootstrap/SPA/MCS for StatOxide."
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-reg.workspace = true
+so-special.workspace = true
+
+[lints]
+workspace = true

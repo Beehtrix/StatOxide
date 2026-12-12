@@ -19,6 +19,7 @@ zero_workspace_deps = ["so-core", "so-special"]
 independent_siblings = [
     ["statoxide", "so-py"],
     ["so-stats", "so-reg"],
+    ["so-panel", "so-tsa"],
 ]
 
 [architecture.tiers]
@@ -31,6 +32,8 @@ so-dist = "kernel"
 so-formula = "kernel"
 so-stats = "domain"
 so-reg = "domain"
+so-panel = "domain"
+so-tsa = "domain"
 statoxide = "surface"
 so-py = "surface"
 
@@ -51,6 +54,8 @@ forbid_crates = [
     "crates/so-formula/src/lib.rs",
     "crates/so-stats/src/lib.rs",
     "crates/so-reg/src/lib.rs",
+    "crates/so-panel/src/lib.rs",
+    "crates/so-tsa/src/lib.rs",
     "crates/statoxide/src/lib.rs",
 ]
 
@@ -79,6 +84,8 @@ crates = [
     "crates/so-formula/src/lib.rs",
     "crates/so-stats/src/lib.rs",
     "crates/so-reg/src/lib.rs",
+    "crates/so-panel/src/lib.rs",
+    "crates/so-tsa/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
 ]

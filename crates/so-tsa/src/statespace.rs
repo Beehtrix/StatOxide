@@ -1,0 +1,1682 @@
+//! Durbin–Koopman general linear Gaussian state-space engine: Kalman filter with native
+//! missing-observation (`NaN`) handling, backward disturbance & state smoother with exact
+//! lag-one cross-covariances, Durbin–Koopman (2002) simulation smoother, Unobserved
+//! Components (structural time-series) MLE, and EM-estimated Dynamic Factor Models.
+//!
+//! Model equations (Durbin & Koopman 2012):
+//! $$y_t = Z_t \alpha_t + d_t + \varepsilon_t, \qquad \varepsilon_t \sim N(0, H_t)$$
+//! $$\alpha_{t+1} = T_t \alpha_t + c_t + R_t \eta_t, \qquad \eta_t \sim N(0, Q_t)$$
+
+use std::f64::consts::PI;
+
+use serde::{Deserialize, Serialize};
+use so_core::{SoError, SoResult, SoRng, validate_positive};
+use so_linalg::{
+    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, solve_discrete_lyapunov,
+    validate_finite_mat,
+};
+use so_optim::{
+    Bounds, FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs_b,
+};
+
+use crate::utils::{
+    HALF_LN_2PI, cholesky_with_jitter, info_criteria, invert_symmetric_safe, mat_add, mat_mul,
+    mat_mul_t, mat_sub, mat_t_mul, mat_t_vec_mul, mat_vec_mul, psd_sampling_factor, quad_aba_t,
+    serde_mat, serde_vec_mat, symmetrize, variance_slice,
+};
+
+/// Time-invariant or time-varying matrix parameter in a [`StateSpaceSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TimeMatrix {
+    /// Constant matrix shared across all time steps $t = 0, \dots, T-1$.
+    Constant {
+        /// Matrix value.
+        #[serde(with = "serde_mat")]
+        mat: Mat<f64>,
+    },
+    /// Time-varying sequence of matrices indexed by $t$.
+    Varying {
+        /// One matrix per time step.
+        #[serde(with = "serde_vec_mat")]
+        mats: Vec<Mat<f64>>,
+    },
+}
+
+impl TimeMatrix {
+    /// Construct a time-invariant matrix parameter.
+    #[must_use]
+    pub fn constant(mat: Mat<f64>) -> Self {
+        Self::Constant { mat }
+    }
+
+    /// Construct a time-varying matrix parameter sequence.
+    #[must_use]
+    pub fn varying(mats: Vec<Mat<f64>>) -> Self {
+        Self::Varying { mats }
+    }
+
+    /// Borrow the matrix at time index `t` (for `Varying`, clamps to last matrix for forecasting).
+    #[must_use]
+    pub fn at(&self, t: usize) -> MatRef<'_, f64> {
+        match self {
+            Self::Constant { mat } => mat.as_ref(),
+            Self::Varying { mats } => {
+                let idx = t.min(mats.len().saturating_sub(1));
+                mats[idx].as_ref()
+            }
+        }
+    }
+
+    fn shape(&self) -> SoResult<(usize, usize)> {
+        match self {
+            Self::Constant { mat } => Ok((mat.nrows(), mat.ncols())),
+            Self::Varying { mats } => {
+                let first = mats.first().ok_or_else(|| {
+                    SoError::InvalidInput("TimeMatrix::Varying must be non-empty".to_owned())
+                })?;
+                Ok((first.nrows(), first.ncols()))
+            }
+        }
+    }
+
+    fn validate(&self, name: &str, nrows: usize, ncols: usize, t_len: usize) -> SoResult<()> {
+        match self {
+            Self::Constant { mat } => {
+                if mat.nrows() != nrows || mat.ncols() != ncols {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("StateSpaceSpec::{name}"),
+                        expected: nrows * ncols,
+                        actual: mat.nrows() * mat.ncols(),
+                    });
+                }
+                validate_finite_mat(name, mat.as_ref())
+            }
+            Self::Varying { mats } => {
+                if mats.len() < t_len {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("StateSpaceSpec::{name} time length"),
+                        expected: t_len,
+                        actual: mats.len(),
+                    });
+                }
+                for m in mats.iter().take(t_len) {
+                    if m.nrows() != nrows || m.ncols() != ncols {
+                        return Err(SoError::DimensionMismatch {
+                            context: format!("StateSpaceSpec::{name}"),
+                            expected: nrows * ncols,
+                            actual: m.nrows() * m.ncols(),
+                        });
+                    }
+                    validate_finite_mat(name, m.as_ref())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Time-invariant or time-varying intercept vector ($d_t$ or $c_t$) in a [`StateSpaceSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TimeVector {
+    /// Constant vector across all time steps.
+    Constant {
+        /// Vector value.
+        vec: Vec<f64>,
+    },
+    /// Time-varying sequence of vectors indexed by $t$.
+    Varying {
+        /// One vector per time step.
+        vecs: Vec<Vec<f64>>,
+    },
+}
+
+impl TimeVector {
+    /// Construct a constant vector parameter.
+    #[must_use]
+    pub fn constant(vec: Vec<f64>) -> Self {
+        Self::Constant { vec }
+    }
+
+    /// Construct a time-varying vector parameter sequence.
+    #[must_use]
+    pub fn varying(vecs: Vec<Vec<f64>>) -> Self {
+        Self::Varying { vecs }
+    }
+
+    /// Borrow the vector at time step `t`.
+    #[must_use]
+    pub fn at(&self, t: usize) -> &[f64] {
+        match self {
+            Self::Constant { vec } => vec,
+            Self::Varying { vecs } => &vecs[t.min(vecs.len().saturating_sub(1))],
+        }
+    }
+
+    fn validate(&self, name: &str, dim: usize, t_len: usize) -> SoResult<()> {
+        match self {
+            Self::Constant { vec } => {
+                if vec.len() != dim {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("StateSpaceSpec::{name}"),
+                        expected: dim,
+                        actual: vec.len(),
+                    });
+                }
+                so_core::validate_finite_slice(name, vec)
+            }
+            Self::Varying { vecs } => {
+                if vecs.len() < t_len {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("StateSpaceSpec::{name} time length"),
+                        expected: t_len,
+                        actual: vecs.len(),
+                    });
+                }
+                for v in vecs.iter().take(t_len) {
+                    if v.len() != dim {
+                        return Err(SoError::DimensionMismatch {
+                            context: format!("StateSpaceSpec::{name}"),
+                            expected: dim,
+                            actual: v.len(),
+                        });
+                    }
+                    so_core::validate_finite_slice(name, v)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Initial state distribution $\alpha_0 \sim N(a_0, P_0)$ for the Kalman filter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StateInit {
+    /// Exact stationary initialization solving $P_0 = T_0 P_0 T_0^\top + R_0 Q_0 R_0^\top$
+    /// via `so_linalg::solve_discrete_lyapunov` and $a_0 = (I - T_0)^{-1} c_0$.
+    Stationary,
+    /// User-specified Gaussian prior $\alpha_0 \sim N(\text{mean}, \text{cov})$.
+    Known {
+        /// Prior mean vector $a_0 \in \mathbb{R}^m$.
+        mean: Vec<f64>,
+        /// Prior covariance matrix $P_0 \in \mathbb{R}^{m \times m}$.
+        #[serde(with = "serde_mat")]
+        cov: Mat<f64>,
+    },
+    /// Approximate diffuse prior $\alpha_0 \sim N(0, \kappa I_m)$ (typical $\kappa = 10^6$).
+    Diffuse {
+        /// Diffuse prior variance scale $\kappa > 0$.
+        kappa: f64,
+    },
+}
+
+/// Complete linear Gaussian state-space model specification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateSpaceSpec {
+    /// Observation design matrix $Z_t \in \mathbb{R}^{p \times m}$.
+    pub z: TimeMatrix,
+    /// State transition matrix $T_t \in \mathbb{R}^{m \times m}$.
+    pub t: TimeMatrix,
+    /// State shock selection matrix $R_t \in \mathbb{R}^{m \times r}$.
+    pub r: TimeMatrix,
+    /// State disturbance covariance $Q_t \in \mathbb{R}^{r \times r}$.
+    pub q: TimeMatrix,
+    /// Observation disturbance covariance $H_t \in \mathbb{R}^{p \times p}$.
+    pub h: TimeMatrix,
+    /// Observation intercept $d_t \in \mathbb{R}^p$.
+    pub d: TimeVector,
+    /// State intercept $c_t \in \mathbb{R}^m$.
+    pub c: TimeVector,
+    /// Initial state distribution specification.
+    pub init: StateInit,
+}
+
+impl StateSpaceSpec {
+    /// Construct a time-invariant state-space model with zero intercepts $d = 0, c = 0$.
+    #[must_use]
+    pub fn time_invariant(
+        z: Mat<f64>,
+        t: Mat<f64>,
+        r: Mat<f64>,
+        q: Mat<f64>,
+        h: Mat<f64>,
+        init: StateInit,
+    ) -> Self {
+        let p = z.nrows();
+        let m = z.ncols();
+        Self {
+            z: TimeMatrix::constant(z),
+            t: TimeMatrix::constant(t),
+            r: TimeMatrix::constant(r),
+            q: TimeMatrix::constant(q),
+            h: TimeMatrix::constant(h),
+            d: TimeVector::constant(vec![0.0; p]),
+            c: TimeVector::constant(vec![0.0; m]),
+            init,
+        }
+    }
+
+    /// Attach an observation intercept $d_t$.
+    #[must_use]
+    pub fn with_obs_intercept(mut self, d: TimeVector) -> Self {
+        self.d = d;
+        self
+    }
+
+    /// Attach a state intercept $c_t$.
+    #[must_use]
+    pub fn with_state_intercept(mut self, c: TimeVector) -> Self {
+        self.c = c;
+        self
+    }
+
+    /// Validate all matrix/vector dimensions and finite entries against an observation length `t_len`.
+    fn validate(&self, p: usize, t_len: usize) -> SoResult<(usize, usize)> {
+        let (zp, m) = self.z.shape()?;
+        if zp != p || m == 0 {
+            return Err(SoError::DimensionMismatch {
+                context: "StateSpaceSpec::z observation rows".to_owned(),
+                expected: p,
+                actual: zp,
+            });
+        }
+        let (rm, r_dim) = self.r.shape()?;
+        if rm != m || r_dim == 0 {
+            return Err(SoError::DimensionMismatch {
+                context: "StateSpaceSpec::r state rows".to_owned(),
+                expected: m,
+                actual: rm,
+            });
+        }
+        self.z.validate("z", p, m, t_len)?;
+        self.t.validate("t", m, m, t_len)?;
+        self.r.validate("r", m, r_dim, t_len)?;
+        self.q.validate("q", r_dim, r_dim, t_len)?;
+        self.h.validate("h", p, p, t_len)?;
+        self.d.validate("d", p, t_len)?;
+        self.c.validate("c", m, t_len)?;
+        Ok((m, r_dim))
+    }
+
+    /// Resolve initial state `(a_0, P_0)` according to `self.init`.
+    fn initial_state(&self, m: usize) -> SoResult<(Vec<f64>, Mat<f64>)> {
+        match &self.init {
+            StateInit::Stationary => {
+                let t0 = self.t.at(0);
+                let r0 = self.r.at(0);
+                let q0 = self.q.at(0);
+                let c0 = self.c.at(0);
+                let rqr = quad_aba_t(r0, q0);
+                let p0 = solve_discrete_lyapunov(t0, rqr.as_ref())?;
+
+                let c_nonzero = c0.iter().any(|&v| v != 0.0);
+                let a0 = if c_nonzero {
+                    let i_minus_t = Mat::from_fn(m, m, |i, j| {
+                        let eye = if i == j { 1.0 } else { 0.0 };
+                        eye - t0[(i, j)]
+                    });
+                    let lu = LuSolver::factor(i_minus_t.as_ref())?;
+                    let sol = lu.solve(col_ref_from_slice(c0))?;
+                    (0..m).map(|i| sol[i]).collect()
+                } else {
+                    vec![0.0; m]
+                };
+                Ok((a0, p0))
+            }
+            StateInit::Known { mean, cov } => {
+                if mean.len() != m {
+                    return Err(SoError::DimensionMismatch {
+                        context: "StateInit::Known mean".to_owned(),
+                        expected: m,
+                        actual: mean.len(),
+                    });
+                }
+                if cov.nrows() != m || cov.ncols() != m {
+                    return Err(SoError::DimensionMismatch {
+                        context: "StateInit::Known cov".to_owned(),
+                        expected: m,
+                        actual: cov.nrows(),
+                    });
+                }
+                so_core::validate_finite_slice("StateInit::Known mean", mean)?;
+                validate_finite_mat("StateInit::Known cov", cov.as_ref())?;
+                let mut p0 = cov.clone();
+                symmetrize(&mut p0);
+                Ok((mean.clone(), p0))
+            }
+            StateInit::Diffuse { kappa } => {
+                validate_positive("StateInit::Diffuse kappa", *kappa)?;
+                let mut p0 = Mat::<f64>::zeros(m, m);
+                for i in 0..m {
+                    p0[(i, i)] = *kappa;
+                }
+                Ok((vec![0.0; m], p0))
+            }
+        }
+    }
+}
+
+/// Multi-step forecast produced by [`KalmanFilterResult::forecast`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateSpaceForecast {
+    /// Forecasted observation means $\hat{y}_{T+h|T}$ as a `steps x p` matrix.
+    #[serde(with = "serde_mat")]
+    pub mean: Mat<f64>,
+    /// Forecast error covariance matrices $\operatorname{Cov}(y_{T+h} - \hat{y}_{T+h|T})$ (`steps` matrices of `p x p`).
+    #[serde(with = "serde_vec_mat")]
+    pub covs: Vec<Mat<f64>>,
+    /// Forecasted state means $a_{T+h|T}$.
+    pub state_means: Vec<Vec<f64>>,
+    /// Forecasted state covariances $P_{T+h|T}$.
+    #[serde(with = "serde_vec_mat")]
+    pub state_covs: Vec<Mat<f64>>,
+}
+
+/// Internal per-step cache enabling exact Durbin–Koopman backward smoothing with missing data.
+#[derive(Debug, Clone)]
+struct FilterStepAux {
+    obs_idx: Vec<usize>,
+    f_inv_v: Vec<f64>,
+    f_inv_z: Mat<f64>,
+    k_pred: Mat<f64>,
+    l_dk: Mat<f64>,
+}
+
+/// Output of [`kalman_filter`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KalmanFilterResult {
+    /// Exact prediction-error decomposition Gaussian log-likelihood.
+    pub log_likelihood: f64,
+    /// Total count of non-missing scalar observations across all $t$ and $p$.
+    pub n_obs_valid: usize,
+    /// One-step-ahead predicted states $a_{t|t-1}$ ($t = 0, \dots, T-1$).
+    pub predicted_states: Vec<Vec<f64>>,
+    /// One-step-ahead predicted state covariances $P_{t|t-1}$.
+    #[serde(with = "serde_vec_mat")]
+    pub predicted_covs: Vec<Mat<f64>>,
+    /// Updated (filtered) states $a_{t|t}$.
+    pub filtered_states: Vec<Vec<f64>>,
+    /// Updated (filtered) state covariances $P_{t|t}$.
+    #[serde(with = "serde_vec_mat")]
+    pub filtered_covs: Vec<Mat<f64>>,
+    /// One-step-ahead predicted state at $t = T$ ($a_{T|T-1}$) for forecasting.
+    pub next_state: Vec<f64>,
+    /// One-step-ahead predicted state covariance at $t = T$ ($P_{T|T-1}$).
+    #[serde(with = "serde_mat")]
+    pub next_cov: Mat<f64>,
+    /// Prediction innovations $v_t = y_t - Z_t a_t - d_t$ (`NaN` at missing observation entries).
+    pub innovations: Vec<Vec<f64>>,
+    /// Full observation innovation covariances $F_t = Z_t P_t Z_t^\top + H_t$.
+    #[serde(with = "serde_vec_mat")]
+    pub innovation_covs: Vec<Mat<f64>>,
+    /// Cholesky-standardized innovations $L_t^{-1} v_t$ (`NaN` at missing entries).
+    pub standardized_innovations: Vec<Vec<f64>>,
+}
+
+impl KalmanFilterResult {
+    /// Generate exact multi-step-ahead observation and state forecasts for `steps` horizons.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `steps == 0` or dimensions mismatch `spec`.
+    pub fn forecast(&self, spec: &StateSpaceSpec, steps: usize) -> SoResult<StateSpaceForecast> {
+        if steps == 0 {
+            return Err(SoError::InvalidInput(
+                "KalmanFilterResult::forecast requires steps >= 1".to_owned(),
+            ));
+        }
+        let (p, m) = spec.z.shape()?;
+        if self.next_state.len() != m {
+            return Err(SoError::DimensionMismatch {
+                context: "KalmanFilterResult::forecast state dimension".to_owned(),
+                expected: m,
+                actual: self.next_state.len(),
+            });
+        }
+        let t_base = self.predicted_states.len();
+        let mut a = self.next_state.clone();
+        let mut p_mat = self.next_cov.clone();
+
+        let mut mean = Mat::<f64>::zeros(steps, p);
+        let mut covs = Vec::with_capacity(steps);
+        let mut state_means = Vec::with_capacity(steps);
+        let mut state_covs = Vec::with_capacity(steps);
+
+        for h in 0..steps {
+            let t_idx = t_base + h;
+            let z_t = spec.z.at(t_idx);
+            let d_t = spec.d.at(t_idx);
+            let h_t = spec.h.at(t_idx);
+            let za = mat_vec_mul(z_t, &a);
+            for i in 0..p {
+                mean[(h, i)] = za[i] + d_t[i];
+            }
+            let f_h = mat_add(quad_aba_t(z_t, p_mat.as_ref()).as_ref(), h_t);
+            covs.push(f_h);
+            state_means.push(a.clone());
+            state_covs.push(p_mat.clone());
+
+            let t_mat = spec.t.at(t_idx);
+            let c_t = spec.c.at(t_idx);
+            let r_t = spec.r.at(t_idx);
+            let q_t = spec.q.at(t_idx);
+            let mut a_next = mat_vec_mul(t_mat, &a);
+            for (slot, &ci) in a_next.iter_mut().zip(c_t.iter()) {
+                *slot += ci;
+            }
+            let rqr = quad_aba_t(r_t, q_t);
+            let mut p_next = mat_add(quad_aba_t(t_mat, p_mat.as_ref()).as_ref(), rqr.as_ref());
+            symmetrize(&mut p_next);
+            a = a_next;
+            p_mat = p_next;
+        }
+
+        Ok(StateSpaceForecast {
+            mean,
+            covs,
+            state_means,
+            state_covs,
+        })
+    }
+}
+
+/// Output of [`kalman_smoother`] (exact Durbin–Koopman backward disturbance & state smoother).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KalmanSmootherResult {
+    /// Forward Kalman filter pass output.
+    pub filter: KalmanFilterResult,
+    /// Full-sample smoothed state means $\hat{\alpha}_{t|T}$.
+    pub smoothed_states: Vec<Vec<f64>>,
+    /// Full-sample smoothed state covariances $V_{t|T} = \operatorname{Cov}(\alpha_t \mid Y)$.
+    #[serde(with = "serde_vec_mat")]
+    pub smoothed_covs: Vec<Mat<f64>>,
+    /// Smoothed state disturbances $\hat{\eta}_{t|T} = Q_t R_t^\top r_t$.
+    pub smoothed_state_disturbances: Vec<Vec<f64>>,
+    /// Smoothed observation disturbances $\hat{\varepsilon}_{t|T}$ (`NaN` at missing entries).
+    pub smoothed_obs_disturbances: Vec<Vec<f64>>,
+    /// Exact lag-one smoothed cross-covariances $\operatorname{Cov}(\alpha_t, \alpha_{t-1} \mid Y)$
+    /// for $t = 1, \dots, T-1$ (length `T - 1`).
+    #[serde(with = "serde_vec_mat")]
+    pub lag_one_covs: Vec<Mat<f64>>,
+}
+
+/// Validate `y_mat`: reject empty matrices and `±Inf`, while explicitly permitting `NaN` as missing.
+fn validate_obs_matrix_allow_nan(y_mat: MatRef<'_, f64>) -> SoResult<()> {
+    if y_mat.nrows() == 0 || y_mat.ncols() == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "state-space observations".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    let t_len = y_mat.nrows();
+    let p = y_mat.ncols();
+    for j in 0..p {
+        for i in 0..t_len {
+            if y_mat[(i, j)].is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "y_mat".to_owned(),
+                    index: j * t_len + i,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Internal Kalman filter returning both the public [`KalmanFilterResult`] and per-step
+/// auxiliary matrices needed by [`kalman_smoother`].
+fn kalman_filter_internal(
+    y_mat: MatRef<'_, f64>,
+    spec: &StateSpaceSpec,
+) -> SoResult<(KalmanFilterResult, Vec<FilterStepAux>)> {
+    validate_obs_matrix_allow_nan(y_mat)?;
+    let t_len = y_mat.nrows();
+    let p = y_mat.ncols();
+    let (m, _r_dim) = spec.validate(p, t_len)?;
+    let (mut a, mut p_mat) = spec.initial_state(m)?;
+
+    let mut log_lik = 0.0_f64;
+    let mut n_obs_valid = 0usize;
+    let mut predicted_states = Vec::with_capacity(t_len);
+    let mut predicted_covs = Vec::with_capacity(t_len);
+    let mut filtered_states = Vec::with_capacity(t_len);
+    let mut filtered_covs = Vec::with_capacity(t_len);
+    let mut innovations = Vec::with_capacity(t_len);
+    let mut innovation_covs = Vec::with_capacity(t_len);
+    let mut standardized_innovations = Vec::with_capacity(t_len);
+    let mut aux_steps = Vec::with_capacity(t_len);
+
+    let eye_m = Mat::<f64>::identity(m, m);
+
+    for t in 0..t_len {
+        let z_t = spec.z.at(t);
+        let t_mat = spec.t.at(t);
+        let r_t = spec.r.at(t);
+        let q_t = spec.q.at(t);
+        let h_t = spec.h.at(t);
+        let d_t = spec.d.at(t);
+        let c_t = spec.c.at(t);
+
+        predicted_states.push(a.clone());
+        predicted_covs.push(p_mat.clone());
+
+        let mut f_full = mat_add(quad_aba_t(z_t, p_mat.as_ref()).as_ref(), h_t);
+        symmetrize(&mut f_full);
+        innovation_covs.push(f_full.clone());
+
+        let mut obs_idx = Vec::with_capacity(p);
+        for i in 0..p {
+            if !y_mat[(t, i)].is_nan() {
+                obs_idx.push(i);
+            }
+        }
+        let p_obs = obs_idx.len();
+
+        let (a_filt, p_filt, v_full, std_full, step_aux) = if p_obs == 0 {
+            let aux = FilterStepAux {
+                obs_idx,
+                f_inv_v: Vec::new(),
+                f_inv_z: Mat::<f64>::zeros(0, m),
+                k_pred: Mat::<f64>::zeros(m, 0),
+                l_dk: t_mat.to_owned(),
+            };
+            (
+                a.clone(),
+                p_mat.clone(),
+                vec![f64::NAN; p],
+                vec![f64::NAN; p],
+                aux,
+            )
+        } else {
+            let z_obs = Mat::from_fn(p_obs, m, |r, c| z_t[(obs_idx[r], c)]);
+            let h_obs = Mat::from_fn(p_obs, p_obs, |r, c| h_t[(obs_idx[r], obs_idx[c])]);
+            let mut f_obs = Mat::from_fn(p_obs, p_obs, |r, c| f_full[(obs_idx[r], obs_idx[c])]);
+            symmetrize(&mut f_obs);
+
+            let za_obs = mat_vec_mul(z_obs.as_ref(), &a);
+            let mut v_obs = Vec::with_capacity(p_obs);
+            for (r, &row_i) in obs_idx.iter().enumerate() {
+                v_obs.push(y_mat[(t, row_i)] - za_obs[r] - d_t[row_i]);
+            }
+
+            let chol = cholesky_with_jitter(f_obs.as_ref())?;
+            let log_det = chol.log_det();
+            let std_col = chol.solve_lower(col_ref_from_slice(&v_obs))?;
+            let quad: f64 = (0..p_obs).map(|i| std_col[i] * std_col[i]).sum();
+            log_lik -= (p_obs as f64) * HALF_LN_2PI + 0.5 * (log_det + quad);
+            n_obs_valid += p_obs;
+
+            let f_inv_v_col = chol.solve(col_ref_from_slice(&v_obs))?;
+            let f_inv_v: Vec<f64> = (0..p_obs).map(|i| f_inv_v_col[i]).collect();
+            let f_inv_z = chol.solve_mat(z_obs.as_ref())?;
+
+            // M_t = P_t Z_obs^T  (m x p_obs), K_filt = M_t F_obs^{-1} = P_t (F_obs^{-1} Z_obs)^T
+            let k_filt = mat_mul_t(p_mat.as_ref(), f_inv_z.as_ref());
+            let delta_a = mat_vec_mul(k_filt.as_ref(), &v_obs);
+            let a_filt: Vec<f64> = a
+                .iter()
+                .zip(delta_a.iter())
+                .map(|(&ai, &di)| ai + di)
+                .collect();
+
+            // Joseph-stabilized filtered covariance:
+            // P_{t|t} = (I - K_filt Z_obs) P_t (I - K_filt Z_obs)^T + K_filt H_obs K_filt^T
+            let ikz = mat_sub(
+                eye_m.as_ref(),
+                mat_mul(k_filt.as_ref(), z_obs.as_ref()).as_ref(),
+            );
+            let mut p_filt = mat_add(
+                quad_aba_t(ikz.as_ref(), p_mat.as_ref()).as_ref(),
+                quad_aba_t(k_filt.as_ref(), h_obs.as_ref()).as_ref(),
+            );
+            symmetrize(&mut p_filt);
+
+            let k_pred = mat_mul(t_mat, k_filt.as_ref());
+            let l_dk = mat_sub(t_mat, mat_mul(k_pred.as_ref(), z_obs.as_ref()).as_ref());
+
+            let mut v_full = vec![f64::NAN; p];
+            let mut std_full = vec![f64::NAN; p];
+            for (r, &row_i) in obs_idx.iter().enumerate() {
+                v_full[row_i] = v_obs[r];
+                std_full[row_i] = std_col[r];
+            }
+
+            let aux = FilterStepAux {
+                obs_idx,
+                f_inv_v,
+                f_inv_z,
+                k_pred,
+                l_dk,
+            };
+            (a_filt, p_filt, v_full, std_full, aux)
+        };
+
+        filtered_states.push(a_filt.clone());
+        filtered_covs.push(p_filt.clone());
+        innovations.push(v_full);
+        standardized_innovations.push(std_full);
+        aux_steps.push(step_aux);
+
+        // Predict next state: a_{t+1} = T_t a_{t|t} + c_t, P_{t+1} = T_t P_{t|t} T_t^T + R_t Q_t R_t^T
+        let mut a_next = mat_vec_mul(t_mat, &a_filt);
+        for (slot, &ci) in a_next.iter_mut().zip(c_t.iter()) {
+            *slot += ci;
+        }
+        let rqr = quad_aba_t(r_t, q_t);
+        let mut p_next = mat_add(quad_aba_t(t_mat, p_filt.as_ref()).as_ref(), rqr.as_ref());
+        symmetrize(&mut p_next);
+        a = a_next;
+        p_mat = p_next;
+    }
+
+    let filter = KalmanFilterResult {
+        log_likelihood: log_lik,
+        n_obs_valid,
+        predicted_states,
+        predicted_covs,
+        filtered_states,
+        filtered_covs,
+        next_state: a,
+        next_cov: p_mat,
+        innovations,
+        innovation_covs,
+        standardized_innovations,
+    };
+    Ok((filter, aux_steps))
+}
+
+/// Run the exact linear Gaussian Kalman filter with prediction-error log-likelihood and
+/// native missing-observation (`NaN`) handling.
+///
+/// `y_mat` has shape `T x p` (time steps in rows, observation variables in columns).
+///
+/// # Errors
+///
+/// Returns [`SoError`] if `y_mat` is empty or contains `±Inf`, if `spec` dimensions mismatch,
+/// or if an innovation covariance is singular/indefinite.
+pub fn kalman_filter(
+    y_mat: MatRef<'_, f64>,
+    spec: &StateSpaceSpec,
+) -> SoResult<KalmanFilterResult> {
+    let (filter, _) = kalman_filter_internal(y_mat, spec)?;
+    Ok(filter)
+}
+
+/// Run the exact Durbin–Koopman backward disturbance & state smoother, returning smoothed
+/// states $\hat{\alpha}_{t|T}$, covariances $V_{t|T}$, disturbances, and exact lag-one
+/// cross-covariances $\operatorname{Cov}(\alpha_t, \alpha_{t-1} \mid Y)$.
+///
+/// # Errors
+///
+/// Propagates validation and factorization errors from [`kalman_filter`].
+pub fn kalman_smoother(
+    y_mat: MatRef<'_, f64>,
+    spec: &StateSpaceSpec,
+) -> SoResult<KalmanSmootherResult> {
+    let (filter, aux_steps) = kalman_filter_internal(y_mat, spec)?;
+    let t_len = y_mat.nrows();
+    let p = y_mat.ncols();
+    let (_, m) = spec.z.shape()?;
+    let (_, r_dim) = spec.r.shape()?;
+
+    let mut smoothed_states = vec![vec![0.0_f64; m]; t_len];
+    let mut smoothed_covs = vec![Mat::<f64>::zeros(m, m); t_len];
+    let mut smoothed_state_dist = vec![vec![0.0_f64; r_dim]; t_len];
+    let mut smoothed_obs_dist = vec![vec![f64::NAN; p]; t_len];
+    let mut n_before_all = vec![Mat::<f64>::zeros(m, m); t_len];
+
+    let mut r_vec = vec![0.0_f64; m];
+    let mut n_mat = Mat::<f64>::zeros(m, m);
+
+    for t in (0..t_len).rev() {
+        let z_t = spec.z.at(t);
+        let r_t = spec.r.at(t);
+        let q_t = spec.q.at(t);
+        let h_t = spec.h.at(t);
+        let aux = &aux_steps[t];
+
+        // Smoothed state disturbance eta_{t|T} = Q_t R_t^T r_t
+        let rt_r = mat_t_vec_mul(r_t, &r_vec);
+        smoothed_state_dist[t] = mat_vec_mul(q_t, &rt_r);
+
+        let (r_prev, n_prev) = if aux.obs_idx.is_empty() {
+            let rp = mat_t_vec_mul(aux.l_dk.as_ref(), &r_vec);
+            let lt_n = mat_t_mul(aux.l_dk.as_ref(), n_mat.as_ref());
+            let mut np = mat_mul(lt_n.as_ref(), aux.l_dk.as_ref());
+            symmetrize(&mut np);
+            (rp, np)
+        } else {
+            let p_obs = aux.obs_idx.len();
+            let z_obs = Mat::from_fn(p_obs, m, |r, c| z_t[(aux.obs_idx[r], c)]);
+            let h_obs = Mat::from_fn(p_obs, p_obs, |r, c| h_t[(aux.obs_idx[r], aux.obs_idx[c])]);
+
+            // Smoothed observation disturbance: e_obs = H_obs (F_obs^{-1} v_obs - K_pred^T r_t)
+            let kt_r = mat_t_vec_mul(aux.k_pred.as_ref(), &r_vec);
+            let u_obs: Vec<f64> = aux
+                .f_inv_v
+                .iter()
+                .zip(kt_r.iter())
+                .map(|(&fv, &kr)| fv - kr)
+                .collect();
+            let e_obs = mat_vec_mul(h_obs.as_ref(), &u_obs);
+            for (r, &row_i) in aux.obs_idx.iter().enumerate() {
+                smoothed_obs_dist[t][row_i] = e_obs[r];
+            }
+
+            // r_{t-1} = Z_obs^T F_obs^{-1} v_obs + L_t^T r_t
+            let zt_fv = mat_t_vec_mul(z_obs.as_ref(), &aux.f_inv_v);
+            let lt_r = mat_t_vec_mul(aux.l_dk.as_ref(), &r_vec);
+            let rp: Vec<f64> = zt_fv
+                .iter()
+                .zip(lt_r.iter())
+                .map(|(&a, &b)| a + b)
+                .collect();
+
+            // N_{t-1} = Z_obs^T F_obs^{-1} Z_obs + L_t^T N_t L_t
+            let zt_finv_z = mat_t_mul(z_obs.as_ref(), aux.f_inv_z.as_ref());
+            let lt_n_l = mat_mul(
+                mat_t_mul(aux.l_dk.as_ref(), n_mat.as_ref()).as_ref(),
+                aux.l_dk.as_ref(),
+            );
+            let mut np = mat_add(zt_finv_z.as_ref(), lt_n_l.as_ref());
+            symmetrize(&mut np);
+            (rp, np)
+        };
+
+        // Smoothed state alpha_{t|T} = a_t + P_t r_{t-1}
+        let p_t = &filter.predicted_covs[t];
+        let a_t = &filter.predicted_states[t];
+        let pr = mat_vec_mul(p_t.as_ref(), &r_prev);
+        smoothed_states[t] = a_t
+            .iter()
+            .zip(pr.iter())
+            .map(|(&ai, &pi)| ai + pi)
+            .collect();
+
+        // Smoothed covariance V_{t|T} = P_t - P_t N_{t-1} P_t
+        let pnp = quad_aba_t(p_t.as_ref(), n_prev.as_ref());
+        let mut v_t = mat_sub(p_t.as_ref(), pnp.as_ref());
+        symmetrize(&mut v_t);
+        smoothed_covs[t] = v_t;
+        n_before_all[t] = n_prev.clone();
+
+        r_vec = r_prev;
+        n_mat = n_prev;
+    }
+
+    // Exact lag-one cross-covariance: Cov(alpha_t, alpha_{t-1} | Y) = (I - P_t N_{t-1}) L_{t-1} P_{t-1}
+    let eye_m = Mat::<f64>::identity(m, m);
+    let mut lag_one_covs = Vec::with_capacity(t_len.saturating_sub(1));
+    for t in 1..t_len {
+        let p_t = filter.predicted_covs[t].as_ref();
+        let p_prev = filter.predicted_covs[t - 1].as_ref();
+        let i_minus_pn = mat_sub(
+            eye_m.as_ref(),
+            mat_mul(p_t, n_before_all[t].as_ref()).as_ref(),
+        );
+        let lp = mat_mul(aux_steps[t - 1].l_dk.as_ref(), p_prev);
+        lag_one_covs.push(mat_mul(i_minus_pn.as_ref(), lp.as_ref()));
+    }
+
+    Ok(KalmanSmootherResult {
+        filter,
+        smoothed_states,
+        smoothed_covs,
+        smoothed_state_disturbances: smoothed_state_dist,
+        smoothed_obs_disturbances: smoothed_obs_dist,
+        lag_one_covs,
+    })
+}
+
+/// Durbin & Koopman (2002) exact simulation smoother drawing a joint posterior state
+/// trajectory $\tilde{\alpha}_{0:T-1} \sim p(\alpha_{0:T-1} \mid Y_{0:T-1})$.
+///
+/// Works deterministically via [`SoRng`] and preserves exact missing-value (`NaN`) masks.
+///
+/// # Errors
+///
+/// Propagates validation and Kalman smoother errors.
+pub fn simulation_smoother(
+    y_mat: MatRef<'_, f64>,
+    spec: &StateSpaceSpec,
+    rng: &mut SoRng,
+) -> SoResult<Vec<Vec<f64>>> {
+    validate_obs_matrix_allow_nan(y_mat)?;
+    let t_len = y_mat.nrows();
+    let p = y_mat.ncols();
+    let (m, r_dim) = spec.validate(p, t_len)?;
+    let (a0, p0) = spec.initial_state(m)?;
+
+    // Step 1: Simulate unconditional synthetic trajectory (alpha^+, y^+) from the model.
+    let l_p0 = psd_sampling_factor(p0.as_ref())?;
+    let z0: Vec<f64> = (0..m).map(|_| rng.standard_normal()).collect();
+    let l0_z0 = mat_vec_mul(l_p0.as_ref(), &z0);
+    let mut alpha_cur: Vec<f64> = a0
+        .iter()
+        .zip(l0_z0.iter())
+        .map(|(&ai, &li)| ai + li)
+        .collect();
+
+    let mut alpha_plus = Vec::with_capacity(t_len);
+    let mut y_star = Mat::<f64>::zeros(t_len, p);
+
+    for t in 0..t_len {
+        let z_t = spec.z.at(t);
+        let t_mat = spec.t.at(t);
+        let r_t = spec.r.at(t);
+        let q_t = spec.q.at(t);
+        let h_t = spec.h.at(t);
+        let d_t = spec.d.at(t);
+        let c_t = spec.c.at(t);
+
+        let l_h = psd_sampling_factor(h_t)?;
+        let eps_std: Vec<f64> = (0..p).map(|_| rng.standard_normal()).collect();
+        let eps = mat_vec_mul(l_h.as_ref(), &eps_std);
+        let za = mat_vec_mul(z_t, &alpha_cur);
+
+        for i in 0..p {
+            let y_obs = y_mat[(t, i)];
+            if y_obs.is_nan() {
+                y_star[(t, i)] = f64::NAN;
+            } else {
+                let y_plus = za[i] + d_t[i] + eps[i];
+                y_star[(t, i)] = y_obs - y_plus;
+            }
+        }
+        alpha_plus.push(alpha_cur.clone());
+
+        let l_q = psd_sampling_factor(q_t)?;
+        let eta_std: Vec<f64> = (0..r_dim).map(|_| rng.standard_normal()).collect();
+        let eta = mat_vec_mul(l_q.as_ref(), &eta_std);
+        let t_alpha = mat_vec_mul(t_mat, &alpha_cur);
+        let r_eta = mat_vec_mul(r_t, &eta);
+        alpha_cur = (0..m).map(|i| t_alpha[i] + c_t[i] + r_eta[i]).collect();
+    }
+
+    // Step 2: Smooth y* = y - y^+ under zero intercepts & zero prior mean (same covariance P_0).
+    let zero_spec = StateSpaceSpec {
+        z: spec.z.clone(),
+        t: spec.t.clone(),
+        r: spec.r.clone(),
+        q: spec.q.clone(),
+        h: spec.h.clone(),
+        d: TimeVector::constant(vec![0.0; p]),
+        c: TimeVector::constant(vec![0.0; m]),
+        init: StateInit::Known {
+            mean: vec![0.0; m],
+            cov: p0,
+        },
+    };
+    let smooth_star = kalman_smoother(y_star.as_ref(), &zero_spec)?;
+
+    // Step 3: Exact posterior sample alpha_tilde = alpha^+ + E[alpha | y - y^+].
+    let mut draw = Vec::with_capacity(t_len);
+    for (ap_row, as_row) in alpha_plus.iter().zip(smooth_star.smoothed_states.iter()) {
+        let row: Vec<f64> = ap_row
+            .iter()
+            .zip(as_row.iter())
+            .map(|(&ap, &as_hat)| ap + as_hat)
+            .collect();
+        draw.push(row);
+    }
+    Ok(draw)
+}
+
+// ============================================================================
+// Unobserved Components (Structural Time-Series) Model
+// ============================================================================
+
+/// Trend/level component structure for [`UnobservedComponentsModel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UcLevel {
+    /// Local level (random walk plus noise): $\mu_{t+1} = \mu_t + \eta_t$.
+    LocalLevel,
+    /// Local linear trend (stochastic level + stochastic slope).
+    #[default]
+    LocalLinearTrend,
+    /// Random walk with deterministic constant drift (fixed slope, zero slope innovation).
+    RandomWalkWithDrift,
+}
+
+/// Configuration for [`UnobservedComponentsModel::fit`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UcConfig {
+    /// Level/trend structure.
+    pub level: UcLevel,
+    /// Optional dummy seasonal period $s \ge 2$.
+    pub seasonal: Option<usize>,
+    /// Include a Harvey damped stochastic AR(2) trigonometric cycle.
+    pub cycle: bool,
+    /// Maximum L-BFGS-B iterations (default `200`).
+    pub max_iter: usize,
+}
+
+impl Default for UcConfig {
+    fn default() -> Self {
+        Self {
+            level: UcLevel::LocalLinearTrend,
+            seasonal: None,
+            cycle: false,
+            max_iter: 200,
+        }
+    }
+}
+
+/// Fitted structural time-series model returned by [`UnobservedComponentsModel::fit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UcFit {
+    /// Smoothed level component $\hat{\mu}_{t|T}$.
+    pub level: Vec<f64>,
+    /// Smoothed trend slope $\hat{\beta}_{t|T}$ (if present).
+    pub trend: Option<Vec<f64>>,
+    /// Smoothed seasonal component $\hat{\gamma}_{t|T}$ (if configured).
+    pub seasonal: Option<Vec<f64>>,
+    /// Smoothed cyclical component $\hat{\psi}_{t|T}$ (if configured).
+    pub cycle: Option<Vec<f64>>,
+    /// Smoothed irregular disturbance $\hat{\varepsilon}_{t|T}$.
+    pub irregular: Vec<f64>,
+    /// Fitted observation variance $\hat{\sigma}_\varepsilon^2$.
+    pub sigma2_irregular: f64,
+    /// Fitted level innovation variance $\hat{\sigma}_\eta^2$.
+    pub sigma2_level: f64,
+    /// Fitted trend-slope innovation variance $\hat{\sigma}_\zeta^2$ (for `LocalLinearTrend`).
+    pub sigma2_trend: Option<f64>,
+    /// Fitted seasonal innovation variance $\hat{\sigma}_\omega^2$.
+    pub sigma2_seasonal: Option<f64>,
+    /// Fitted cycle innovation variance $\hat{\sigma}_\kappa^2$.
+    pub sigma2_cycle: Option<f64>,
+    /// Fitted cycle damping factor $\hat{\rho} \in (0, 1)$ and frequency $\hat{\lambda} \in (0, \pi)$.
+    pub cycle_params: Option<(f64, f64)>,
+    /// Exact Kalman log-likelihood.
+    pub log_likelihood: f64,
+    /// Akaike Information Criterion.
+    pub aic: f64,
+    /// Bayesian Information Criterion.
+    pub bic: f64,
+    /// Underlying fitted state-space specification.
+    pub spec: StateSpaceSpec,
+    /// Forward Kalman filter pass for forecasting.
+    pub filter: KalmanFilterResult,
+}
+
+impl UcFit {
+    /// Forecast future observations and forecast variances for `steps` horizons.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`KalmanFilterResult::forecast`].
+    pub fn forecast(&self, steps: usize) -> SoResult<StateSpaceForecast> {
+        self.filter.forecast(&self.spec, steps)
+    }
+}
+
+/// Unobserved Components (Harvey structural time-series) model fitted by exact Kalman MLE.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnobservedComponentsModel;
+
+impl UnobservedComponentsModel {
+    /// Build state-space specification for `UcConfig` given unconstrained optimization vector `theta`.
+    fn build_spec(config: &UcConfig, theta: &[f64]) -> StateSpaceSpec {
+        let has_slope = matches!(
+            config.level,
+            UcLevel::LocalLinearTrend | UcLevel::RandomWalkWithDrift
+        );
+        let has_trend_shock = config.level == UcLevel::LocalLinearTrend;
+        let seas_dim = config.seasonal.map_or(0, |s| s - 1);
+        let cycle_dim = if config.cycle { 2 } else { 0 };
+        let m = 1 + usize::from(has_slope) + seas_dim + cycle_dim;
+
+        let mut idx = 0usize;
+        let s2_irr = theta[idx].exp();
+        idx += 1;
+        let s2_lvl = theta[idx].exp();
+        idx += 1;
+        let s2_trd = if has_trend_shock {
+            let v = theta[idx].exp();
+            idx += 1;
+            v
+        } else {
+            0.0
+        };
+        let s2_seas = if seas_dim > 0 {
+            let v = theta[idx].exp();
+            idx += 1;
+            v
+        } else {
+            0.0
+        };
+        let (s2_cyc, rho, freq) = if config.cycle {
+            let v = theta[idx].exp();
+            let r = 0.05 + 0.93 * so_special::expit(theta[idx + 1]);
+            let f = 0.05 + (PI - 0.1) * so_special::expit(theta[idx + 2]);
+            (v, r, f)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let mut z = Mat::<f64>::zeros(1, m);
+        let mut t_mat = Mat::<f64>::zeros(m, m);
+        let mut q_diag = Vec::new();
+        let mut r_cols = Vec::new();
+
+        // Level state at index 0
+        z[(0, 0)] = 1.0;
+        t_mat[(0, 0)] = 1.0;
+        r_cols.push(0usize);
+        q_diag.push(s2_lvl);
+
+        let mut offset = 1usize;
+        if has_slope {
+            t_mat[(0, 1)] = 1.0;
+            t_mat[(1, 1)] = 1.0;
+            if has_trend_shock {
+                r_cols.push(1usize);
+                q_diag.push(s2_trd);
+            }
+            offset += 1;
+        }
+
+        if seas_dim > 0 {
+            z[(0, offset)] = 1.0;
+            for j in 0..seas_dim {
+                t_mat[(offset, offset + j)] = -1.0;
+            }
+            for j in 1..seas_dim {
+                t_mat[(offset + j, offset + j - 1)] = 1.0;
+            }
+            r_cols.push(offset);
+            q_diag.push(s2_seas);
+            offset += seas_dim;
+        }
+
+        if config.cycle {
+            z[(0, offset)] = 1.0;
+            let (s_f, c_f) = freq.sin_cos();
+            t_mat[(offset, offset)] = rho * c_f;
+            t_mat[(offset, offset + 1)] = rho * s_f;
+            t_mat[(offset + 1, offset)] = -rho * s_f;
+            t_mat[(offset + 1, offset + 1)] = rho * c_f;
+            r_cols.push(offset);
+            q_diag.push(s2_cyc);
+            r_cols.push(offset + 1);
+            q_diag.push(s2_cyc);
+        }
+
+        let r_dim = r_cols.len();
+        let mut r_mat = Mat::<f64>::zeros(m, r_dim);
+        let mut q_mat = Mat::<f64>::zeros(r_dim, r_dim);
+        for (col, (&state_i, &qv)) in r_cols.iter().zip(q_diag.iter()).enumerate() {
+            r_mat[(state_i, col)] = 1.0;
+            q_mat[(col, col)] = qv;
+        }
+        let mut h_mat = Mat::<f64>::zeros(1, 1);
+        h_mat[(0, 0)] = s2_irr;
+
+        StateSpaceSpec::time_invariant(
+            z,
+            t_mat,
+            r_mat,
+            q_mat,
+            h_mat,
+            StateInit::Diffuse { kappa: 1e6 },
+        )
+    }
+
+    /// Fit an Unobserved Components structural model via exact Kalman MLE (`minimize_lbfgs_b`).
+    ///
+    /// Missing observations in `y` may be encoded as `f64::NAN` and are handled natively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `y` has fewer than 6 valid observations, contains `±Inf`,
+    /// or `seasonal` is `Some(s)` with `s < 2`.
+    pub fn fit(y: &[f64], config: &UcConfig) -> SoResult<UcFit> {
+        if let Some(s) = config.seasonal
+            && s < 2
+        {
+            return Err(SoError::InvalidInput(format!(
+                "UcConfig::seasonal period must be >= 2, got {s}"
+            )));
+        }
+        let valid: Vec<f64> = y.iter().copied().filter(|v| !v.is_nan()).collect();
+        if valid.iter().any(|v| v.is_infinite()) {
+            return Err(SoError::NonFiniteInput {
+                name: "y".to_owned(),
+                index: 0,
+            });
+        }
+        if valid.len() < 6 {
+            return Err(SoError::InsufficientObservations {
+                context: "UnobservedComponentsModel::fit".to_owned(),
+                required: 6,
+                actual: valid.len(),
+            });
+        }
+
+        let var_y = variance_slice(&valid, 1).max(1e-6);
+        let log_v = (0.3 * var_y).ln();
+        let mut x0 = vec![log_v, log_v];
+        let mut bounds_vec = vec![(Some(-25.0), Some(20.0)); 2];
+
+        if config.level == UcLevel::LocalLinearTrend {
+            x0.push((0.05 * var_y).ln());
+            bounds_vec.push((Some(-25.0), Some(20.0)));
+        }
+        if config.seasonal.is_some() {
+            x0.push((0.05 * var_y).ln());
+            bounds_vec.push((Some(-25.0), Some(20.0)));
+        }
+        if config.cycle {
+            x0.push((0.1 * var_y).ln());
+            x0.push(1.0); // rho ~ 0.73
+            x0.push(-1.0); // freq ~ 0.85
+            bounds_vec.push((Some(-25.0), Some(20.0)));
+            bounds_vec.push((Some(-6.0), Some(6.0)));
+            bounds_vec.push((Some(-6.0), Some(6.0)));
+        }
+
+        let y_mat = Mat::from_fn(y.len(), 1, |i, _| y[i]);
+
+        struct UcObj<'a> {
+            y_mat: MatRef<'a, f64>,
+            config: &'a UcConfig,
+        }
+        impl ScalarObjective for UcObj<'_> {
+            fn value(&self, x: &[f64]) -> SoResult<f64> {
+                let spec = UnobservedComponentsModel::build_spec(self.config, x);
+                match kalman_filter(self.y_mat, &spec) {
+                    Ok(res) if res.log_likelihood.is_finite() => Ok(-res.log_likelihood),
+                    _ => Ok(1e30),
+                }
+            }
+        }
+
+        let obj = UcObj {
+            y_mat: y_mat.as_ref(),
+            config,
+        };
+        let fd = FiniteDiffObjective::new(&obj);
+        let bounds = Bounds::new(bounds_vec)?;
+        let opt_cfg = LbfgsConfig {
+            optim: OptimConfig {
+                max_iter: config.max_iter.max(10),
+                grad_tol: 1e-6,
+                f_tol: 1e-10,
+                x_tol: 1e-10,
+            },
+            ..LbfgsConfig::default()
+        };
+        let opt = minimize_lbfgs_b(&fd, &x0, &bounds, &opt_cfg)?;
+        let theta = opt.x;
+
+        let spec = Self::build_spec(config, &theta);
+        let smooth = kalman_smoother(y_mat.as_ref(), &spec)?;
+        let t_len = y.len();
+
+        let has_slope = matches!(
+            config.level,
+            UcLevel::LocalLinearTrend | UcLevel::RandomWalkWithDrift
+        );
+        let seas_dim = config.seasonal.map_or(0, |s| s - 1);
+
+        let level: Vec<f64> = (0..t_len).map(|t| smooth.smoothed_states[t][0]).collect();
+        let mut offset = 1usize;
+        let trend = if has_slope {
+            let v: Vec<f64> = (0..t_len).map(|t| smooth.smoothed_states[t][1]).collect();
+            offset += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let seasonal = if seas_dim > 0 {
+            let s_idx = offset;
+            offset += seas_dim;
+            Some(
+                (0..t_len)
+                    .map(|t| smooth.smoothed_states[t][s_idx])
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let cycle = if config.cycle {
+            let c_idx = offset;
+            Some(
+                (0..t_len)
+                    .map(|t| smooth.smoothed_states[t][c_idx])
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let irregular: Vec<f64> = (0..t_len)
+            .map(|t| smooth.smoothed_obs_disturbances[t][0])
+            .collect();
+
+        let mut p_idx = 0usize;
+        let sigma2_irregular = theta[p_idx].exp();
+        p_idx += 1;
+        let sigma2_level = theta[p_idx].exp();
+        p_idx += 1;
+        let sigma2_trend = if config.level == UcLevel::LocalLinearTrend {
+            let v = theta[p_idx].exp();
+            p_idx += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let sigma2_seasonal = if seas_dim > 0 {
+            let v = theta[p_idx].exp();
+            p_idx += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let (sigma2_cycle, cycle_params) = if config.cycle {
+            let v = theta[p_idx].exp();
+            let rho = 0.05 + 0.93 * so_special::expit(theta[p_idx + 1]);
+            let freq = 0.05 + (PI - 0.1) * so_special::expit(theta[p_idx + 2]);
+            (Some(v), Some((rho, freq)))
+        } else {
+            (None, None)
+        };
+
+        let ll = smooth.filter.log_likelihood;
+        let (aic, _, bic) = info_criteria(ll, theta.len(), smooth.filter.n_obs_valid);
+
+        Ok(UcFit {
+            level,
+            trend,
+            seasonal,
+            cycle,
+            irregular,
+            sigma2_irregular,
+            sigma2_level,
+            sigma2_trend,
+            sigma2_seasonal,
+            sigma2_cycle,
+            cycle_params,
+            log_likelihood: ll,
+            aic,
+            bic,
+            spec,
+            filter: smooth.filter,
+        })
+    }
+}
+
+// ============================================================================
+// Dynamic Factor Model (EM + Exact Kalman Smoother)
+// ============================================================================
+
+/// Configuration for [`DynamicFactorModel::fit`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DfmConfig {
+    /// Number of latent dynamic factors $k \ge 1$.
+    pub n_factors: usize,
+    /// Autoregressive order $p \ge 1$ of the latent factor vector VAR($p$).
+    pub factor_order: usize,
+    /// Maximum EM iterations (default `100`).
+    pub max_iter: usize,
+    /// Relative log-likelihood convergence tolerance (default `1e-6`).
+    pub tol: f64,
+}
+
+impl Default for DfmConfig {
+    fn default() -> Self {
+        Self {
+            n_factors: 1,
+            factor_order: 1,
+            max_iter: 100,
+            tol: 1e-6,
+        }
+    }
+}
+
+/// Fitted Dynamic Factor Model returned by [`DynamicFactorModel::fit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DfmFit {
+    /// Factor loading matrix $\Lambda \in \mathbb{R}^{N \times k}$.
+    #[serde(with = "serde_mat")]
+    pub loadings: Mat<f64>,
+    /// Factor VAR($p$) transition matrices $\Phi_1, \dots, \Phi_p \in \mathbb{R}^{k \times k}$.
+    #[serde(with = "serde_vec_mat")]
+    pub factor_ar: Vec<Mat<f64>>,
+    /// Factor innovation covariance $Q \in \mathbb{R}^{k \times k}$.
+    #[serde(with = "serde_mat")]
+    pub factor_cov: Mat<f64>,
+    /// Idiosyncratic diagonal observation variances $\psi_1, \dots, \psi_N$.
+    pub obs_noise_var: Vec<f64>,
+    /// Column means subtracted prior to factor extraction.
+    pub means: Vec<f64>,
+    /// Smoothed latent factor trajectories $\hat{f}_{t|T}$ ($T \times k$).
+    #[serde(with = "serde_mat")]
+    pub smoothed_factors: Mat<f64>,
+    /// Final exact Kalman log-likelihood.
+    pub log_likelihood: f64,
+    /// Akaike Information Criterion.
+    pub aic: f64,
+    /// Bayesian Information Criterion.
+    pub bic: f64,
+    /// Number of EM iterations executed.
+    pub iterations: usize,
+    /// Whether the EM log-likelihood converged within `tol`.
+    pub converged: bool,
+    /// Fitted companion state-space specification.
+    pub spec: StateSpaceSpec,
+    /// Final forward Kalman filter output.
+    pub filter: KalmanFilterResult,
+}
+
+/// Dynamic Factor Model ($y_t = \mu + \Lambda f_t + e_t$, $f_t = \sum_{j=1}^p \Phi_j f_{t-j} + u_t$)
+/// estimated via PCA initialization followed by exact EM with the Durbin–Koopman Kalman smoother.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicFactorModel;
+
+impl DynamicFactorModel {
+    fn assemble_spec(
+        loadings: MatRef<'_, f64>,
+        factor_ar: &[Mat<f64>],
+        factor_cov: MatRef<'_, f64>,
+        obs_noise_var: &[f64],
+    ) -> StateSpaceSpec {
+        let n_obs = loadings.nrows();
+        let k = loadings.ncols();
+        let p = factor_ar.len();
+        let m = k * p;
+
+        let mut z = Mat::<f64>::zeros(n_obs, m);
+        for i in 0..n_obs {
+            for j in 0..k {
+                z[(i, j)] = loadings[(i, j)];
+            }
+        }
+
+        let mut t_mat = Mat::<f64>::zeros(m, m);
+        for (lag, phi) in factor_ar.iter().enumerate() {
+            for r in 0..k {
+                for c in 0..k {
+                    t_mat[(r, lag * k + c)] = phi[(r, c)];
+                }
+            }
+        }
+        for lag in 1..p {
+            for r in 0..k {
+                t_mat[(lag * k + r, (lag - 1) * k + r)] = 1.0;
+            }
+        }
+
+        let mut r_mat = Mat::<f64>::zeros(m, k);
+        for r in 0..k {
+            r_mat[(r, r)] = 1.0;
+        }
+
+        let mut h_mat = Mat::<f64>::zeros(n_obs, n_obs);
+        for (i, &v) in obs_noise_var.iter().enumerate() {
+            h_mat[(i, i)] = v.max(1e-6);
+        }
+
+        let init = {
+            let rqr = quad_aba_t(r_mat.as_ref(), factor_cov);
+            match solve_discrete_lyapunov(t_mat.as_ref(), rqr.as_ref()) {
+                Ok(p0) => StateInit::Known {
+                    mean: vec![0.0; m],
+                    cov: p0,
+                },
+                Err(_) => StateInit::Diffuse { kappa: 10.0 },
+            }
+        };
+
+        StateSpaceSpec::time_invariant(z, t_mat, r_mat, factor_cov.to_owned(), h_mat, init)
+    }
+
+    /// Fit a Dynamic Factor Model to panel/multivariate matrix `y_mat` (`T x N`, allowing `NaN` missingness).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid dimensions, non-finite (`±Inf`) values, or too few observations.
+    pub fn fit(y_mat: MatRef<'_, f64>, config: &DfmConfig) -> SoResult<DfmFit> {
+        validate_obs_matrix_allow_nan(y_mat)?;
+        let t_len = y_mat.nrows();
+        let n_series = y_mat.ncols();
+        let k = config.n_factors;
+        let p = config.factor_order;
+        if k == 0 || k > n_series {
+            return Err(SoError::InvalidInput(format!(
+                "DfmConfig::n_factors must lie in 1..={n_series}, got {k}"
+            )));
+        }
+        if p == 0 {
+            return Err(SoError::InvalidInput(
+                "DfmConfig::factor_order must be >= 1".to_owned(),
+            ));
+        }
+        validate_positive("DfmConfig::tol", config.tol)?;
+        if t_len <= k * p + 4 {
+            return Err(SoError::InsufficientObservations {
+                context: "DynamicFactorModel::fit".to_owned(),
+                required: k * p + 5,
+                actual: t_len,
+            });
+        }
+
+        // Compute per-column means on non-missing entries and build mean-imputed centered matrix for PCA warm start.
+        let mut means = vec![0.0_f64; n_series];
+        for (j, mean_slot) in means.iter_mut().enumerate() {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for i in 0..t_len {
+                let v = y_mat[(i, j)];
+                if !v.is_nan() {
+                    sum += v;
+                    cnt += 1;
+                }
+            }
+            if cnt < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: format!("DynamicFactorModel column {j}"),
+                    required: 2,
+                    actual: cnt,
+                });
+            }
+            *mean_slot = sum / (cnt as f64);
+        }
+
+        let y_centered = Mat::from_fn(t_len, n_series, |i, j| {
+            let v = y_mat[(i, j)];
+            if v.is_nan() { f64::NAN } else { v - means[j] }
+        });
+        let y_imputed = Mat::from_fn(t_len, n_series, |i, j| {
+            let v = y_centered[(i, j)];
+            if v.is_nan() { 0.0 } else { v }
+        });
+
+        // PCA initialization via thin SVD of centered Y_imputed.
+        let svd = SvdSolver::factor_thin(y_imputed.as_ref())?;
+        let scale_f = (t_len as f64).sqrt();
+        let f_init = Mat::from_fn(t_len, k, |t, c| svd.u()[(t, c)] * scale_f);
+        let mut loadings = Mat::from_fn(n_series, k, |i, c| {
+            svd.v()[(i, c)] * svd.singular_values()[c] / scale_f
+        });
+        let mut obs_noise_var = vec![0.0_f64; n_series];
+        for (i, slot) in obs_noise_var.iter_mut().enumerate() {
+            let mut rss = 0.0_f64;
+            for t in 0..t_len {
+                let mut pred = 0.0_f64;
+                for c in 0..k {
+                    pred += loadings[(i, c)] * f_init[(t, c)];
+                }
+                let e = y_imputed[(t, i)] - pred;
+                rss += e * e;
+            }
+            *slot = (rss / (t_len as f64)).max(1e-4);
+        }
+
+        // Initialize VAR(p) on PCA factors via stabilized OLS.
+        let mut factor_ar: Vec<Mat<f64>> = (0..p)
+            .map(|lag| {
+                let mut m = Mat::<f64>::zeros(k, k);
+                if lag == 0 {
+                    for c in 0..k {
+                        m[(c, c)] = 0.5;
+                    }
+                }
+                m
+            })
+            .collect();
+        let mut factor_cov = Mat::<f64>::identity(k, k);
+        let m_state = k * p;
+
+        let mut prev_ll = f64::NEG_INFINITY;
+        let mut converged = false;
+        let mut iters = 0usize;
+
+        for iter in 0..config.max_iter.max(1) {
+            iters = iter + 1;
+            let spec = Self::assemble_spec(
+                loadings.as_ref(),
+                &factor_ar,
+                factor_cov.as_ref(),
+                &obs_noise_var,
+            );
+            let smooth = kalman_smoother(y_centered.as_ref(), &spec)?;
+            let ll = smooth.filter.log_likelihood;
+
+            if iter > 0 && (ll - prev_ll).abs() <= config.tol * (1.0 + ll.abs()) {
+                converged = true;
+                break;
+            }
+            prev_ll = ll;
+
+            // M-step 1: Update loadings row-by-row handling missing observations exactly.
+            for i in 0..n_series {
+                let mut s_ff = Mat::<f64>::zeros(k, k);
+                let mut s_yf = vec![0.0_f64; k];
+                let mut n_i = 0usize;
+                for t in 0..t_len {
+                    let yi = y_centered[(t, i)];
+                    if yi.is_nan() {
+                        continue;
+                    }
+                    n_i += 1;
+                    let a_t = &smooth.smoothed_states[t];
+                    let v_t = &smooth.smoothed_covs[t];
+                    for r in 0..k {
+                        s_yf[r] += yi * a_t[r];
+                        for c in 0..k {
+                            s_ff[(r, c)] += a_t[r] * a_t[c] + v_t[(r, c)];
+                        }
+                    }
+                }
+                if n_i == 0 {
+                    continue;
+                }
+                let s_ff_inv = invert_symmetric_safe(s_ff.as_ref())?;
+                let lam_i = mat_vec_mul(s_ff_inv.as_ref(), &s_yf);
+                for c in 0..k {
+                    loadings[(i, c)] = lam_i[c];
+                }
+
+                // Update idiosyncratic noise variance psi_i
+                let mut rss_i = 0.0_f64;
+                for t in 0..t_len {
+                    let yi = y_centered[(t, i)];
+                    if yi.is_nan() {
+                        continue;
+                    }
+                    let a_t = &smooth.smoothed_states[t];
+                    let v_t = &smooth.smoothed_covs[t];
+                    let fit_i: f64 = lam_i.iter().zip(a_t.iter()).map(|(&l, &a)| l * a).sum();
+                    let err = yi - fit_i;
+                    let mut var_term = 0.0_f64;
+                    for r in 0..k {
+                        for c in 0..k {
+                            var_term += lam_i[r] * v_t[(r, c)] * lam_i[c];
+                        }
+                    }
+                    rss_i += err * err + var_term;
+                }
+                obs_noise_var[i] = (rss_i / (n_i as f64)).max(1e-5);
+            }
+
+            // M-step 2: Update factor VAR(p) transition Phi = S_{10} S_{00}^{-1} and Q.
+            // State alpha_t = [f_t; f_{t-1}; ...; f_{t-p+1}], so f_t = alpha_t[0..k] and
+            // lag vector x_{t-1} = alpha_{t-1}[0..m_state].
+            let mut s10 = Mat::<f64>::zeros(k, m_state);
+            let mut s00 = Mat::<f64>::zeros(m_state, m_state);
+            let mut s11 = Mat::<f64>::zeros(k, k);
+            let t_pairs = (t_len - 1) as f64;
+
+            for t in 1..t_len {
+                let a_cur = &smooth.smoothed_states[t];
+                let a_prev = &smooth.smoothed_states[t - 1];
+                let v_cur = &smooth.smoothed_covs[t];
+                let v_prev = &smooth.smoothed_covs[t - 1];
+                let v_lag = &smooth.lag_one_covs[t - 1];
+
+                for r in 0..k {
+                    for c in 0..k {
+                        s11[(r, c)] += a_cur[r] * a_cur[c] + v_cur[(r, c)];
+                    }
+                    for c in 0..m_state {
+                        s10[(r, c)] += a_cur[r] * a_prev[c] + v_lag[(r, c)];
+                    }
+                }
+                for r in 0..m_state {
+                    for c in 0..m_state {
+                        s00[(r, c)] += a_prev[r] * a_prev[c] + v_prev[(r, c)];
+                    }
+                }
+            }
+
+            let s00_inv = invert_symmetric_safe(s00.as_ref())?;
+            let phi_all = mat_mul(s10.as_ref(), s00_inv.as_ref());
+            for (lag, phi_mat) in factor_ar.iter_mut().enumerate() {
+                for r in 0..k {
+                    for c in 0..k {
+                        phi_mat[(r, c)] = phi_all[(r, lag * k + c)];
+                    }
+                }
+            }
+
+            let phi_s01 = mat_mul_t(phi_all.as_ref(), s10.as_ref());
+            let mut q_new = Mat::from_fn(k, k, |r, c| (s11[(r, c)] - phi_s01[(r, c)]) / t_pairs);
+            symmetrize(&mut q_new);
+            // Project Q to strictly positive definite for numerical stability.
+            if CholeskySolver::factor(q_new.as_ref()).is_err() {
+                let eig = so_linalg::SymEigSolver::factor(q_new.as_ref())?;
+                q_new = eig.nearest_psd(1e-5);
+            }
+            factor_cov = q_new;
+        }
+
+        let spec = Self::assemble_spec(
+            loadings.as_ref(),
+            &factor_ar,
+            factor_cov.as_ref(),
+            &obs_noise_var,
+        );
+        let smooth = kalman_smoother(y_centered.as_ref(), &spec)?;
+        let smoothed_factors = Mat::from_fn(t_len, k, |t, c| smooth.smoothed_states[t][c]);
+        let ll = smooth.filter.log_likelihood;
+        let n_params = n_series * k + n_series + k * k * p + k * (k + 1) / 2;
+        let (aic, _, bic) = info_criteria(ll, n_params, smooth.filter.n_obs_valid);
+
+        Ok(DfmFit {
+            loadings,
+            factor_ar,
+            factor_cov,
+            obs_noise_var,
+            means,
+            smoothed_factors,
+            log_likelihood: ll,
+            aic,
+            bic,
+            iterations: iters,
+            converged,
+            spec,
+            filter: smooth.filter,
+        })
+    }
+}

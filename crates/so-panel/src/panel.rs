@@ -1,0 +1,2723 @@
+//! Panel econometrics: multi-way High-Dimensional Fixed Effects (`FeOlsModel`),
+//! Random Effects (`RandomEffectsModel` — Swamy–Arora, Wallace–Hussain, Nerlove),
+//! First Difference (`FirstDifferenceModel`), Between (`BetweenModel`), Pooled OLS
+//! (`PooledOlsModel`), Hausman & Pesaran CD diagnostics, and Dynamic Panel GMM
+//! (`DynamicPanelGmm` — Arellano–Bond Difference GMM & Blundell–Bond System GMM
+//! with Windmeijer finite-sample covariance correction, Hansen $J$, and AR(1)/AR(2) tests).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use so_core::{
+    Alternative, ConfInt, HacKernel, HypothesisTest, MissingPolicy, SoError, SoResult,
+    SummaryTable, TableView, VcovKind, validate_finite_slice, validate_positive,
+};
+use so_formula::{Formula, FormulaEncoding};
+use so_linalg::{
+    ColPivQrSolver, HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat,
+};
+
+use crate::utils::{
+    CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, compute_panel_vcov,
+    count_distinct, f_sf, has_constant_column, invert_symmetric, is_fe_nested_in_cluster,
+    mat_from_col_vecs, mat_mul, mat_mul_t, mat_t_mul, mat_t_vec_mul, mat_to_col_vecs, mat_vec_mul,
+    normal_inference, normal_two_sided_p, psd_pinv_with_rank, quad_form, resolve_col_names,
+    serde_mat, std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_xy,
+    wald_linear_test,
+};
+
+/// Covariance estimator specification shared across panel, IV, and event-study models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub enum PanelVcovSpec {
+    /// Classical homoskedastic covariance $\hat{\sigma}^2 B$.
+    #[default]
+    Homoskedastic,
+    /// White HC0 heteroskedasticity-consistent covariance.
+    HC0,
+    /// MacKinnon–White HC1 covariance with `n / df_resid` scaling.
+    HC1,
+    /// Leverage-adjusted HC2 covariance.
+    HC2,
+    /// Jackknife-approximating HC3 covariance.
+    HC3,
+    /// Cribari-Neto HC4 covariance.
+    HC4,
+    /// Newey–West / Andrews heteroskedasticity- and autocorrelation-consistent covariance.
+    Hac {
+        /// Lag kernel function (`Bartlett`, `Parzen`, or `QuadraticSpectral`).
+        kernel: HacKernel,
+        /// Optional lag truncation bandwidth (`None` selects Andrews AR(1) automatic bandwidth).
+        lags: Option<usize>,
+    },
+    /// One-way cluster-robust covariance.
+    OneWayCluster {
+        /// Cluster identifiers of length `n`.
+        clusters: Vec<usize>,
+        /// Apply finite-sample cluster adjustment $\frac{G}{G-1}\frac{n-1}{\text{df\_resid}}$.
+        small_sample_correction: bool,
+    },
+    /// Multi-way (Cameron–Gelbach–Miller inclusion-exclusion) cluster-robust covariance.
+    MultiWayCluster {
+        /// Cluster identifier vectors per clustering dimension, each of length `n`.
+        clusters: Vec<Vec<usize>>,
+        /// Apply per-subset finite-sample cluster adjustment.
+        small_sample_correction: bool,
+        /// Project multi-way cluster covariance onto the PSD cone.
+        clip_psd: bool,
+    },
+    /// Driscoll–Kraay panel spatial/temporal dependence covariance.
+    DriscollKraay {
+        /// Time period identifiers of length `n`.
+        time_ids: Vec<usize>,
+        /// Optional Bartlett lag truncation bandwidth (`None` selects automatically).
+        lags: Option<usize>,
+    },
+}
+
+impl PanelVcovSpec {
+    /// Subset observation-indexed clustering or time identifiers by `kept_indices`.
+    pub(crate) fn subset(&self, kept_indices: &[usize], expected_len: usize) -> SoResult<Self> {
+        match self {
+            Self::Homoskedastic
+            | Self::HC0
+            | Self::HC1
+            | Self::HC2
+            | Self::HC3
+            | Self::HC4
+            | Self::Hac { .. } => Ok(self.clone()),
+            Self::OneWayCluster {
+                clusters,
+                small_sample_correction,
+            } => {
+                if clusters.len() != expected_len {
+                    return Err(SoError::DimensionMismatch {
+                        context: "OneWayCluster clusters".to_owned(),
+                        expected: expected_len,
+                        actual: clusters.len(),
+                    });
+                }
+                let sub = kept_indices.iter().map(|&i| clusters[i]).collect();
+                Ok(Self::OneWayCluster {
+                    clusters: sub,
+                    small_sample_correction: *small_sample_correction,
+                })
+            }
+            Self::MultiWayCluster {
+                clusters,
+                small_sample_correction,
+                clip_psd,
+            } => {
+                let mut sub_ways = Vec::with_capacity(clusters.len());
+                for (dim, way) in clusters.iter().enumerate() {
+                    if way.len() != expected_len {
+                        return Err(SoError::DimensionMismatch {
+                            context: format!("MultiWayCluster dimension {dim}"),
+                            expected: expected_len,
+                            actual: way.len(),
+                        });
+                    }
+                    sub_ways.push(kept_indices.iter().map(|&i| way[i]).collect());
+                }
+                Ok(Self::MultiWayCluster {
+                    clusters: sub_ways,
+                    small_sample_correction: *small_sample_correction,
+                    clip_psd: *clip_psd,
+                })
+            }
+            Self::DriscollKraay { time_ids, lags } => {
+                if time_ids.len() != expected_len {
+                    return Err(SoError::DimensionMismatch {
+                        context: "DriscollKraay time_ids".to_owned(),
+                        expected: expected_len,
+                        actual: time_ids.len(),
+                    });
+                }
+                let sub = kept_indices.iter().map(|&i| time_ids[i]).collect();
+                Ok(Self::DriscollKraay {
+                    time_ids: sub,
+                    lags: *lags,
+                })
+            }
+        }
+    }
+
+    /// Return the clustering identifier slices when this spec uses one-way or multi-way clustering.
+    pub(crate) fn cluster_slices(&self) -> Vec<&[usize]> {
+        match self {
+            Self::OneWayCluster { clusters, .. } => vec![clusters.as_slice()],
+            Self::MultiWayCluster { clusters, .. } => clusters.iter().map(Vec::as_slice).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Convert to the corresponding [`VcovKind`] metadata tag.
+    pub(crate) fn to_vcov_kind(&self) -> VcovKind {
+        match self {
+            Self::Homoskedastic => VcovKind::Homoskedastic,
+            Self::HC0 => VcovKind::HC0,
+            Self::HC1 => VcovKind::HC1,
+            Self::HC2 => VcovKind::HC2,
+            Self::HC3 => VcovKind::HC3,
+            Self::HC4 => VcovKind::HC4,
+            Self::Hac { kernel, lags } => VcovKind::HAC {
+                kernel: *kernel,
+                lags: *lags,
+            },
+            Self::OneWayCluster {
+                clusters,
+                small_sample_correction,
+            } => VcovKind::Clustered {
+                groups: count_distinct(clusters),
+                small_sample_correction: *small_sample_correction,
+            },
+            Self::MultiWayCluster {
+                clusters,
+                small_sample_correction,
+                ..
+            } => {
+                let min_g = clusters
+                    .iter()
+                    .map(|c| count_distinct(c))
+                    .min()
+                    .unwrap_or(0);
+                VcovKind::Clustered {
+                    groups: min_g,
+                    small_sample_correction: *small_sample_correction,
+                }
+            }
+            Self::DriscollKraay { lags, .. } => VcovKind::DriscollKraay { lags: *lags },
+        }
+    }
+}
+
+// ============================================================================
+// 1. Multi-Way HDFE Panel OLS / WLS (`FeOlsModel`)
+// ============================================================================
+
+/// Configuration for [`FeOlsModel`] (multi-way HDFE Panel OLS / WLS).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeOlsConfig {
+    /// Covariance estimator specification (default `Homoskedastic`).
+    pub vcov: PanelVcovSpec,
+    /// Optional non-negative analytic observation weights for WLS.
+    pub weights: Option<Vec<f64>>,
+    /// Iteratively prune singleton fixed-effect observations (Correia 2015; default `true`).
+    pub drop_singletons: bool,
+    /// Exclude fixed effects strictly nested inside clustering dimensions from cluster SSC DOF
+    /// (matches `fixest` / `reghdfe` / `linearmodels`; default `true`).
+    pub nested_fe_dof_adjust: bool,
+    /// Relative convergence tolerance for HDFE CG alternating projections (default `1e-10`).
+    pub hdfe_tol: f64,
+    /// Maximum CG iterations per demeaned column (default `10_000`).
+    pub hdfe_max_iter: usize,
+    /// Significance level for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Optional explicit predictor column names.
+    pub col_names: Option<Vec<String>>,
+}
+
+impl Default for FeOlsConfig {
+    fn default() -> Self {
+        Self {
+            vcov: PanelVcovSpec::Homoskedastic,
+            weights: None,
+            drop_singletons: true,
+            nested_fe_dof_adjust: true,
+            hdfe_tol: 1e-10,
+            hdfe_max_iter: 10_000,
+            alpha: 0.05,
+            col_names: None,
+        }
+    }
+}
+
+impl FeOlsConfig {
+    fn validate(&self) -> SoResult<()> {
+        validate_positive("FeOlsConfig::hdfe_tol", self.hdfe_tol)?;
+        if self.hdfe_max_iter == 0 {
+            return Err(SoError::InvalidInput(
+                "FeOlsConfig::hdfe_max_iter must be at least 1".to_owned(),
+            ));
+        }
+        validate_alpha(self.alpha)?;
+        Ok(())
+    }
+}
+
+/// Fitted multi-way High-Dimensional Fixed-Effects panel model returned by [`FeOlsModel`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeOlsFit {
+    /// Estimated slope coefficients $\hat{\beta} \in \mathbb{R}^p$.
+    pub coefficients: Vec<f64>,
+    /// Parameter covariance matrix $\widehat{\operatorname{Cov}}(\hat{\beta}) \in \mathbb{R}^{p \times p}$.
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Covariance estimator tag.
+    pub vcov_kind: VcovKind,
+    /// Parameter standard errors $\sqrt{\operatorname{diag}(\text{vcov})}$.
+    pub std_errors: Vec<f64>,
+    /// Student-$t$ statistics $\hat{\beta}_j / \widehat{\operatorname{SE}}_j$.
+    pub t_values: Vec<f64>,
+    /// Two-sided $t$-test p-values.
+    pub p_values: Vec<f64>,
+    /// Confidence intervals at coverage `1 - alpha`.
+    pub conf_int: Vec<ConfInt>,
+    /// Active-sample within residuals $\tilde{e}_i = \tilde{y}_i - \tilde{x}_i^\top \hat{\beta}$.
+    pub residuals: Vec<f64>,
+    /// Weighted/unweighted residual sum of squares.
+    pub rss: f64,
+    /// Residual standard error $\hat{\sigma} = \sqrt{\text{RSS} / \text{df\_resid}}$.
+    pub sigma: f64,
+    /// Within $R^2$ (fraction of demeaned $y$ variance explained by demeaned $X$).
+    pub within_r2: f64,
+    /// Adjusted within $R^2$ accounting for slope rank and absorbed fixed effects.
+    pub adj_within_r2: f64,
+    /// Overall $R^2 = 1 - \text{RSS} / \text{TSS}_{\text{total}}$ (including absorbed FEs).
+    pub overall_r2: f64,
+    /// Overall within $F$-statistic testing $H_0: \beta_{\text{slopes}} = 0$.
+    pub f_statistic: f64,
+    /// Overall within $F$-test p-value.
+    pub f_p_value: f64,
+    /// Original input observation count.
+    pub n_obs_input: usize,
+    /// Active observations retained after zero-weight and singleton pruning.
+    pub n_obs: usize,
+    /// Number of singleton observations iteratively dropped.
+    pub n_singletons_dropped: usize,
+    /// Boolean mask of length `n_obs_input` marking retained active rows.
+    pub active_mask: Vec<bool>,
+    /// Numerical rank of the demeaned design matrix $\tilde{X}$.
+    pub rank: usize,
+    /// Absorbed fixed-effect degrees of freedom ($\sum_g K_g - \text{redundant}$).
+    pub absorbed_dof: usize,
+    /// Number of distinct active levels per absorbed fixed-effect dimension.
+    pub fe_group_counts: Vec<usize>,
+    /// Connected components of the primary bipartite FE graph.
+    pub connected_components: usize,
+    /// Residual degrees of freedom (`n_obs - rank - absorbed_dof`).
+    pub df_resid: f64,
+    /// Degrees of freedom used for Student-$t$ inference (`G - 1` when clustered, else `df_resid`).
+    pub df_t: f64,
+    /// Predictor column names.
+    pub col_names: Vec<String>,
+    /// Fitted formula encoding when constructed via [`FeOlsModel::fit_formula`].
+    pub encoding: Option<FormulaEncoding>,
+}
+
+impl FeOlsFit {
+    /// Linear Wald test of $H_0: R \beta = q$ using the fitted covariance matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid dimensions or singular covariance block.
+    pub fn wald_test(&self, r_mat: MatRef<'_, f64>, q_vec: &[f64]) -> SoResult<HypothesisTest> {
+        wald_linear_test(
+            &self.coefficients,
+            self.vcov.as_ref(),
+            r_mat,
+            q_vec,
+            Some(self.df_t),
+        )
+    }
+
+    /// Format estimation results as a [`SummaryTable`].
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let metadata = vec![
+            ("Observations".to_owned(), format!("{}", self.n_obs)),
+            (
+                "Singletons dropped".to_owned(),
+                format!("{}", self.n_singletons_dropped),
+            ),
+            (
+                "Absorbed FE DOF".to_owned(),
+                format!("{}", self.absorbed_dof),
+            ),
+            (
+                "Within R-squared".to_owned(),
+                format!("{:.4}", self.within_r2),
+            ),
+            (
+                "Adj. Within R-squared".to_owned(),
+                format!("{:.4}", self.adj_within_r2),
+            ),
+            (
+                "Overall R-squared".to_owned(),
+                format!("{:.4}", self.overall_r2),
+            ),
+            (
+                "F-statistic".to_owned(),
+                format!("{:.4} (p={:.4e})", self.f_statistic, self.f_p_value),
+            ),
+            ("Covariance".to_owned(), format!("{}", self.vcov_kind)),
+        ];
+        let coefs = CoefTableInput {
+            names: &self.col_names,
+            estimates: &self.coefficients,
+            std_errors: &self.std_errors,
+            statistics: &self.t_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+        };
+        let notes = vec![format!(
+            "df_resid = {:.1}, df_t = {:.1}, connected_components = {}",
+            self.df_resid, self.df_t, self.connected_components
+        )];
+        build_summary_table("HDFE Panel OLS Results", metadata, &coefs, notes)
+    }
+}
+
+/// Multi-way High-Dimensional Fixed-Effects panel estimator (`fixest::feols` / `linearmodels.PanelOLS`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FeOlsModel;
+
+impl FeOlsModel {
+    /// Fit a multi-way HDFE OLS / WLS model absorbing arbitrary fixed-effect dimensions `fe_groups`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on dimension mismatch, non-finite data, negative weights,
+    /// insufficient residual degrees of freedom, or HDFE CG non-convergence.
+    pub fn fit(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        fe_groups: &[&[usize]],
+        config: &FeOlsConfig,
+    ) -> SoResult<FeOlsFit> {
+        Self::fit_inner(y, x, fe_groups, config, None)
+    }
+
+    /// Fit a multi-way HDFE panel model from an econometric Wilkinson–Rogers formula
+    /// (e.g. `"y ~ x1 + x2 | firm + year"`) against a zero-copy [`TableView`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on formula parse/materialization errors or estimation failures.
+    pub fn fit_formula(
+        formula: &str,
+        table: &TableView<'_>,
+        config: &FeOlsConfig,
+    ) -> SoResult<FeOlsFit> {
+        let parsed = Formula::parse(formula)?;
+        let dm = parsed.materialize(table, MissingPolicy::Omit)?;
+        let Some(ref y_col) = dm.y else {
+            return Err(SoError::FormulaError(
+                "FeOlsModel::fit_formula requires a two-sided formula with a response LHS"
+                    .to_owned(),
+            ));
+        };
+        let y_vec = col_to_vec(y_col.as_ref());
+        let fe_refs: Vec<&[usize]> = dm.fe_groups.iter().map(|(_, v)| v.as_slice()).collect();
+
+        let mut cfg = config.clone();
+        cfg.col_names = Some(dm.col_names.clone());
+        let orig_nrows = table.nrows();
+        if dm.kept_rows.len() != orig_nrows {
+            if let Some(ref w) = config.weights
+                && w.len() == orig_nrows
+            {
+                cfg.weights = Some(dm.kept_rows.iter().map(|&i| w[i]).collect());
+            }
+            cfg.vcov = config.vcov.subset(&dm.kept_rows, orig_nrows)?;
+        }
+
+        Self::fit_inner(&y_vec, dm.x.as_ref(), &fe_refs, &cfg, Some(dm.encoding))
+    }
+
+    fn fit_inner(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        fe_groups: &[&[usize]],
+        config: &FeOlsConfig,
+        encoding: Option<FormulaEncoding>,
+    ) -> SoResult<FeOlsFit> {
+        config.validate()?;
+        let (n_input, p) = validate_xy("FeOlsModel::fit", x, y)?;
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+
+        if let Some(ref w) = config.weights {
+            if w.len() != n_input {
+                return Err(SoError::DimensionMismatch {
+                    context: "FeOlsModel weights".to_owned(),
+                    expected: n_input,
+                    actual: w.len(),
+                });
+            }
+            validate_finite_slice("weights", w)?;
+            for (i, &wi) in w.iter().enumerate() {
+                if wi < 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "FeOlsModel weight at index {i} must be non-negative, got {wi}"
+                    )));
+                }
+            }
+        }
+
+        let (
+            y_tilde,
+            x_tilde,
+            active_mask,
+            active_indices,
+            active_weights,
+            absorbed_dof,
+            n_singletons_dropped,
+            fe_group_counts,
+            connected_components,
+        ) = if !fe_groups.is_empty() {
+            let mut spec = HdfeSpec::new(fe_groups)?
+                .with_tol(config.hdfe_tol)?
+                .with_max_iter(config.hdfe_max_iter)?
+                .with_drop_singletons(config.drop_singletons);
+            if let Some(ref w) = config.weights {
+                spec = spec.with_weights(w)?;
+            }
+            let x_cols = mat_to_col_vecs(x);
+            let mut col_refs: Vec<&[f64]> = Vec::with_capacity(p + 1);
+            col_refs.push(y);
+            for col in &x_cols {
+                col_refs.push(col.as_slice());
+            }
+            let demeaned = spec.demean_columns(&col_refs)?;
+            let n_act = demeaned.info.n_active;
+            let act_idx: Vec<usize> = demeaned
+                .info
+                .active_mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| a.then_some(i))
+                .collect();
+            let act_w = config
+                .weights
+                .as_ref()
+                .map(|w| act_idx.iter().map(|&i| w[i]).collect::<Vec<f64>>());
+            let y_t = demeaned.demeaned[0].clone();
+            let x_t = mat_from_col_vecs(&demeaned.demeaned[1..], n_act);
+            (
+                y_t,
+                x_t,
+                demeaned.info.active_mask,
+                act_idx,
+                act_w,
+                demeaned.info.absorbed_dof,
+                demeaned.info.n_singletons_dropped,
+                demeaned.info.group_counts,
+                demeaned.info.connected_components,
+            )
+        } else {
+            let mask: Vec<bool> = match &config.weights {
+                Some(w) => w.iter().map(|&wi| wi > 0.0).collect(),
+                None => vec![true; n_input],
+            };
+            let act_idx: Vec<usize> = mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| a.then_some(i))
+                .collect();
+            if act_idx.is_empty() {
+                return Err(SoError::InsufficientObservations {
+                    context: "FeOlsModel active sample".to_owned(),
+                    required: 1,
+                    actual: 0,
+                });
+            }
+            let n_act = act_idx.len();
+            let y_t: Vec<f64> = act_idx.iter().map(|&i| y[i]).collect();
+            let x_t = Mat::from_fn(n_act, p, |r, c| x[(act_idx[r], c)]);
+            let act_w = config
+                .weights
+                .as_ref()
+                .map(|w| act_idx.iter().map(|&i| w[i]).collect::<Vec<f64>>());
+            (
+                y_t,
+                x_t,
+                mask,
+                act_idx,
+                act_w,
+                0usize,
+                0usize,
+                Vec::new(),
+                1usize,
+            )
+        };
+
+        let n_active = active_indices.len();
+        let sqrt_w: Option<Vec<f64>> = active_weights
+            .as_ref()
+            .map(|w| w.iter().map(|&wi| wi.sqrt()).collect());
+
+        let (x_solve, y_solve) = if let Some(ref sw) = sqrt_w {
+            let xs = Mat::from_fn(n_active, p, |i, j| sw[i] * x_tilde[(i, j)]);
+            let ys: Vec<f64> = y_tilde
+                .iter()
+                .zip(sw.iter())
+                .map(|(&yi, &s)| s * yi)
+                .collect();
+            (xs, ys)
+        } else {
+            (x_tilde.clone(), y_tilde.clone())
+        };
+
+        let qr = ColPivQrSolver::factor(x_solve.as_ref(), None)?;
+        let rank = qr.rank();
+        if rank == 0 {
+            return Err(SoError::SingularMatrix(
+                "FeOlsModel: demeaned design matrix has numerical rank 0 (all regressors absorbed by fixed effects)".to_owned(),
+            ));
+        }
+
+        let df_resid = (n_active as f64) - (rank as f64) - (absorbed_dof as f64);
+        if df_resid <= 0.0 {
+            return Err(SoError::InsufficientObservations {
+                context: "FeOlsModel residual degrees of freedom".to_owned(),
+                required: rank + absorbed_dof + 1,
+                actual: n_active,
+            });
+        }
+
+        let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(&y_solve))?.as_ref());
+        let bread = qr.xtx_pinv()?;
+        let hat_diag = qr.hat_diag();
+
+        let fitted_tilde = mat_vec_mul(x_tilde.as_ref(), &coefficients);
+        let residuals: Vec<f64> = y_tilde
+            .iter()
+            .zip(fitted_tilde.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+
+        let rss: f64 = if let Some(ref w) = active_weights {
+            residuals
+                .iter()
+                .zip(w.iter())
+                .map(|(&e, &wi)| wi * e * e)
+                .sum()
+        } else {
+            residuals.iter().map(|&e| e * e).sum()
+        };
+        let sigma2 = rss / df_resid;
+        let sigma = sigma2.max(0.0).sqrt();
+
+        // Scores for sandwich covariance: s_i = w_i * x_tilde_i * e_i.
+        let scores = Mat::from_fn(n_active, p, |i, j| {
+            let wi = active_weights.as_ref().map_or(1.0, |w| w[i]);
+            wi * x_tilde[(i, j)] * residuals[i]
+        });
+
+        let active_vcov = config.vcov.subset(&active_indices, n_input)?;
+        let df_resid_vcov = compute_vcov_df_resid(
+            n_active,
+            rank,
+            absorbed_dof,
+            fe_groups,
+            &active_indices,
+            &active_vcov,
+            config.nested_fe_dof_adjust,
+        )?;
+
+        let (vcov, df_t_opt) = compute_panel_vcov(&SandwichInputs {
+            bread: bread.as_ref(),
+            scores: scores.as_ref(),
+            spec: &active_vcov,
+            df_resid: df_resid_vcov,
+            sigma2: Some(sigma2),
+            hat_diag: Some(&hat_diag),
+        })?;
+        let df_t = df_t_opt.unwrap_or(df_resid);
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (t_values, p_values, conf_int) =
+            t_inference(&coefficients, &std_errors, df_t, config.alpha)?;
+
+        // Overall & within R^2 and within F-statistic.
+        let (tss_overall, tss_within) = compute_panel_tss(
+            y,
+            &y_tilde,
+            &active_indices,
+            active_weights.as_deref(),
+            fe_groups.is_empty(),
+            has_constant_column(x),
+        );
+
+        let within_r2 = if tss_within > 0.0 {
+            1.0 - rss / tss_within
+        } else {
+            0.0
+        };
+        let within_den_df = if !fe_groups.is_empty() {
+            (n_active as f64) - (absorbed_dof as f64)
+        } else if has_constant_column(x) {
+            (n_active as f64) - 1.0
+        } else {
+            n_active as f64
+        };
+        let adj_within_r2 = if tss_within > 0.0 && within_den_df > 0.0 {
+            1.0 - (rss / df_resid) / (tss_within / within_den_df)
+        } else {
+            within_r2
+        };
+        let overall_r2 = if tss_overall > 0.0 {
+            1.0 - rss / tss_overall
+        } else {
+            0.0
+        };
+
+        let df_model = if fe_groups.is_empty() && has_constant_column(x) {
+            (rank.saturating_sub(1)) as f64
+        } else {
+            rank as f64
+        };
+        let (f_statistic, f_p_value) = if df_model > 0.0 && rss > 0.0 && tss_within >= rss {
+            let ess_within = (tss_within - rss).max(0.0);
+            let f_val = (ess_within / df_model) / (rss / df_resid);
+            let fp = f_sf(f_val, df_model, df_resid)?;
+            (f_val, fp)
+        } else {
+            (0.0, 1.0)
+        };
+
+        Ok(FeOlsFit {
+            coefficients,
+            vcov,
+            vcov_kind: active_vcov.to_vcov_kind(),
+            std_errors,
+            t_values,
+            p_values,
+            conf_int,
+            residuals,
+            rss,
+            sigma,
+            within_r2,
+            adj_within_r2,
+            overall_r2,
+            f_statistic,
+            f_p_value,
+            n_obs_input: n_input,
+            n_obs: n_active,
+            n_singletons_dropped,
+            active_mask,
+            rank,
+            absorbed_dof,
+            fe_group_counts,
+            connected_components,
+            df_resid,
+            df_t,
+            col_names,
+            encoding,
+        })
+    }
+}
+
+/// Compute `df_resid` for covariance finite-sample correction accounting for nested FEs
+/// under one-way or multi-way clustering (matching `fixest` / `reghdfe` / `linearmodels`).
+fn compute_vcov_df_resid(
+    n_active: usize,
+    rank: usize,
+    absorbed_dof: usize,
+    fe_groups: &[&[usize]],
+    active_indices: &[usize],
+    active_vcov: &PanelVcovSpec,
+    nested_fe_dof_adjust: bool,
+) -> SoResult<f64> {
+    let base_df = (n_active as f64) - (rank as f64) - (absorbed_dof as f64);
+    if !nested_fe_dof_adjust || fe_groups.is_empty() {
+        return Ok(base_df);
+    }
+    let cluster_slices = active_vcov.cluster_slices();
+    if cluster_slices.is_empty() {
+        return Ok(base_df);
+    }
+
+    let mut non_nested_fe: Vec<Vec<usize>> = Vec::new();
+    for &fe in fe_groups {
+        let fe_act: Vec<usize> = active_indices.iter().map(|&i| fe[i]).collect();
+        let nested = cluster_slices
+            .iter()
+            .any(|cl| is_fe_nested_in_cluster(&fe_act, cl));
+        if !nested {
+            non_nested_fe.push(fe_act);
+        }
+    }
+
+    let eff_fe_dof = if non_nested_fe.is_empty() {
+        0usize
+    } else if non_nested_fe.len() == fe_groups.len() {
+        absorbed_dof
+    } else {
+        let refs: Vec<&[usize]> = non_nested_fe.iter().map(Vec::as_slice).collect();
+        HdfeSpec::new(&refs)?
+            .with_drop_singletons(false)
+            .prepare()?
+            .absorbed_dof
+    };
+
+    let df_adj = (n_active as f64) - (rank as f64) - (eff_fe_dof as f64);
+    Ok(df_adj.max(1.0))
+}
+
+fn compute_panel_tss(
+    y_full: &[f64],
+    y_tilde: &[f64],
+    active_indices: &[usize],
+    active_weights: Option<&[f64]>,
+    no_fe: bool,
+    has_intercept: bool,
+) -> (f64, f64) {
+    let sum_w: f64 = match active_weights {
+        Some(w) => w.iter().sum(),
+        None => active_indices.len() as f64,
+    };
+    let y_bar: f64 = match active_weights {
+        Some(w) => {
+            let num: f64 = active_indices
+                .iter()
+                .zip(w.iter())
+                .map(|(&idx, &wi)| wi * y_full[idx])
+                .sum();
+            num / sum_w
+        }
+        None => {
+            let num: f64 = active_indices.iter().map(|&idx| y_full[idx]).sum();
+            num / sum_w
+        }
+    };
+
+    let tss_overall: f64 = match active_weights {
+        Some(w) => active_indices
+            .iter()
+            .zip(w.iter())
+            .map(|(&idx, &wi)| {
+                let d = y_full[idx] - y_bar;
+                wi * d * d
+            })
+            .sum(),
+        None => active_indices
+            .iter()
+            .map(|&idx| {
+                let d = y_full[idx] - y_bar;
+                d * d
+            })
+            .sum(),
+    };
+
+    let tss_within = if !no_fe {
+        match active_weights {
+            Some(w) => y_tilde
+                .iter()
+                .zip(w.iter())
+                .map(|(&yi, &wi)| wi * yi * yi)
+                .sum(),
+            None => y_tilde.iter().map(|&yi| yi * yi).sum(),
+        }
+    } else if has_intercept {
+        tss_overall
+    } else {
+        match active_weights {
+            Some(w) => y_tilde
+                .iter()
+                .zip(w.iter())
+                .map(|(&yi, &wi)| wi * yi * yi)
+                .sum(),
+            None => y_tilde.iter().map(|&yi| yi * yi).sum(),
+        }
+    };
+
+    (tss_overall, tss_within)
+}
+
+// ============================================================================
+// 2. Random Effects Panel GLS (`RandomEffectsModel`)
+// ============================================================================
+
+/// Variance-component estimation method for [`RandomEffectsModel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReVarianceMethod {
+    /// Swamy–Arora (1972) variance components from Within & Between regressions (default, matching `linearmodels`).
+    #[default]
+    SwamyArora,
+    /// Wallace–Hussain (1969) variance components from Pooled OLS residuals.
+    WallaceHussain,
+    /// Nerlove (1971) variance components from Within regression fixed effects.
+    Nerlove,
+}
+
+/// Configuration for [`RandomEffectsModel`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RandomEffectsConfig {
+    /// Variance component estimator (default `SwamyArora`).
+    pub method: ReVarianceMethod,
+    /// Covariance estimator for GLS standard errors (default `Homoskedastic`).
+    pub vcov: PanelVcovSpec,
+    /// Significance level for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Optional explicit predictor column names.
+    pub col_names: Option<Vec<String>>,
+}
+
+impl Default for RandomEffectsConfig {
+    fn default() -> Self {
+        Self {
+            method: ReVarianceMethod::SwamyArora,
+            vcov: PanelVcovSpec::Homoskedastic,
+            alpha: 0.05,
+            col_names: None,
+        }
+    }
+}
+
+/// Fitted Random Effects GLS model returned by [`RandomEffectsModel::fit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RandomEffectsFit {
+    /// Estimated GLS coefficients $\hat{\beta}_{\text{RE}} \in \mathbb{R}^p$.
+    pub coefficients: Vec<f64>,
+    /// Parameter covariance matrix.
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Covariance estimator tag.
+    pub vcov_kind: VcovKind,
+    /// Parameter standard errors.
+    pub std_errors: Vec<f64>,
+    /// Student-$t$ statistics.
+    pub t_values: Vec<f64>,
+    /// Two-sided p-values.
+    pub p_values: Vec<f64>,
+    /// Confidence intervals.
+    pub conf_int: Vec<ConfInt>,
+    /// Estimated idiosyncratic residual variance $\hat{\sigma}_u^2$.
+    pub sigma_u2: f64,
+    /// Estimated entity random-effect variance $\hat{\sigma}_\alpha^2$.
+    pub sigma_alpha2: f64,
+    /// Intraclass correlation / variance share $\rho = \hat{\sigma}_\alpha^2 / (\hat{\sigma}_\alpha^2 + \hat{\sigma}_u^2)$.
+    pub rho: f64,
+    /// Mean quasi-demeaning weight $\bar{\theta}$ across entities.
+    pub theta_mean: f64,
+    /// Minimum quasi-demeaning weight $\min_i \theta_i$.
+    pub theta_min: f64,
+    /// Maximum quasi-demeaning weight $\max_i \theta_i$.
+    pub theta_max: f64,
+    /// Overall $R^2$ on untransformed data.
+    pub r2_overall: f64,
+    /// Within $R^2$ evaluated at $\hat{\beta}_{\text{RE}}$.
+    pub r2_within: f64,
+    /// Between $R^2$ evaluated at $\hat{\beta}_{\text{RE}}$.
+    pub r2_between: f64,
+    /// GLS $R^2$ on quasi-demeaned data.
+    pub r2_gls: f64,
+    /// Untransformed composite residuals $y - X \hat{\beta}_{\text{RE}}$.
+    pub residuals: Vec<f64>,
+    /// Quasi-demeaned GLS residuals $y^* - X^* \hat{\beta}_{\text{RE}}$.
+    pub gls_residuals: Vec<f64>,
+    /// Total observation count $n$.
+    pub n_obs: usize,
+    /// Number of distinct panel entities $N$.
+    pub n_entities: usize,
+    /// Residual degrees of freedom `n_obs - rank`.
+    pub df_resid: f64,
+    /// Numerical rank of $X^*$.
+    pub rank: usize,
+    /// Variance component estimation method used.
+    pub method: ReVarianceMethod,
+    /// Predictor column names.
+    pub col_names: Vec<String>,
+}
+
+impl RandomEffectsFit {
+    /// Format estimation results as a [`SummaryTable`].
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let metadata = vec![
+            ("Observations".to_owned(), format!("{}", self.n_obs)),
+            ("Entities".to_owned(), format!("{}", self.n_entities)),
+            ("Method".to_owned(), format!("{:?}", self.method)),
+            (
+                "sigma_u / sigma_alpha".to_owned(),
+                format!(
+                    "{:.4} / {:.4} (rho={:.4})",
+                    self.sigma_u2.sqrt(),
+                    self.sigma_alpha2.sqrt(),
+                    self.rho
+                ),
+            ),
+            (
+                "theta (mean/min/max)".to_owned(),
+                format!(
+                    "{:.4} / {:.4} / {:.4}",
+                    self.theta_mean, self.theta_min, self.theta_max
+                ),
+            ),
+            ("R2 (overall)".to_owned(), format!("{:.4}", self.r2_overall)),
+            ("R2 (within)".to_owned(), format!("{:.4}", self.r2_within)),
+            ("R2 (between)".to_owned(), format!("{:.4}", self.r2_between)),
+            ("R2 (GLS)".to_owned(), format!("{:.4}", self.r2_gls)),
+        ];
+        let coefs = CoefTableInput {
+            names: &self.col_names,
+            estimates: &self.coefficients,
+            std_errors: &self.std_errors,
+            statistics: &self.t_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+        };
+        build_summary_table(
+            "Random Effects Panel GLS Results",
+            metadata,
+            &coefs,
+            vec![format!("Covariance: {}", self.vcov_kind)],
+        )
+    }
+}
+
+/// One-way Random Effects Panel GLS estimator supporting unbalanced panels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RandomEffectsModel;
+
+impl RandomEffectsModel {
+    /// Fit a Random Effects GLS panel model with exact unbalanced quasi-demeaning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if inputs are non-finite, dimensions mismatch, fewer than 2 entities
+    /// exist, or variance component degrees of freedom are non-positive.
+    pub fn fit(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        entity_ids: &[usize],
+        config: &RandomEffectsConfig,
+    ) -> SoResult<RandomEffectsFit> {
+        validate_alpha(config.alpha)?;
+        let (n, p) = validate_xy("RandomEffectsModel::fit", x, y)?;
+        if entity_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "RandomEffectsModel entity_ids".to_owned(),
+                expected: n,
+                actual: entity_ids.len(),
+            });
+        }
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+
+        let mut entity_rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, &eid) in entity_ids.iter().enumerate() {
+            entity_rows.entry(eid).or_default().push(i);
+        }
+        let n_entities = entity_rows.len();
+        if n_entities < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "RandomEffectsModel entities".to_owned(),
+                required: 2,
+                actual: n_entities,
+            });
+        }
+
+        // Entity means (y_bar_i, x_bar_i) and entity counts T_i.
+        let mut entity_list: Vec<(usize, Vec<usize>, f64, Vec<f64>)> =
+            Vec::with_capacity(n_entities);
+        let mut row_entity_idx = vec![0usize; n];
+        for (e_idx, (eid, rows)) in entity_rows.into_iter().enumerate() {
+            let ti = rows.len() as f64;
+            let mut y_mean = 0.0_f64;
+            let mut x_mean = vec![0.0_f64; p];
+            for &r in &rows {
+                row_entity_idx[r] = e_idx;
+                y_mean += y[r];
+                for (j, slot) in x_mean.iter_mut().enumerate() {
+                    *slot += x[(r, j)];
+                }
+            }
+            y_mean /= ti;
+            for slot in &mut x_mean {
+                *slot /= ti;
+            }
+            entity_list.push((eid, rows, y_mean, x_mean));
+        }
+
+        // Within-demeaned arrays.
+        let y_within: Vec<f64> = (0..n)
+            .map(|r| y[r] - entity_list[row_entity_idx[r]].2)
+            .collect();
+        let x_within = Mat::from_fn(n, p, |r, j| x[(r, j)] - entity_list[row_entity_idx[r]].3[j]);
+
+        // Between arrays (N x p).
+        let y_between: Vec<f64> = entity_list.iter().map(|e| e.2).collect();
+        let x_between = Mat::from_fn(n_entities, p, |i, j| entity_list[i].3[j]);
+
+        // Harmonic mean T_bar_h = N / sum(1 / T_i).
+        let sum_inv_t: f64 = entity_list.iter().map(|e| 1.0 / (e.1.len() as f64)).sum();
+        let t_harmonic = (n_entities as f64) / sum_inv_t;
+
+        let (sigma_u2, sigma_alpha2) = match config.method {
+            ReVarianceMethod::SwamyArora => {
+                let (rss_w, k_w) = solve_rss_and_rank(x_within.as_ref(), &y_within)?;
+                let df_w = (n as f64) - (n_entities as f64) - (k_w as f64);
+                if df_w <= 0.0 {
+                    return Err(SoError::InsufficientObservations {
+                        context: "RandomEffects Swamy-Arora within DOF".to_owned(),
+                        required: n_entities + k_w + 1,
+                        actual: n,
+                    });
+                }
+                let s2_u = (rss_w / df_w).max(0.0);
+
+                let (rss_b, k_b) = solve_rss_and_rank(x_between.as_ref(), &y_between)?;
+                let df_b = (n_entities as f64) - (k_b as f64);
+                if df_b <= 0.0 {
+                    return Err(SoError::InsufficientObservations {
+                        context: "RandomEffects Swamy-Arora between DOF".to_owned(),
+                        required: k_b + 1,
+                        actual: n_entities,
+                    });
+                }
+                let s2_b = (rss_b / df_b).max(0.0);
+                let s2_a = (s2_b - s2_u / t_harmonic).max(0.0);
+                (s2_u, s2_a)
+            }
+            ReVarianceMethod::WallaceHussain => {
+                let qr_pool = ColPivQrSolver::factor(x, None)?;
+                let beta_pool = col_to_vec(qr_pool.solve_ls(col_ref_from_slice(y))?.as_ref());
+                let fit_pool = mat_vec_mul(x, &beta_pool);
+                let resid_pool: Vec<f64> = y
+                    .iter()
+                    .zip(fit_pool.iter())
+                    .map(|(&yi, &fi)| yi - fi)
+                    .collect();
+
+                let mut rss_w = 0.0_f64;
+                let mut rss_b = 0.0_f64;
+                for (_, rows, _, _) in &entity_list {
+                    let e_bar =
+                        rows.iter().map(|&r| resid_pool[r]).sum::<f64>() / (rows.len() as f64);
+                    rss_b += e_bar * e_bar;
+                    for &r in rows {
+                        let d = resid_pool[r] - e_bar;
+                        rss_w += d * d;
+                    }
+                }
+                let df_w = (n.saturating_sub(n_entities)).max(1) as f64;
+                let s2_u = (rss_w / df_w).max(0.0);
+                let s2_b = (rss_b / (n_entities as f64)).max(0.0);
+                let s2_a = (s2_b - s2_u / t_harmonic).max(0.0);
+                (s2_u, s2_a)
+            }
+            ReVarianceMethod::Nerlove => {
+                let qr_w = ColPivQrSolver::factor(x_within.as_ref(), None)?;
+                let beta_w = if qr_w.rank() > 0 {
+                    col_to_vec(qr_w.solve_ls(col_ref_from_slice(&y_within))?.as_ref())
+                } else {
+                    vec![0.0_f64; p]
+                };
+                let fit_w = mat_vec_mul(x_within.as_ref(), &beta_w);
+                let rss_w: f64 = y_within
+                    .iter()
+                    .zip(fit_w.iter())
+                    .map(|(&yi, &fi)| (yi - fi).powi(2))
+                    .sum();
+                let s2_u = (rss_w / (n as f64)).max(0.0);
+
+                // Fixed effects alpha_i = y_bar_i - x_bar_i' beta_w.
+                let mut alphas = Vec::with_capacity(n_entities);
+                for (_, _, y_bar, x_bar) in &entity_list {
+                    let xb: f64 = x_bar.iter().zip(beta_w.iter()).map(|(&a, &b)| a * b).sum();
+                    alphas.push(y_bar - xb);
+                }
+                let mean_a = alphas.iter().sum::<f64>() / (n_entities as f64);
+                let s2_a = alphas.iter().map(|&a| (a - mean_a).powi(2)).sum::<f64>()
+                    / ((n_entities - 1) as f64);
+                (s2_u, s2_a.max(0.0))
+            }
+        };
+
+        // Unbalanced exact quasi-demeaning theta_i = 1 - sqrt(sigma_u2 / (sigma_u2 + T_i * sigma_alpha2)).
+        let mut thetas = Vec::with_capacity(n_entities);
+        let mut theta_min = f64::INFINITY;
+        let mut theta_max = f64::NEG_INFINITY;
+        let mut theta_sum = 0.0_f64;
+        for (_, rows, _, _) in &entity_list {
+            let ti = rows.len() as f64;
+            let th = if sigma_alpha2 <= 0.0 {
+                0.0
+            } else if sigma_u2 <= 0.0 {
+                1.0
+            } else {
+                1.0 - (sigma_u2 / (sigma_u2 + ti * sigma_alpha2)).sqrt()
+            };
+            thetas.push(th);
+            theta_min = theta_min.min(th);
+            theta_max = theta_max.max(th);
+            theta_sum += th;
+        }
+        let theta_mean = theta_sum / (n_entities as f64);
+
+        let y_star: Vec<f64> = (0..n)
+            .map(|r| {
+                let ei = row_entity_idx[r];
+                y[r] - thetas[ei] * entity_list[ei].2
+            })
+            .collect();
+        let x_star = Mat::from_fn(n, p, |r, j| {
+            let ei = row_entity_idx[r];
+            x[(r, j)] - thetas[ei] * entity_list[ei].3[j]
+        });
+
+        let qr_gls = ColPivQrSolver::factor(x_star.as_ref(), None)?;
+        let rank = qr_gls.rank();
+        if rank == 0 {
+            return Err(SoError::SingularMatrix(
+                "RandomEffectsModel: quasi-demeaned design matrix has numerical rank 0".to_owned(),
+            ));
+        }
+        let df_resid = (n as f64) - (rank as f64);
+        if df_resid <= 0.0 {
+            return Err(SoError::InsufficientObservations {
+                context: "RandomEffectsModel residual degrees of freedom".to_owned(),
+                required: rank + 1,
+                actual: n,
+            });
+        }
+
+        let coefficients = col_to_vec(qr_gls.solve_ls(col_ref_from_slice(&y_star))?.as_ref());
+        let bread = qr_gls.xtx_pinv()?;
+        let hat_diag = qr_gls.hat_diag();
+
+        let fitted_gls = mat_vec_mul(x_star.as_ref(), &coefficients);
+        let gls_residuals: Vec<f64> = y_star
+            .iter()
+            .zip(fitted_gls.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+        let rss_gls: f64 = gls_residuals.iter().map(|&e| e * e).sum();
+        let sigma2_gls = rss_gls / df_resid;
+
+        let fitted_orig = mat_vec_mul(x, &coefficients);
+        let residuals: Vec<f64> = y
+            .iter()
+            .zip(fitted_orig.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+
+        let scores = Mat::from_fn(n, p, |i, j| x_star[(i, j)] * gls_residuals[i]);
+        let (vcov, df_t_opt) = compute_panel_vcov(&SandwichInputs {
+            bread: bread.as_ref(),
+            scores: scores.as_ref(),
+            spec: &config.vcov,
+            df_resid,
+            sigma2: Some(sigma2_gls),
+            hat_diag: Some(&hat_diag),
+        })?;
+        let df_t = df_t_opt.unwrap_or(df_resid);
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (t_values, p_values, conf_int) =
+            t_inference(&coefficients, &std_errors, df_t, config.alpha)?;
+
+        // Overall, Within, Between, and GLS R^2 evaluated at beta_RE.
+        let y_mean_all = y.iter().sum::<f64>() / (n as f64);
+        let tss_overall: f64 = y.iter().map(|&yi| (yi - y_mean_all).powi(2)).sum();
+        let rss_overall: f64 = residuals.iter().map(|&e| e * e).sum();
+        let r2_overall = if tss_overall > 0.0 {
+            1.0 - rss_overall / tss_overall
+        } else {
+            0.0
+        };
+
+        let fit_w_re = mat_vec_mul(x_within.as_ref(), &coefficients);
+        let rss_w_re: f64 = y_within
+            .iter()
+            .zip(fit_w_re.iter())
+            .map(|(&yi, &fi)| (yi - fi).powi(2))
+            .sum();
+        let tss_w: f64 = y_within.iter().map(|&yi| yi * yi).sum();
+        let r2_within = if tss_w > 0.0 {
+            1.0 - rss_w_re / tss_w
+        } else {
+            0.0
+        };
+
+        let fit_b_re = mat_vec_mul(x_between.as_ref(), &coefficients);
+        let y_b_mean = y_between.iter().sum::<f64>() / (n_entities as f64);
+        let tss_b: f64 = y_between.iter().map(|&yi| (yi - y_b_mean).powi(2)).sum();
+        let rss_b_re: f64 = y_between
+            .iter()
+            .zip(fit_b_re.iter())
+            .map(|(&yi, &fi)| (yi - fi).powi(2))
+            .sum();
+        let r2_between = if tss_b > 0.0 {
+            1.0 - rss_b_re / tss_b
+        } else {
+            0.0
+        };
+
+        let y_star_mean = y_star.iter().sum::<f64>() / (n as f64);
+        let tss_gls: f64 = if has_constant_column(x) {
+            y_star.iter().map(|&yi| (yi - y_star_mean).powi(2)).sum()
+        } else {
+            y_star.iter().map(|&yi| yi * yi).sum()
+        };
+        let r2_gls = if tss_gls > 0.0 {
+            1.0 - rss_gls / tss_gls
+        } else {
+            0.0
+        };
+
+        let total_var = sigma_alpha2 + sigma_u2;
+        let rho = if total_var > 0.0 {
+            sigma_alpha2 / total_var
+        } else {
+            0.0
+        };
+
+        Ok(RandomEffectsFit {
+            coefficients,
+            vcov,
+            vcov_kind: config.vcov.to_vcov_kind(),
+            std_errors,
+            t_values,
+            p_values,
+            conf_int,
+            sigma_u2,
+            sigma_alpha2,
+            rho,
+            theta_mean,
+            theta_min,
+            theta_max,
+            r2_overall,
+            r2_within,
+            r2_between,
+            r2_gls,
+            residuals,
+            gls_residuals,
+            n_obs: n,
+            n_entities,
+            df_resid,
+            rank,
+            method: config.method,
+            col_names,
+        })
+    }
+}
+
+fn solve_rss_and_rank(x: MatRef<'_, f64>, y: &[f64]) -> SoResult<(f64, usize)> {
+    let qr = ColPivQrSolver::factor(x, None)?;
+    let rank = qr.rank();
+    if rank == 0 {
+        let rss: f64 = y.iter().map(|&yi| yi * yi).sum();
+        return Ok((rss, 0));
+    }
+    let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
+    let fitted = mat_vec_mul(x, &beta);
+    let rss: f64 = y
+        .iter()
+        .zip(fitted.iter())
+        .map(|(&yi, &fi)| (yi - fi).powi(2))
+        .sum();
+    Ok((rss, rank))
+}
+
+// ============================================================================
+// 3. Pooled OLS, Between OLS, and First-Difference Panel Models
+// ============================================================================
+
+/// Shared configuration for [`PooledOlsModel`], [`BetweenModel`], and [`FirstDifferenceModel`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelLinearConfig {
+    /// Covariance estimator specification (default `Homoskedastic`).
+    pub vcov: PanelVcovSpec,
+    /// Require strictly consecutive time periods (`t_curr == t_prev + 1`) in [`FirstDifferenceModel`] (default `false`).
+    pub require_consecutive: bool,
+    /// Significance level for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Optional explicit predictor column names.
+    pub col_names: Option<Vec<String>>,
+}
+
+impl Default for PanelLinearConfig {
+    fn default() -> Self {
+        Self {
+            vcov: PanelVcovSpec::Homoskedastic,
+            require_consecutive: false,
+            alpha: 0.05,
+            col_names: None,
+        }
+    }
+}
+
+/// Fitted linear panel model returned by [`PooledOlsModel`], [`BetweenModel`], and [`FirstDifferenceModel`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelLinearFit {
+    /// Estimator label (`"Pooled OLS"`, `"Between OLS"`, or `"First Difference"`).
+    pub estimator_name: String,
+    /// Estimated coefficients $\hat{\beta} \in \mathbb{R}^p$.
+    pub coefficients: Vec<f64>,
+    /// Parameter covariance matrix.
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Covariance estimator tag.
+    pub vcov_kind: VcovKind,
+    /// Parameter standard errors.
+    pub std_errors: Vec<f64>,
+    /// Student-$t$ statistics.
+    pub t_values: Vec<f64>,
+    /// Two-sided p-values.
+    pub p_values: Vec<f64>,
+    /// Confidence intervals.
+    pub conf_int: Vec<ConfInt>,
+    /// Regression residuals on the transformed estimation sample.
+    pub residuals: Vec<f64>,
+    /// Residual sum of squares.
+    pub rss: f64,
+    /// Residual standard error $\hat{\sigma}$.
+    pub sigma: f64,
+    /// Coefficient of determination $R^2$.
+    pub r_squared: f64,
+    /// Adjusted $R^2$.
+    pub adj_r_squared: f64,
+    /// Estimation sample size.
+    pub n_obs: usize,
+    /// Numerical rank of the design matrix.
+    pub rank: usize,
+    /// Residual degrees of freedom.
+    pub df_resid: f64,
+    /// Predictor column names.
+    pub col_names: Vec<String>,
+}
+
+impl PanelLinearFit {
+    /// Format estimation results as a [`SummaryTable`].
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let metadata = vec![
+            ("Observations".to_owned(), format!("{}", self.n_obs)),
+            ("R-squared".to_owned(), format!("{:.4}", self.r_squared)),
+            (
+                "Adj. R-squared".to_owned(),
+                format!("{:.4}", self.adj_r_squared),
+            ),
+            ("Residual SE".to_owned(), format!("{:.4}", self.sigma)),
+            ("Covariance".to_owned(), format!("{}", self.vcov_kind)),
+        ];
+        let coefs = CoefTableInput {
+            names: &self.col_names,
+            estimates: &self.coefficients,
+            std_errors: &self.std_errors,
+            statistics: &self.t_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+        };
+        build_summary_table(
+            &format!("{} Results", self.estimator_name),
+            metadata,
+            &coefs,
+            vec![format!("df_resid = {:.1}", self.df_resid)],
+        )
+    }
+}
+
+fn fit_panel_linear_core(
+    estimator_name: &str,
+    y: &[f64],
+    x: MatRef<'_, f64>,
+    vcov_spec: &PanelVcovSpec,
+    alpha: f64,
+    col_names: Vec<String>,
+) -> SoResult<PanelLinearFit> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let qr = ColPivQrSolver::factor(x, None)?;
+    let rank = qr.rank();
+    if rank == 0 {
+        return Err(SoError::SingularMatrix(format!(
+            "{estimator_name}: design matrix has numerical rank 0"
+        )));
+    }
+    let df_resid = (n as f64) - (rank as f64);
+    if df_resid <= 0.0 {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{estimator_name} residual degrees of freedom"),
+            required: rank + 1,
+            actual: n,
+        });
+    }
+
+    let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
+    let bread = qr.xtx_pinv()?;
+    let hat_diag = qr.hat_diag();
+    let fitted = mat_vec_mul(x, &coefficients);
+    let residuals: Vec<f64> = y
+        .iter()
+        .zip(fitted.iter())
+        .map(|(&yi, &fi)| yi - fi)
+        .collect();
+    let rss: f64 = residuals.iter().map(|&e| e * e).sum();
+    let sigma2 = rss / df_resid;
+    let sigma = sigma2.max(0.0).sqrt();
+
+    let scores = Mat::from_fn(n, p, |i, j| x[(i, j)] * residuals[i]);
+    let (vcov, df_t_opt) = compute_panel_vcov(&SandwichInputs {
+        bread: bread.as_ref(),
+        scores: scores.as_ref(),
+        spec: vcov_spec,
+        df_resid,
+        sigma2: Some(sigma2),
+        hat_diag: Some(&hat_diag),
+    })?;
+    let df_t = df_t_opt.unwrap_or(df_resid);
+    let std_errors = std_errors_from_vcov(vcov.as_ref());
+    let (t_values, p_values, conf_int) = t_inference(&coefficients, &std_errors, df_t, alpha)?;
+
+    let has_int = has_constant_column(x);
+    let tss: f64 = if has_int {
+        let y_mean = y.iter().sum::<f64>() / (n as f64);
+        y.iter().map(|&yi| (yi - y_mean).powi(2)).sum()
+    } else {
+        y.iter().map(|&yi| yi * yi).sum()
+    };
+    let r_squared = if tss > 0.0 { 1.0 - rss / tss } else { 0.0 };
+    let df_tot = if has_int { (n - 1) as f64 } else { n as f64 };
+    let adj_r_squared = if tss > 0.0 && df_tot > 0.0 {
+        1.0 - (rss / df_resid) / (tss / df_tot)
+    } else {
+        r_squared
+    };
+
+    Ok(PanelLinearFit {
+        estimator_name: estimator_name.to_owned(),
+        coefficients,
+        vcov,
+        vcov_kind: vcov_spec.to_vcov_kind(),
+        std_errors,
+        t_values,
+        p_values,
+        conf_int,
+        residuals,
+        rss,
+        sigma,
+        r_squared,
+        adj_r_squared,
+        n_obs: n,
+        rank,
+        df_resid,
+        col_names,
+    })
+}
+
+/// Pooled OLS panel estimator with panel-robust covariance options.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PooledOlsModel;
+
+impl PooledOlsModel {
+    /// Fit a Pooled OLS panel regression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs or insufficient degrees of freedom.
+    pub fn fit(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        config: &PanelLinearConfig,
+    ) -> SoResult<PanelLinearFit> {
+        validate_alpha(config.alpha)?;
+        let (_, p) = validate_xy("PooledOlsModel::fit", x, y)?;
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+        fit_panel_linear_core("Pooled OLS", y, x, &config.vcov, config.alpha, col_names)
+    }
+}
+
+/// Between-effects panel estimator regressing entity means $\bar{y}_i$ on $\bar{x}_i$.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BetweenModel;
+
+impl BetweenModel {
+    /// Fit a Between-effects panel regression across entity means.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs or too few entities.
+    pub fn fit(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        entity_ids: &[usize],
+        config: &PanelLinearConfig,
+    ) -> SoResult<PanelLinearFit> {
+        validate_alpha(config.alpha)?;
+        let (n, p) = validate_xy("BetweenModel::fit", x, y)?;
+        if entity_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "BetweenModel entity_ids".to_owned(),
+                expected: n,
+                actual: entity_ids.len(),
+            });
+        }
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, &eid) in entity_ids.iter().enumerate() {
+            groups.entry(eid).or_default().push(i);
+        }
+        let n_entities = groups.len();
+        if n_entities <= p {
+            return Err(SoError::InsufficientObservations {
+                context: "BetweenModel entities".to_owned(),
+                required: p + 1,
+                actual: n_entities,
+            });
+        }
+
+        let mut y_b = Vec::with_capacity(n_entities);
+        let mut x_b = Mat::<f64>::zeros(n_entities, p);
+        for (row_idx, rows) in groups.values().enumerate() {
+            let ti = rows.len() as f64;
+            y_b.push(rows.iter().map(|&r| y[r]).sum::<f64>() / ti);
+            for j in 0..p {
+                let s: f64 = rows.iter().map(|&r| x[(r, j)]).sum();
+                x_b[(row_idx, j)] = s / ti;
+            }
+        }
+
+        fit_panel_linear_core(
+            "Between OLS",
+            &y_b,
+            x_b.as_ref(),
+            &config.vcov,
+            config.alpha,
+            col_names,
+        )
+    }
+}
+
+/// First-Difference panel estimator regressing $\Delta y_{it}$ on $\Delta x_{it}$.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FirstDifferenceModel;
+
+impl FirstDifferenceModel {
+    /// Fit a First-Difference panel regression $\Delta y_{it} = \Delta x_{it}^\top \beta + \Delta u_{it}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs, duplicate `(entity, time)` keys, or too few differenced rows.
+    pub fn fit(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        entity_ids: &[usize],
+        time_ids: &[usize],
+        config: &PanelLinearConfig,
+    ) -> SoResult<PanelLinearFit> {
+        validate_alpha(config.alpha)?;
+        let (n, p) = validate_xy("FirstDifferenceModel::fit", x, y)?;
+        if entity_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "FirstDifferenceModel entity_ids".to_owned(),
+                expected: n,
+                actual: entity_ids.len(),
+            });
+        }
+        if time_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "FirstDifferenceModel time_ids".to_owned(),
+                expected: n,
+                actual: time_ids.len(),
+            });
+        }
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+
+        let mut groups: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for (i, (&eid, &tid)) in entity_ids.iter().zip(time_ids.iter()).enumerate() {
+            groups.entry(eid).or_default().push((tid, i));
+        }
+
+        let mut dy_vec = Vec::new();
+        let mut dx_rows: Vec<Vec<f64>> = Vec::new();
+        let mut kept_curr_rows = Vec::new();
+
+        for (eid, mut obs) in groups {
+            obs.sort_by_key(|&(t, _)| t);
+            for w in obs.windows(2) {
+                let (t_prev, r_prev) = w[0];
+                let (t_curr, r_curr) = w[1];
+                if t_curr == t_prev {
+                    return Err(SoError::InvalidInput(format!(
+                        "FirstDifferenceModel: duplicate (entity={eid}, time={t_curr}) observation"
+                    )));
+                }
+                if config.require_consecutive && t_curr != t_prev + 1 {
+                    continue;
+                }
+                dy_vec.push(y[r_curr] - y[r_prev]);
+                let mut row = Vec::with_capacity(p);
+                for j in 0..p {
+                    row.push(x[(r_curr, j)] - x[(r_prev, j)]);
+                }
+                dx_rows.push(row);
+                kept_curr_rows.push(r_curr);
+            }
+        }
+
+        let n_diff = dy_vec.len();
+        if n_diff == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "FirstDifferenceModel differenced observations".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        let dx = Mat::from_fn(n_diff, p, |i, j| dx_rows[i][j]);
+        let vcov_sub = config.vcov.subset(&kept_curr_rows, n)?;
+
+        fit_panel_linear_core(
+            "First Difference",
+            &dy_vec,
+            dx.as_ref(),
+            &vcov_sub,
+            config.alpha,
+            col_names,
+        )
+    }
+}
+
+// ============================================================================
+// 4. Panel Specification Diagnostics (Hausman FE vs RE & Pesaran CD)
+// ============================================================================
+
+/// Exact Hausman (1978) specification test comparing Fixed Effects (`fe_beta`, `fe_vcov`)
+/// against Random Effects (`re_beta`, `re_vcov`):
+///
+/// $$H = (\hat{\beta}_{\text{FE}} - \hat{\beta}_{\text{RE}})^\top
+///       (V_{\text{FE}} - V_{\text{RE}})^+
+///       (\hat{\beta}_{\text{FE}} - \hat{\beta}_{\text{RE}}) \sim \chi^2_r.$$
+///
+/// Uses symmetric positive-eigenvalue Moore–Penrose pseudoinversion on $V_{\text{FE}} - V_{\text{RE}}$
+/// so rank-deficient or slightly indefinite finite-sample covariance differences remain numerically
+/// well-behaved while coinciding identically with Cholesky inversion whenever $V_{\text{FE}} - V_{\text{RE}} \succ 0$.
+///
+/// # Errors
+///
+/// Returns [`SoError`] on dimension mismatch, non-finite inputs, or if $V_{\text{FE}} - V_{\text{RE}}$
+/// has no positive eigenvalues.
+pub fn hausman_test(
+    fe_beta: &[f64],
+    fe_vcov: MatRef<'_, f64>,
+    re_beta: &[f64],
+    re_vcov: MatRef<'_, f64>,
+) -> SoResult<HypothesisTest> {
+    let k = fe_beta.len();
+    if k == 0 {
+        return Err(SoError::InvalidInput(
+            "hausman_test requires at least one shared coefficient".to_owned(),
+        ));
+    }
+    if re_beta.len() != k {
+        return Err(SoError::DimensionMismatch {
+            context: "hausman_test re_beta".to_owned(),
+            expected: k,
+            actual: re_beta.len(),
+        });
+    }
+    if fe_vcov.nrows() != k || fe_vcov.ncols() != k {
+        return Err(SoError::DimensionMismatch {
+            context: "hausman_test fe_vcov".to_owned(),
+            expected: k,
+            actual: fe_vcov.nrows(),
+        });
+    }
+    if re_vcov.nrows() != k || re_vcov.ncols() != k {
+        return Err(SoError::DimensionMismatch {
+            context: "hausman_test re_vcov".to_owned(),
+            expected: k,
+            actual: re_vcov.nrows(),
+        });
+    }
+    validate_finite_slice("fe_beta", fe_beta)?;
+    validate_finite_slice("re_beta", re_beta)?;
+    validate_finite_mat("fe_vcov", fe_vcov)?;
+    validate_finite_mat("re_vcov", re_vcov)?;
+
+    let diff: Vec<f64> = fe_beta
+        .iter()
+        .zip(re_beta.iter())
+        .map(|(&f, &r)| f - r)
+        .collect();
+    let mut v_diff = Mat::from_fn(k, k, |i, j| fe_vcov[(i, j)] - re_vcov[(i, j)]);
+    symmetrize(&mut v_diff);
+
+    let (pinv, rank) = psd_pinv_with_rank(v_diff.as_ref(), 1e-10)?;
+    if rank == 0 {
+        return Err(SoError::SingularMatrix(
+            "hausman_test: covariance difference (V_FE - V_RE) has no positive eigenvalues"
+                .to_owned(),
+        ));
+    }
+
+    let stat = quad_form(&diff, pinv.as_ref()).max(0.0);
+    let df = rank as f64;
+    let p_value = chi2_sf(stat, df)?;
+
+    Ok(HypothesisTest {
+        test_name: "Hausman specification test (FE vs RE)".to_owned(),
+        statistic: stat,
+        p_value,
+        df: Some(df),
+        alternative: Alternative::Greater,
+        estimate: None,
+        null_value: Some(0.0),
+        conf_int: None,
+    })
+}
+
+/// Pesaran (2004, 2015) Cross-Sectional Dependence (CD) test for balanced or unbalanced panels:
+///
+/// $$\text{CD} = \sqrt{\frac{1}{P}} \sum_{1 \le i < j \le N} \sqrt{T_{ij}} \, \hat{\rho}_{ij}
+///   \xrightarrow{d} \mathcal{N}(0, 1)$$
+///
+/// where $P$ is the number of entity pairs sharing at least 2 common time periods ($P = N(N-1)/2$
+/// for balanced panels) and $\hat{\rho}_{ij}$ is the pairwise residual correlation over overlapping periods.
+///
+/// # Errors
+///
+/// Returns [`SoError`] on dimension mismatch, non-finite residuals, duplicate `(entity, time)` keys,
+/// or no entity pairs with $\ge 2$ overlapping periods.
+pub fn pesaran_cd_test(
+    residuals: &[f64],
+    entity_ids: &[usize],
+    time_ids: &[usize],
+) -> SoResult<HypothesisTest> {
+    let n = residuals.len();
+    if n == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "pesaran_cd_test".to_owned(),
+            required: 4,
+            actual: 0,
+        });
+    }
+    if entity_ids.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "pesaran_cd_test entity_ids".to_owned(),
+            expected: n,
+            actual: entity_ids.len(),
+        });
+    }
+    if time_ids.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "pesaran_cd_test time_ids".to_owned(),
+            expected: n,
+            actual: time_ids.len(),
+        });
+    }
+    validate_finite_slice("residuals", residuals)?;
+
+    let mut entity_map: BTreeMap<usize, BTreeMap<usize, f64>> = BTreeMap::new();
+    for ((&eid, &tid), &res) in entity_ids.iter().zip(time_ids.iter()).zip(residuals.iter()) {
+        let entry = entity_map.entry(eid).or_default();
+        if entry.insert(tid, res).is_some() {
+            return Err(SoError::InvalidInput(format!(
+                "pesaran_cd_test: duplicate (entity={eid}, time={tid}) observation"
+            )));
+        }
+    }
+
+    let entities: Vec<Vec<(usize, f64)>> = entity_map
+        .into_values()
+        .map(|m| m.into_iter().collect())
+        .collect();
+    let n_entities = entities.len();
+    if n_entities < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "pesaran_cd_test entities".to_owned(),
+            required: 2,
+            actual: n_entities,
+        });
+    }
+
+    let mut weighted_rho_sum = 0.0_f64;
+    let mut n_valid_pairs = 0usize;
+    let mut sum_rho = 0.0_f64;
+
+    for i in 0..n_entities {
+        let ei = &entities[i];
+        for ej in entities.iter().skip(i + 1) {
+            // Merge-join sorted time vectors in O(T_i + T_j).
+            let mut a = 0usize;
+            let mut b = 0usize;
+            let mut vals_i = Vec::new();
+            let mut vals_j = Vec::new();
+            while a < ei.len() && b < ej.len() {
+                match ei[a].0.cmp(&ej[b].0) {
+                    std::cmp::Ordering::Equal => {
+                        vals_i.push(ei[a].1);
+                        vals_j.push(ej[b].1);
+                        a += 1;
+                        b += 1;
+                    }
+                    std::cmp::Ordering::Less => a += 1,
+                    std::cmp::Ordering::Greater => b += 1,
+                }
+            }
+            let t_ij = vals_i.len();
+            if t_ij < 2 {
+                continue;
+            }
+            let mean_i = vals_i.iter().sum::<f64>() / (t_ij as f64);
+            let mean_j = vals_j.iter().sum::<f64>() / (t_ij as f64);
+            let mut cov = 0.0_f64;
+            let mut var_i = 0.0_f64;
+            let mut var_j = 0.0_f64;
+            for (&vi, &vj) in vals_i.iter().zip(vals_j.iter()) {
+                let di = vi - mean_i;
+                let dj = vj - mean_j;
+                cov += di * dj;
+                var_i += di * di;
+                var_j += dj * dj;
+            }
+            let denom = (var_i * var_j).sqrt();
+            if denom > 1e-24 {
+                let rho_ij = (cov / denom).clamp(-1.0, 1.0);
+                weighted_rho_sum += (t_ij as f64).sqrt() * rho_ij;
+                sum_rho += rho_ij;
+                n_valid_pairs += 1;
+            }
+        }
+    }
+
+    if n_valid_pairs == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "pesaran_cd_test overlapping entity pairs".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+
+    let cd_stat = weighted_rho_sum / (n_valid_pairs as f64).sqrt();
+    let p_value = normal_two_sided_p(cd_stat);
+    let avg_rho = sum_rho / (n_valid_pairs as f64);
+
+    Ok(HypothesisTest {
+        test_name: "Pesaran CD cross-sectional dependence test".to_owned(),
+        statistic: cd_stat,
+        p_value,
+        df: None,
+        alternative: Alternative::TwoSided,
+        estimate: Some(avg_rho),
+        null_value: Some(0.0),
+        conf_int: None,
+    })
+}
+
+// ============================================================================
+// 5. Dynamic Panel GMM (Arellano–Bond Difference & Blundell–Bond System GMM)
+// ============================================================================
+
+/// Dynamic panel GMM estimator variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DynamicPanelMethod {
+    /// Arellano–Bond (1991) First-Difference GMM using lagged level instruments $y_{i,t-s}$ ($s \ge 2$).
+    #[default]
+    Difference,
+    /// Blundell–Bond (1998) System GMM combining difference and level equations.
+    System,
+}
+
+/// Configuration for [`DynamicPanelGmm`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicPanelConfig {
+    /// Estimator variant (`Difference` = Arellano–Bond, `System` = Blundell–Bond).
+    pub method: DynamicPanelMethod,
+    /// Number of autoregressive lags of $y$ included as regressors (default `1`).
+    pub lags_y: usize,
+    /// Run efficient two-step GMM (default `true`; `false` returns one-step robust GMM).
+    pub two_step: bool,
+    /// Apply Windmeijer (2005) finite-sample covariance correction to two-step GMM (default `true`).
+    pub windmeijer: bool,
+    /// Collapse the GMM lag-instrument matrix across time (Roodman 2009; default `false`).
+    pub collapse: bool,
+    /// Optional cap on the number of GMM lag depths used as instruments (`None` uses all valid lags).
+    pub max_iv_lags: Option<usize>,
+    /// Significance level for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Optional exogenous regressor names (lag names `L1.y`, ... are prepended automatically).
+    pub exog_names: Option<Vec<String>>,
+}
+
+impl Default for DynamicPanelConfig {
+    fn default() -> Self {
+        Self {
+            method: DynamicPanelMethod::Difference,
+            lags_y: 1,
+            two_step: true,
+            windmeijer: true,
+            collapse: false,
+            max_iv_lags: None,
+            alpha: 0.05,
+            exog_names: None,
+        }
+    }
+}
+
+/// Fitted Dynamic Panel GMM result returned by [`DynamicPanelGmm::fit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicPanelGmmFit {
+    /// Estimated parameters (`[L1.y, ..., Lp.y, exog..., (Intercept in System)]`).
+    pub coefficients: Vec<f64>,
+    /// One-step GMM parameter estimates (retained for diagnostics).
+    pub step1_coefficients: Vec<f64>,
+    /// Active covariance matrix (Windmeijer-corrected 2-step, naive 2-step, or 1-step robust).
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Naive asymptotic 2-step covariance $B_2$ (when `two_step == true`), else equal to `vcov`.
+    #[serde(with = "serde_mat")]
+    pub vcov_naive: Mat<f64>,
+    /// Parameter standard errors.
+    pub std_errors: Vec<f64>,
+    /// Asymptotic $z$-statistics.
+    pub z_values: Vec<f64>,
+    /// Two-sided $p$-values.
+    pub p_values: Vec<f64>,
+    /// Confidence intervals.
+    pub conf_int: Vec<ConfInt>,
+    /// Hansen $J$ test of overidentifying restrictions (`None` if just-identified).
+    pub hansen_j: Option<HypothesisTest>,
+    /// Arellano–Bond AR(1) test on first-differenced residuals (`None` if $T$ too short).
+    pub ar1_test: Option<HypothesisTest>,
+    /// Arellano–Bond AR(2) test on first-differenced residuals (`None` if $T$ too short).
+    pub ar2_test: Option<HypothesisTest>,
+    /// Number of panel entities contributing at least one equation.
+    pub n_entities: usize,
+    /// Total number of differenced equation rows across all entities.
+    pub n_diff_obs: usize,
+    /// Total number of stacked GMM equation rows (`n_diff_obs` for Difference, diff+level for System).
+    pub n_total_obs: usize,
+    /// Total number of instrument columns $L$.
+    pub n_instruments: usize,
+    /// Dynamic panel method used (`Difference` or `System`).
+    pub method: DynamicPanelMethod,
+    /// Whether two-step estimation was executed.
+    pub two_step: bool,
+    /// Whether Windmeijer (2005) covariance correction was applied.
+    pub windmeijer_applied: bool,
+    /// Parameter names.
+    pub col_names: Vec<String>,
+}
+
+impl DynamicPanelGmmFit {
+    /// Format estimation results as a [`SummaryTable`].
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let mut metadata = vec![
+            ("Method".to_owned(), format!("{:?} GMM", self.method)),
+            (
+                "Steps".to_owned(),
+                if self.two_step {
+                    if self.windmeijer_applied {
+                        "2-step (Windmeijer)".to_owned()
+                    } else {
+                        "2-step".to_owned()
+                    }
+                } else {
+                    "1-step (robust)".to_owned()
+                },
+            ),
+            ("Entities".to_owned(), format!("{}", self.n_entities)),
+            ("Diff. obs".to_owned(), format!("{}", self.n_diff_obs)),
+            ("Instruments".to_owned(), format!("{}", self.n_instruments)),
+        ];
+        if let Some(ref j) = self.hansen_j {
+            metadata.push((
+                "Hansen J".to_owned(),
+                format!("{:.4} (p={:.4})", j.statistic, j.p_value),
+            ));
+        }
+        if let Some(ref ar1) = self.ar1_test {
+            metadata.push((
+                "AB AR(1)".to_owned(),
+                format!("z={:.3} (p={:.4})", ar1.statistic, ar1.p_value),
+            ));
+        }
+        if let Some(ref ar2) = self.ar2_test {
+            metadata.push((
+                "AB AR(2)".to_owned(),
+                format!("z={:.3} (p={:.4})", ar2.statistic, ar2.p_value),
+            ));
+        }
+        let coefs = CoefTableInput {
+            names: &self.col_names,
+            estimates: &self.coefficients,
+            std_errors: &self.std_errors,
+            statistics: &self.z_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+        };
+        build_summary_table("Dynamic Panel GMM Results", metadata, &coefs, Vec::new())
+    }
+}
+
+struct EntityGmmBlock {
+    y: Vec<f64>,
+    w: Mat<f64>,
+    z: Mat<f64>,
+    h: Mat<f64>,
+    diff_times: Vec<usize>,
+    n_diff: usize,
+}
+
+/// Arellano–Bond Difference GMM & Blundell–Bond System GMM dynamic panel estimator.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicPanelGmm;
+
+impl DynamicPanelGmm {
+    /// Fit a Dynamic Panel GMM model on panel observations `(y, x_exog, entity_ids, time_ids)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs, insufficient periods for lag instruments,
+    /// underidentification ($L < k$), or singular moment matrices.
+    pub fn fit(
+        y: &[f64],
+        x_exog: Option<MatRef<'_, f64>>,
+        entity_ids: &[usize],
+        time_ids: &[usize],
+        config: &DynamicPanelConfig,
+    ) -> SoResult<DynamicPanelGmmFit> {
+        validate_alpha(config.alpha)?;
+        if config.lags_y == 0 {
+            return Err(SoError::InvalidInput(
+                "DynamicPanelConfig::lags_y must be at least 1".to_owned(),
+            ));
+        }
+        if let Some(max_l) = config.max_iv_lags
+            && max_l == 0
+        {
+            return Err(SoError::InvalidInput(
+                "DynamicPanelConfig::max_iv_lags must be at least 1 when specified".to_owned(),
+            ));
+        }
+
+        let n = y.len();
+        if n == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "DynamicPanelGmm::fit".to_owned(),
+                required: 4,
+                actual: 0,
+            });
+        }
+        validate_finite_slice("y", y)?;
+        if entity_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "DynamicPanelGmm entity_ids".to_owned(),
+                expected: n,
+                actual: entity_ids.len(),
+            });
+        }
+        if time_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "DynamicPanelGmm time_ids".to_owned(),
+                expected: n,
+                actual: time_ids.len(),
+            });
+        }
+        let k_exog = if let Some(x) = x_exog {
+            if x.nrows() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "DynamicPanelGmm x_exog rows".to_owned(),
+                    expected: n,
+                    actual: x.nrows(),
+                });
+            }
+            validate_finite_mat("x_exog", x)?;
+            x.ncols()
+        } else {
+            0usize
+        };
+
+        let is_system = config.method == DynamicPanelMethod::System;
+        let lags_y = config.lags_y;
+        let k_params = lags_y + k_exog + usize::from(is_system);
+
+        let mut col_names = Vec::with_capacity(k_params);
+        for l in 1..=lags_y {
+            col_names.push(format!("L{l}.y"));
+        }
+        if k_exog > 0 {
+            let exog_n = resolve_col_names(k_exog, config.exog_names.as_deref())?;
+            col_names.extend(exog_n);
+        }
+        if is_system {
+            col_names.push("(Intercept)".to_owned());
+        }
+
+        // Map unique sorted time IDs to 0..T.
+        let unique_times: Vec<usize> = time_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<usize>>()
+            .into_iter()
+            .collect();
+        let t_total = unique_times.len();
+        if t_total < lags_y + 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "DynamicPanelGmm time periods".to_owned(),
+                required: lags_y + 2,
+                actual: t_total,
+            });
+        }
+        let time_to_idx: BTreeMap<usize, usize> = unique_times
+            .iter()
+            .enumerate()
+            .map(|(idx, &t)| (t, idx))
+            .collect();
+
+        // Group observations by entity.
+        let mut by_entity: BTreeMap<usize, Vec<Option<usize>>> = BTreeMap::new();
+        for (i, (&eid, &tid)) in entity_ids.iter().zip(time_ids.iter()).enumerate() {
+            let t_idx = time_to_idx[&tid];
+            let slots = by_entity.entry(eid).or_insert_with(|| vec![None; t_total]);
+            if slots[t_idx].is_some() {
+                return Err(SoError::InvalidInput(format!(
+                    "DynamicPanelGmm: duplicate (entity={eid}, time={tid}) observation"
+                )));
+            }
+            slots[t_idx] = Some(i);
+        }
+
+        // Determine instrument column layout deterministically across all entities.
+        let max_depth = config.max_iv_lags.unwrap_or(t_total);
+        // Difference GMM y-lag instrument offsets per period t in (lags_y + 1)..t_total.
+        let mut diff_iv_col_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut n_diff_gmm_cols = 0usize;
+        if config.collapse {
+            let max_s = (t_total - 1).min(max_depth + 1);
+            for s in 2..=max_s {
+                diff_iv_col_map.insert((0, s), n_diff_gmm_cols);
+                n_diff_gmm_cols += 1;
+            }
+        } else {
+            for t in (lags_y + 1)..t_total {
+                let s_max = t.min(max_depth + 1);
+                for s in 2..=s_max {
+                    diff_iv_col_map.insert((t, s), n_diff_gmm_cols);
+                    n_diff_gmm_cols += 1;
+                }
+            }
+        }
+
+        // Level GMM instrument columns for System GMM: Delta y_{i, t-1}.
+        let mut level_iv_col_map: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut n_level_gmm_cols = 0usize;
+        if is_system {
+            if config.collapse {
+                level_iv_col_map.insert(0, n_diff_gmm_cols);
+                n_level_gmm_cols = 1;
+            } else {
+                for t in (lags_y + 1)..t_total {
+                    level_iv_col_map.insert(t, n_diff_gmm_cols + n_level_gmm_cols);
+                    n_level_gmm_cols += 1;
+                }
+            }
+        }
+
+        let exog_iv_start = n_diff_gmm_cols + n_level_gmm_cols;
+        let intercept_iv_col = exog_iv_start + k_exog;
+        let n_instruments = exog_iv_start + k_exog + usize::from(is_system);
+
+        if n_instruments < k_params {
+            return Err(SoError::InvalidInput(format!(
+                "DynamicPanelGmm is underidentified: {n_instruments} instrument(s) for {k_params} parameter(s)"
+            )));
+        }
+
+        // Assemble entity GMM blocks.
+        let mut blocks: Vec<EntityGmmBlock> = Vec::new();
+        let mut n_diff_obs = 0usize;
+        let mut n_total_obs = 0usize;
+
+        for slots in by_entity.values() {
+            let mut diff_t_list = Vec::new();
+            for t in (lags_y + 1)..t_total {
+                let all_present = (0..=(lags_y + 1)).all(|back| slots[t - back].is_some());
+                if all_present {
+                    diff_t_list.push(t);
+                }
+            }
+            let nd = diff_t_list.len();
+            if nd == 0 {
+                continue;
+            }
+            let level_t_list: Vec<usize> = if is_system {
+                diff_t_list.clone()
+            } else {
+                Vec::new()
+            };
+            let nl = level_t_list.len();
+            let m_i = nd + nl;
+
+            let mut y_i = vec![0.0_f64; m_i];
+            let mut w_i = Mat::<f64>::zeros(m_i, k_params);
+            let mut z_i = Mat::<f64>::zeros(m_i, n_instruments);
+
+            // Populate difference equations.
+            for (r, &t) in diff_t_list.iter().enumerate() {
+                let (Some(idx_t), Some(idx_tm1)) = (slots[t], slots[t - 1]) else {
+                    continue;
+                };
+                y_i[r] = y[idx_t] - y[idx_tm1];
+                for lag in 1..=lags_y {
+                    if let (Some(a), Some(b)) = (slots[t - lag], slots[t - lag - 1]) {
+                        w_i[(r, lag - 1)] = y[a] - y[b];
+                    }
+                }
+                if let Some(x) = x_exog {
+                    for j in 0..k_exog {
+                        let dx = x[(idx_t, j)] - x[(idx_tm1, j)];
+                        w_i[(r, lags_y + j)] = dx;
+                        z_i[(r, exog_iv_start + j)] = dx;
+                    }
+                }
+                let s_max = t.min(max_depth + 1);
+                for s in 2..=s_max {
+                    if let Some(idx_lag) = slots[t - s] {
+                        let key = if config.collapse { (0, s) } else { (t, s) };
+                        if let Some(&col_idx) = diff_iv_col_map.get(&key) {
+                            z_i[(r, col_idx)] = y[idx_lag];
+                        }
+                    }
+                }
+            }
+
+            // Populate level equations (System GMM).
+            for (r_off, &t) in level_t_list.iter().enumerate() {
+                let r = nd + r_off;
+                let Some(idx_t) = slots[t] else {
+                    continue;
+                };
+                y_i[r] = y[idx_t];
+                for lag in 1..=lags_y {
+                    if let Some(a) = slots[t - lag] {
+                        w_i[(r, lag - 1)] = y[a];
+                    }
+                }
+                if let Some(x) = x_exog {
+                    for j in 0..k_exog {
+                        let xv = x[(idx_t, j)];
+                        w_i[(r, lags_y + j)] = xv;
+                        z_i[(r, exog_iv_start + j)] = xv;
+                    }
+                }
+                w_i[(r, lags_y + k_exog)] = 1.0;
+                z_i[(r, intercept_iv_col)] = 1.0;
+
+                if let (Some(a), Some(b)) = (slots[t - 1], slots[t - 2]) {
+                    let key = if config.collapse { 0 } else { t };
+                    if let Some(&col_idx) = level_iv_col_map.get(&key) {
+                        z_i[(r, col_idx)] = y[a] - y[b];
+                    }
+                }
+            }
+
+            // Construct H_i weighting block (MA(1) tridiagonal for diff, I for level).
+            let mut h_i = Mat::<f64>::zeros(m_i, m_i);
+            for r in 0..nd {
+                h_i[(r, r)] = 2.0;
+                if r + 1 < nd && diff_t_list[r + 1] == diff_t_list[r] + 1 {
+                    h_i[(r, r + 1)] = -1.0;
+                    h_i[(r + 1, r)] = -1.0;
+                }
+            }
+            for r in nd..m_i {
+                h_i[(r, r)] = 1.0;
+            }
+
+            n_diff_obs += nd;
+            n_total_obs += m_i;
+            blocks.push(EntityGmmBlock {
+                y: y_i,
+                w: w_i,
+                z: z_i,
+                h: h_i,
+                diff_times: diff_t_list,
+                n_diff: nd,
+            });
+        }
+
+        let n_entities = blocks.len();
+        if n_entities < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "DynamicPanelGmm active entities".to_owned(),
+                required: 2,
+                actual: n_entities,
+            });
+        }
+
+        // Aggregate sufficient cross-products: Z'W (L x k), Z'y (L), and A1 = sum Z_i' H_i Z_i (L x L).
+        let mut ztw = Mat::<f64>::zeros(n_instruments, k_params);
+        let mut zty = vec![0.0_f64; n_instruments];
+        let mut a1 = Mat::<f64>::zeros(n_instruments, n_instruments);
+
+        for blk in &blocks {
+            let ztw_i = mat_t_mul(blk.z.as_ref(), blk.w.as_ref());
+            let zty_i = mat_t_vec_mul(blk.z.as_ref(), &blk.y);
+            let hz_i = mat_mul(blk.h.as_ref(), blk.z.as_ref());
+            let zhz_i = mat_t_mul(blk.z.as_ref(), hz_i.as_ref());
+            for j in 0..k_params {
+                for r in 0..n_instruments {
+                    ztw[(r, j)] += ztw_i[(r, j)];
+                }
+            }
+            for (slot, &val) in zty.iter_mut().zip(zty_i.iter()) {
+                *slot += val;
+            }
+            for c in 0..n_instruments {
+                for r in 0..n_instruments {
+                    a1[(r, c)] += zhz_i[(r, c)];
+                }
+            }
+        }
+        symmetrize(&mut a1);
+
+        let (w1, _) = psd_pinv_with_rank(a1.as_ref(), 1e-10)?;
+        let (theta1, b1) = solve_gmm_step(ztw.as_ref(), &zty, w1.as_ref())?;
+
+        // 1-step residuals and cluster-robust moment meat S1 = sum g_{1,i} g_{1,i}'.
+        let e1_list = compute_entity_residuals(&blocks, &theta1);
+        let s1 = compute_moment_meat(&blocks, &e1_list, n_instruments);
+        let vcov_step1 = gmm_sandwich(b1.as_ref(), ztw.as_ref(), w1.as_ref(), s1.as_ref());
+
+        let (
+            coefficients,
+            vcov,
+            vcov_naive,
+            active_b,
+            active_w,
+            active_e,
+            windmeijer_applied,
+            w_rank,
+        ) = if config.two_step {
+            let (w2, w2_rank) = psd_pinv_with_rank(s1.as_ref(), 1e-10)?;
+            let (theta2, b2) = solve_gmm_step(ztw.as_ref(), &zty, w2.as_ref())?;
+            let e2_list = compute_entity_residuals(&blocks, &theta2);
+            let vcov_final = if config.windmeijer {
+                windmeijer_vcov(
+                    &blocks,
+                    &e1_list,
+                    &e2_list,
+                    ztw.as_ref(),
+                    w2.as_ref(),
+                    b2.as_ref(),
+                    vcov_step1.as_ref(),
+                )
+            } else {
+                b2.clone()
+            };
+            (
+                theta2,
+                vcov_final,
+                b2.clone(),
+                b2,
+                w2,
+                e2_list,
+                config.windmeijer,
+                w2_rank,
+            )
+        } else {
+            let (_, s1_rank) = psd_pinv_with_rank(s1.as_ref(), 1e-10)?;
+            (
+                theta1.clone(),
+                vcov_step1.clone(),
+                vcov_step1,
+                b1,
+                w1,
+                e1_list,
+                false,
+                s1_rank,
+            )
+        };
+
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            normal_inference(&coefficients, &std_errors, config.alpha)?;
+
+        // Hansen J overidentification test: g' W_opt g ~ chi2(rank(W_opt) - k_params).
+        let hansen_j = if w_rank > k_params {
+            let mut g_sum = vec![0.0_f64; n_instruments];
+            for (blk, e_i) in blocks.iter().zip(active_e.iter()) {
+                let gi = mat_t_vec_mul(blk.z.as_ref(), e_i);
+                for (slot, &val) in g_sum.iter_mut().zip(gi.iter()) {
+                    *slot += val;
+                }
+            }
+            let w_opt = if config.two_step {
+                active_w.clone()
+            } else {
+                let (s_inv, _) = psd_pinv_with_rank(s1.as_ref(), 1e-10)?;
+                s_inv
+            };
+            let j_stat = quad_form(&g_sum, w_opt.as_ref()).max(0.0);
+            let df_j = (w_rank - k_params) as f64;
+            let p_j = chi2_sf(j_stat, df_j)?;
+            Some(HypothesisTest {
+                test_name: "Hansen J test of overidentifying restrictions".to_owned(),
+                statistic: j_stat,
+                p_value: p_j,
+                df: Some(df_j),
+                alternative: Alternative::Greater,
+                estimate: None,
+                null_value: Some(0.0),
+                conf_int: None,
+            })
+        } else {
+            None
+        };
+
+        // Arellano-Bond AR(1) and AR(2) autocorrelation tests on differenced residuals.
+        let ar1_test = arellano_bond_ar_test(
+            &blocks,
+            &active_e,
+            ztw.as_ref(),
+            active_w.as_ref(),
+            active_b.as_ref(),
+            vcov.as_ref(),
+            1,
+        );
+        let ar2_test = arellano_bond_ar_test(
+            &blocks,
+            &active_e,
+            ztw.as_ref(),
+            active_w.as_ref(),
+            active_b.as_ref(),
+            vcov.as_ref(),
+            2,
+        );
+
+        Ok(DynamicPanelGmmFit {
+            coefficients,
+            step1_coefficients: theta1,
+            vcov,
+            vcov_naive,
+            std_errors,
+            z_values,
+            p_values,
+            conf_int,
+            hansen_j,
+            ar1_test,
+            ar2_test,
+            n_entities,
+            n_diff_obs,
+            n_total_obs,
+            n_instruments,
+            method: config.method,
+            two_step: config.two_step,
+            windmeijer_applied,
+            col_names,
+        })
+    }
+}
+
+fn solve_gmm_step(
+    ztw: MatRef<'_, f64>,
+    zty: &[f64],
+    w_mat: MatRef<'_, f64>,
+) -> SoResult<(Vec<f64>, Mat<f64>)> {
+    let wztw = mat_mul(w_mat, ztw);
+    let mut denom = mat_t_mul(ztw, wztw.as_ref());
+    symmetrize(&mut denom);
+    let bread = invert_symmetric(denom.as_ref())?;
+    let wzty = mat_vec_mul(w_mat, zty);
+    let rhs = mat_t_vec_mul(ztw, &wzty);
+    let theta = mat_vec_mul(bread.as_ref(), &rhs);
+    Ok((theta, bread))
+}
+
+fn compute_entity_residuals(blocks: &[EntityGmmBlock], theta: &[f64]) -> Vec<Vec<f64>> {
+    blocks
+        .iter()
+        .map(|blk| {
+            let pred = mat_vec_mul(blk.w.as_ref(), theta);
+            blk.y
+                .iter()
+                .zip(pred.iter())
+                .map(|(&yi, &pi)| yi - pi)
+                .collect()
+        })
+        .collect()
+}
+
+fn compute_moment_meat(blocks: &[EntityGmmBlock], resids: &[Vec<f64>], n_inst: usize) -> Mat<f64> {
+    let mut s = Mat::<f64>::zeros(n_inst, n_inst);
+    for (blk, e_i) in blocks.iter().zip(resids.iter()) {
+        let gi = mat_t_vec_mul(blk.z.as_ref(), e_i);
+        for c in 0..n_inst {
+            let gc = gi[c];
+            for r in c..n_inst {
+                let prod = gi[r] * gc;
+                s[(r, c)] += prod;
+                if r != c {
+                    s[(c, r)] += prod;
+                }
+            }
+        }
+    }
+    s
+}
+
+fn gmm_sandwich(
+    bread: MatRef<'_, f64>,
+    ztw: MatRef<'_, f64>,
+    w_mat: MatRef<'_, f64>,
+    s_mat: MatRef<'_, f64>,
+) -> Mat<f64> {
+    // B * (W'Z W S W Z'W) * B
+    let q = mat_t_mul(ztw, w_mat);
+    let qs = mat_mul(q.as_ref(), s_mat);
+    let meat = mat_mul_t(qs.as_ref(), q.as_ref());
+    let bm = mat_mul(bread, meat.as_ref());
+    let mut v = mat_mul_t(bm.as_ref(), bread);
+    symmetrize(&mut v);
+    v
+}
+
+/// Exact Windmeijer (2005) finite-sample two-step GMM covariance correction.
+fn windmeijer_vcov(
+    blocks: &[EntityGmmBlock],
+    e1_list: &[Vec<f64>],
+    e2_list: &[Vec<f64>],
+    ztw: MatRef<'_, f64>,
+    w2: MatRef<'_, f64>,
+    b2: MatRef<'_, f64>,
+    v1: MatRef<'_, f64>,
+) -> Mat<f64> {
+    let l = ztw.nrows();
+    let k = ztw.ncols();
+
+    let mut g2_sum = vec![0.0_f64; l];
+    for (blk, e2) in blocks.iter().zip(e2_list.iter()) {
+        let gi = mat_t_vec_mul(blk.z.as_ref(), e2);
+        for (slot, &val) in g2_sum.iter_mut().zip(gi.iter()) {
+            *slot += val;
+        }
+    }
+    let w2_g2 = mat_vec_mul(w2, &g2_sum);
+    let pre = mat_mul(b2, mat_t_mul(ztw, w2).as_ref()); // k x l
+
+    let mut d_mat = Mat::<f64>::zeros(k, k);
+    for j in 0..k {
+        let mut ds_j = Mat::<f64>::zeros(l, l);
+        for (blk, e1) in blocks.iter().zip(e1_list.iter()) {
+            let m_i = blk.y.len();
+            let w_col_j: Vec<f64> = (0..m_i).map(|r| blk.w[(r, j)]).collect();
+            let z_w = mat_t_vec_mul(blk.z.as_ref(), &w_col_j);
+            let z_e = mat_t_vec_mul(blk.z.as_ref(), e1);
+            for c in 0..l {
+                for r in c..l {
+                    let entry = -(z_w[r] * z_e[c] + z_e[r] * z_w[c]);
+                    ds_j[(r, c)] += entry;
+                    if r != c {
+                        ds_j[(c, r)] += entry;
+                    }
+                }
+            }
+        }
+        let ds_vec = mat_vec_mul(ds_j.as_ref(), &w2_g2);
+        let d_col = mat_vec_mul(pre.as_ref(), &ds_vec);
+        for r in 0..k {
+            d_mat[(r, j)] = -d_col[r];
+        }
+    }
+
+    // V_W = B2 + D B2 + B2 D' + D V1 D'
+    let db2 = mat_mul(d_mat.as_ref(), b2);
+    let dv1 = mat_mul(d_mat.as_ref(), v1);
+    let dv1dt = mat_mul_t(dv1.as_ref(), d_mat.as_ref());
+    let mut vw = Mat::from_fn(k, k, |i, j| {
+        b2[(i, j)] + db2[(i, j)] + db2[(j, i)] + dv1dt[(i, j)]
+    });
+    symmetrize(&mut vw);
+    vw
+}
+
+/// Exact Arellano–Bond (1991) m-th order residual autocorrelation test on differenced residuals.
+fn arellano_bond_ar_test(
+    blocks: &[EntityGmmBlock],
+    resids: &[Vec<f64>],
+    ztw: MatRef<'_, f64>,
+    w_mat: MatRef<'_, f64>,
+    bread: MatRef<'_, f64>,
+    vcov: MatRef<'_, f64>,
+    order: usize,
+) -> Option<HypothesisTest> {
+    let l = ztw.nrows();
+    let k = ztw.ncols();
+
+    let mut w_stat = 0.0_f64;
+    let mut d0 = 0.0_f64;
+    let mut q_vec = vec![0.0_f64; k];
+    let mut c_vec = vec![0.0_f64; l];
+    let mut pair_count = 0usize;
+
+    for (blk, e_i) in blocks.iter().zip(resids.iter()) {
+        let nd = blk.n_diff;
+        let mut e_lag = vec![0.0_f64; nd];
+        let mut time_to_row: BTreeMap<usize, usize> = BTreeMap::new();
+        for (r, &t) in blk.diff_times.iter().enumerate() {
+            time_to_row.insert(t, r);
+        }
+        let mut has_pair = false;
+        for (r, &t) in blk.diff_times.iter().enumerate() {
+            if t >= order
+                && let Some(&r_prev) = time_to_row.get(&(t - order))
+            {
+                e_lag[r] = e_i[r_prev];
+                has_pair = true;
+                pair_count += 1;
+            }
+        }
+        if !has_pair {
+            continue;
+        }
+        let mut prod_i = 0.0_f64;
+        for (&el, &ei) in e_lag.iter().zip(e_i.iter().take(nd)) {
+            prod_i += el * ei;
+        }
+        w_stat += prod_i;
+        d0 += prod_i * prod_i;
+
+        for (j, slot) in q_vec.iter_mut().enumerate() {
+            let mut acc = 0.0_f64;
+            for (r, &el) in e_lag.iter().enumerate() {
+                acc += el * blk.w[(r, j)];
+            }
+            *slot += acc;
+        }
+
+        let gi = mat_t_vec_mul(blk.z.as_ref(), e_i);
+        for (slot, &g_val) in c_vec.iter_mut().zip(gi.iter()) {
+            *slot += prod_i * g_val;
+        }
+    }
+
+    if pair_count < 2 {
+        return None;
+    }
+
+    // d2 = -2 * q' B (W'Z) W c, d3 = q' V q
+    let wc = mat_vec_mul(w_mat, &c_vec);
+    let ztw_wc = mat_t_vec_mul(ztw, &wc);
+    let b_ztw_wc = mat_vec_mul(bread, &ztw_wc);
+    let d2: f64 = -2.0
+        * q_vec
+            .iter()
+            .zip(b_ztw_wc.iter())
+            .map(|(&q, &v)| q * v)
+            .sum::<f64>();
+    let d3 = quad_form(&q_vec, vcov);
+    let var = d0 + d2 + d3;
+    let denom = if var > 1e-24 {
+        var.sqrt()
+    } else if d0 > 1e-24 {
+        d0.sqrt()
+    } else {
+        return None;
+    };
+    let z = w_stat / denom;
+    let p_value = normal_two_sided_p(z);
+
+    Some(HypothesisTest {
+        test_name: format!("Arellano-Bond AR({order}) test"),
+        statistic: z,
+        p_value,
+        df: None,
+        alternative: Alternative::TwoSided,
+        estimate: Some(w_stat),
+        null_value: Some(0.0),
+        conf_int: None,
+    })
+}

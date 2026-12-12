@@ -10,6 +10,8 @@ members = [
     "crates/so-formula",
     "crates/so-stats",
     "crates/so-reg",
+    "crates/so-panel",
+    "crates/so-tsa",
     "crates/statoxide",
     "crates/so-py",
 ]

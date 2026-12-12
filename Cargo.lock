@@ -1252,6 +1252,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "so-panel"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "rayon",
+ "serde",
+ "so-core",
+ "so-dist",
+ "so-formula",
+ "so-linalg",
+ "so-optim",
+ "so-reg",
+]
+
+[[package]]
 name = "so-py"
 version = "0.3.0-alpha.1"
 dependencies = [
@@ -1300,6 +1314,20 @@ dependencies = [
  "so-dist",
  "so-linalg",
  "so-optim",
+ "so-special",
+]
+
+[[package]]
+name = "so-tsa"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "rayon",
+ "serde",
+ "so-core",
+ "so-dist",
+ "so-linalg",
+ "so-optim",
+ "so-reg",
  "so-special",
 ]
 
