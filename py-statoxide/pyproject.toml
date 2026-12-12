@@ -1,0 +1,86 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "statoxide"
+version = "0.3.0a1"
+description = "High-performance first-principles statistical computing library in Rust with thin Python bindings."
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "EthanNOV56", email = "EthanNOV56@users.noreply.github.com" }]
+keywords = ["statistics", "econometrics", "time-series", "regression", "rust", "pyo3"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "maturin>=1.0,<2.0",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+oracles = [
+    "numpy",
+    "scipy",
+    "statsmodels",
+    "linearmodels",
+    "arch",
+    "lifelines",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "scikit-learn",
+]
+causal-oracles = [
+    "doubleml",
+    "econml",
+    "dowhy",
+]
+bayes-oracles = [
+    "pymc",
+    "arviz",
+]
+
+[project.urls]
+Homepage = "https://github.com/EthanNOV56/so-dev"
+Repository = "https://github.com/EthanNOV56/so-dev"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+markers = [
+    "oracle: scientific-Python oracle parity tests (requires --extra oracles)",
+    "slow: slow stress or benchmark tests",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["*.md", "*.ipynb"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["statoxide", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.maturin]
+manifest-path = "../crates/so-py/Cargo.toml"
+python-source = "."
+module-name = "statoxide._core"
+features = ["extension-module"]

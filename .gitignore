@@ -1,44 +1,31 @@
-# Rust
-target/
+# Rust build artifacts
+/target
 **/*.rs.bk
-Cargo.lock
 
-# Python
-__pycache__/
+# Python environments & caches
+py-statoxide/.venv
+**/__pycache__
 *.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
+.pytest_cache
+.ruff_cache
 *.egg-info/
-.installed.cfg
-*.egg
+dist/
+wheels/
 
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
+# Compiled native extensions
+*.so
+*.pyd
 
-# OS
+# Environment secrets (keep example template)
+.env
+.env.*
+!.env.example
+
+# Coverage & profiling
+*.profraw
+*.gcda
+*.gcno
+
+# OS / editor noise
 .DS_Store
 Thumbs.db
-
-# Logs
-*.log
-
-# Test coverage
-**/*.profraw
-**/*.gcda
-**/*.gcno

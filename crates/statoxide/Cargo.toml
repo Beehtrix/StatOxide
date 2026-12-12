@@ -3,24 +3,12 @@ name = "statoxide"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
-
-[lib]
-name = "statoxide"
-crate-type = ["rlib", "cdylib", "staticlib"]
+description = "Pure-Rust statistical computing umbrella crate for StatOxide."
 
 [dependencies]
-so-core = { workspace = true }
-so-linalg = { workspace = true }
-so-models = { workspace = true }
-so-stats = { workspace = true }
-so-tsa = { workspace = true }
-so-utils = { workspace = true }
+so-core.workspace = true
 
-# Re-export common dependencies for convenience
-ndarray = { workspace = true }
+[lints]
+workspace = true

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0-alpha.1] - 2026-12-12
+
+### Changed
+- **Clean-slate first-principles reboot (Wave 0)**: Replaced the v0.2 prototype crates with a fresh 3-tier statistical computing workspace (`kernel` -> `domain` -> `surface`). The final v0.2 codebase remains preserved on the `archive/v0.2-final` git tag.
+- **Workspace governance & supply-chain policy**:
+  - Enforced workspace-wide `#![forbid(unsafe_code)]`, strict Clippy lints (`unwrap_used`, `expect_used`, `print_stdout`, `print_stderr`, `unused_self`, `allow_attributes_without_reason`, `unreachable_pub`, `unused_crate_dependencies`), and `clippy.toml` disallowed-method guards.
+  - Added `deny.toml` supply-chain policy (crates.io-only sources, permissive license allowlist, RustSec audit, explicit bans on `statrs`, `ndarray-linalg`, and deprecated/broken crates).
+  - Added `tools/policy.toml` and `tools/check_policy.py` enforcing the acyclic 3-tier dependency DAG, heavy-dependency isolation, unsafe audit, strict-lint ratchet, diff-guard, and OSS hygiene checks.
+
+### Added
+- **`so-core` (`kernel` tier)**: Canonical `SoError` hierarchy, `SoResult<T>`, `MissingPolicy` (`Propagate`, `Omit`, `Raise`), finite/domain validation helpers (`validate_finite_slice`, `validate_non_empty`, `validate_positive`, `validate_probability`), and `VERSION`.
+- **`statoxide` (`surface` tier)**: Pure-Rust umbrella facade re-exporting `core`, `MissingPolicy`, `SoError`, `SoResult`, `VERSION`, and `version()`.
+- **`so-py` & `py-statoxide` (`surface` tier)**: Thin PyO3 (`abi3-py311`) native extension `statoxide._core`, typed Python package (`__init__.py`, `__init__.pyi`, `py.typed`), and initial policy/surface test suites.
+- **Portable `Makefile` & `.cargo/config.toml`**: RAM-safe build parallelism (`jobs = 4`) and unified `sync`, `build`, `build-dev`, `fmt`, `lint`, `deny`, `policy`, `check`, `test`, `oracle`, `bench`, and `clean-target` targets.
+
 ## [0.2.0] - 2026-02-27
 
 ### Added
@@ -13,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `GLM` (Generalized Linear Models) with `Family`, `Link`, `GLMBuilder`, `GLMResults`
   - `TimeSeries`, `ARIMA`, `GARCH` time series analysis models
   - Statistical functions: `mean()`, `std_dev()`, `correlation()`, `descriptive_summary()`
-  - **Statistical tests**: `t_test_one_sample()`, `t_test_two_sample()`, `t_test_paired()`, 
+  - **Statistical tests**: `t_test_one_sample()`, `t_test_two_sample()`, `t_test_paired()`,
     `chi_square_test_independence()`, `anova_one_way()`, `shapiro_wilk_test()`
   - Utility functions: `train_test_split()`, `version()`
 - **Type stubs** (`statoxide.pyi`) for IDE autocompletion and type checking
@@ -41,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Doctest failures** in TSA documentation (convergence issues, marked as `no_run`)
 - **Python binding compilation** (PyO3 object ownership, method signatures)
 - **Ridge regression intercept calculation** in standardization
-- **GARCH variable naming** (`_n`, `_df` → `n`, `df`)
+- **GARCH variable naming** (`_n`, `_df` -> `n`, `df`)
 - **Formula parser test expectations** for `*` operator expansion
 - **Edge case handling** in OLS `beta_reg` for perfect/no-fit scenarios
 
@@ -58,36 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `so-utils`: General utilities
   - `so-python`: Python bindings
 
-## [0.3.0] - 2026-02-27
-
-### Added
-- **Robust statistics module** with complete Python bindings:
-  - M-estimators: Huber, Tukey's biweight, Hampel, Andrews
-  - High-breakdown estimators: Least Trimmed Squares (LTS), S-estimators, MM-estimators
-  - Robust scale estimation: MAD, IQR
-  - Sandwich variance estimators for inference
-- **Nonparametric methods module** with Python bindings:
-  - Kernel regression: 7 kernel functions (Gaussian, Epanechnikov, Uniform, etc.)
-  - Local regression (LOESS): local polynomial fitting with robust iterations
-  - Smoothing splines: natural cubic splines with GCV smoothing parameter selection
-  - Bandwidth selection: Silverman, Scott, LSCV, plugin methods
-- **Unified entry point crate** (`statoxide`) for easy importing (similar to polars)
-  - Modular structure: `statoxide::{models, stats, tsa, linalg, utils}`
-  - Prelude module for convenient imports
-  - Re-exports of commonly used types and functions
-  - Complete documentation and examples
-
-### Changed
-- **Dependency management**: Centralized in workspace root for consistency
-- **Python package structure**: Enhanced `models` submodule with robust and nonparametric classes
-- **Version synchronization**: All crates now version 0.3.0 with consistent metadata
-
-### Technical
-- **Test coverage**: 18 passing tests across all modules
-- **API consistency**: Python bindings follow scikit-learn-like patterns
-- **Documentation**: Complete Rust doc tests and Python type stubs
-
-## [0.1.0] - 2026-01-23
+## [0.1.0] - 2026-02-25
 
 ### Added
 - Initial project structure and workspace configuration
@@ -97,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Time series analysis framework
 - Python binding skeleton
 
-[Unreleased]: https://github.com/EthanNOV56/StatOxide/compare/v0.3.0...HEAD
-[0.3.0]: https://github.com/EthanNOV56/StatOxide/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/EthanNOV56/StatOxide/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/EthanNOV56/StatOxide/releases/tag/v0.1.0
+[Unreleased]: https://github.com/EthanNOV56/so-dev/compare/v0.3.0-alpha.1...HEAD
+[0.3.0-alpha.1]: https://github.com/EthanNOV56/so-dev/compare/archive/v0.2-final...v0.3.0-alpha.1
+[0.2.0]: https://github.com/EthanNOV56/so-dev/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/EthanNOV56/so-dev/releases/tag/v0.1.0

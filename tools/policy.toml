@@ -1,0 +1,59 @@
+# Workspace policy guard configuration for `tools/check_policy.py`.
+# Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via Makefile and CI.
+# This file covers workspace-specific invariants that standard tools do not enforce out of the box.
+
+[architecture]
+# 3-tier statistical computing architecture:
+#   kernel (0)  -> foundational errors, policies, and low-level pure primitives
+#   domain (1)  -> statistical, numerical, linear-algebra, modeling, and inference crates
+#   surface (2) -> public Rust umbrella (`statoxide`) and thin Python extension (`so-py`)
+# Dependency edges must be acyclic (including within the same tier) and monotonic:
+# rank(crate) >= rank(dependency).
+no_build_rs = ["so-core"]
+zero_workspace_deps = ["so-core"]
+
+# Independent sibling crates must not depend on each other in either direction.
+# `so-py` binds directly to kernel/domain crates rather than going through `statoxide`,
+# keeping the Rust umbrella and Python binding surface independent siblings.
+# Orthogonal domain crates will be added here as later waves land.
+independent_siblings = [
+    ["statoxide", "so-py"],
+]
+
+[architecture.tiers]
+so-core = "kernel"
+statoxide = "surface"
+so-py = "surface"
+
+[architecture.heavy_deps]
+libm = ["so-special"]
+faer = ["so-linalg"]
+pyo3 = ["so-py"]
+numpy = ["so-py"]
+
+[unsafe_audit]
+forbid_crates = [
+    "crates/so-core/src/lib.rs",
+    "crates/statoxide/src/lib.rs",
+    "crates/so-py/src/lib.rs",
+]
+
+# Wave 2 will allowlist `crates/so-py/src/arrow_bridge.rs` for Arrow C Data/Stream PyCapsule FFI.
+[unsafe_audit.allowed_files]
+
+[strict_lint_ratchet]
+required_lints = [
+    "unreachable_pub",
+    "unused_crate_dependencies",
+    "clippy::expect_used",
+    "clippy::unwrap_used",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::unused_self",
+    "clippy::allow_attributes_without_reason",
+]
+crates = [
+    "crates/so-core/src/lib.rs",
+    "crates/statoxide/src/lib.rs",
+    "crates/so-py/src/lib.rs",
+]
