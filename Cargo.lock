@@ -1263,7 +1263,9 @@ dependencies = [
  "so-formula",
  "so-linalg",
  "so-optim",
+ "so-reg",
  "so-special",
+ "so-stats",
 ]
 
 [[package]]
@@ -1337,7 +1339,9 @@ dependencies = [
  "so-formula",
  "so-linalg",
  "so-optim",
+ "so-reg",
  "so-special",
+ "so-stats",
 ]
 
 [[package]]

@@ -119,6 +119,52 @@ fn ols_nist_strd_longley_10_digit_parity_and_formula_predict() {
     for (&p, &f) in preds.iter().zip(fit.fitted.iter()) {
         assert!((p - f).abs() < 1e-6);
     }
+
+    // Fast O(n p) VIF parity across intercept, WLS Gram-path, no-intercept, and rank-deficient X:
+    // On Longley, intercept VIF == 1.0 and GNP/Year exhibit severe multicollinearity (VIF > 500).
+    assert!((fit.vif[0] - 1.0).abs() < 1e-12);
+    assert!(fit.vif[2] > 1000.0 && fit.vif[6] > 500.0);
+
+    let unit_w = vec![1.0_f64; x.nrows()];
+    let wls_same = WlsModel::fit(x.as_ref(), &y, &unit_w, None).unwrap();
+    for (&vo, &vw) in fit.vif.iter().zip(wls_same.vif.iter()) {
+        assert!((vo - vw).abs() / vo.max(1.0) < 1e-8);
+    }
+
+    // No-intercept & rank-deficient VIF checks: x3 = x1 + x2 collinear, x4 orthogonal.
+    let mut rng_v = SoRng::seed(77);
+    let nv = 60usize;
+    let v1: Vec<f64> = (0..nv).map(|_| rng_v.standard_normal()).collect();
+    let v2: Vec<f64> = (0..nv).map(|_| rng_v.standard_normal()).collect();
+    let v4: Vec<f64> = (0..nv).map(|_| rng_v.standard_normal()).collect();
+    let x_no_int = Mat::from_fn(nv, 2, |i, j| {
+        if j == 0 {
+            v1[i]
+        } else {
+            0.8 * v1[i] + 0.6 * v2[i]
+        }
+    });
+    let y_v: Vec<f64> = (0..nv)
+        .map(|i| 1.5 * v1[i] + rng_v.standard_normal() * 0.1)
+        .collect();
+    let fit_no_int = OlsModel::fit(x_no_int.as_ref(), &y_v, None).unwrap();
+    assert!(fit_no_int.vif[0] > 1.5 && fit_no_int.vif[1] > 1.5);
+    assert!((fit_no_int.vif[0] - fit_no_int.vif[1]).abs() < 0.25);
+
+    let x_collinear = Mat::from_fn(nv, 5, |i, j| match j {
+        0 => 1.0,
+        1 => v1[i],
+        2 => v2[i],
+        3 => v1[i] + v2[i],
+        _ => v4[i],
+    });
+    let fit_col = OlsModel::fit(x_collinear.as_ref(), &y_v, None).unwrap();
+    assert_eq!(fit_col.rank, 4);
+    assert!((fit_col.vif[0] - 1.0).abs() < 1e-12);
+    assert!(fit_col.vif[1].is_infinite());
+    assert!(fit_col.vif[2].is_infinite());
+    assert!(fit_col.vif[3].is_infinite());
+    assert!(fit_col.vif[4].is_finite() && fit_col.vif[4] >= 1.0 && fit_col.vif[4] < 2.0);
 }
 
 #[test]

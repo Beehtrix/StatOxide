@@ -21,7 +21,9 @@ so-dist.workspace = true
 so-formula.workspace = true
 so-linalg.workspace = true
 so-optim.workspace = true
+so-reg.workspace = true
 so-special.workspace = true
+so-stats.workspace = true
 
 [features]
 default = []

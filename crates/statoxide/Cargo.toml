@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Pure-Rust statistical computing umbrella crate for StatOxide."
 
 [features]
-default = ["kernel"]
+default = ["kernel", "stats", "reg"]
 kernel = ["special", "linalg", "autodiff", "optim", "dist", "formula"]
 special = ["dep:so-special"]
 linalg = ["dep:so-linalg"]
@@ -16,6 +16,8 @@ autodiff = ["dep:so-autodiff"]
 optim = ["dep:so-optim"]
 dist = ["dep:so-dist"]
 formula = ["dep:so-formula"]
+stats = ["dep:so-stats"]
+reg = ["dep:so-reg"]
 
 [dependencies]
 so-core.workspace = true
@@ -25,6 +27,8 @@ so-autodiff = { workspace = true, optional = true }
 so-optim = { workspace = true, optional = true }
 so-dist = { workspace = true, optional = true }
 so-formula = { workspace = true, optional = true }
+so-stats = { workspace = true, optional = true }
+so-reg = { workspace = true, optional = true }
 
 [lints]
 workspace = true

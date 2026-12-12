@@ -6,7 +6,9 @@ from . import dist as dist
 from . import formula as formula
 from . import linalg as linalg
 from . import optim as optim
+from . import reg as reg
 from . import special as special
+from . import stats as stats
 
 __version__: str
 
@@ -23,6 +25,8 @@ __all__ = [
     "ingest_table_summary",
     "linalg",
     "optim",
+    "reg",
     "special",
+    "stats",
     "version",
 ]

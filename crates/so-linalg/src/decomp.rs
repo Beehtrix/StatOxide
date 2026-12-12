@@ -12,7 +12,7 @@ use faer::linalg::householder::{
     apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj,
 };
 use faer::linalg::matmul::matmul;
-use faer::linalg::solvers::{ColPivQr, DenseSolveCore, Llt, PartialPivLu, Solve};
+use faer::linalg::solvers::{ColPivQr, DenseSolveCore, Llt, PartialPivLu, Qr, Solve};
 use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
@@ -63,18 +63,53 @@ fn validate_opt_tol(name: &str, tol: Option<f64>) -> SoResult<Option<f64>> {
     }
 }
 
-/// Rank-revealing column-pivoted QR solver ($A \Pi = Q R$).
+#[derive(Debug, Clone)]
+enum QrFactorInner {
+    Blocked(Qr<f64>),
+    Pivoted(ColPivQr<f64>),
+}
+
+impl QrFactorInner {
+    fn q_basis(&self) -> MatRef<'_, f64> {
+        match self {
+            Self::Blocked(qr) => qr.Q_basis(),
+            Self::Pivoted(qr) => qr.Q_basis(),
+        }
+    }
+
+    fn q_coeff(&self) -> MatRef<'_, f64> {
+        match self {
+            Self::Blocked(qr) => qr.Q_coeff(),
+            Self::Pivoted(qr) => qr.Q_coeff(),
+        }
+    }
+
+    fn thin_r(&self) -> MatRef<'_, f64> {
+        match self {
+            Self::Blocked(qr) => qr.thin_R(),
+            Self::Pivoted(qr) => qr.thin_R(),
+        }
+    }
+}
+
+/// Rank-revealing QR solver ($A \Pi = Q R$) with automatic blocked BLAS-3 fast path.
 ///
 /// Preferred solver for ordinary/weighted least squares and ill-conditioned design
 /// matrices (e.g., NIST StRD benchmarks) because it avoids squaring the condition
 /// number via normal equations $X^\top X$.
+///
+/// For tall or square well-conditioned full-rank matrices ($m \ge p$ and
+/// $\min_i |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max_i |R_{ii}|$),
+/// uses `faer`'s blocked BLAS-3 QR factorization directly. Whenever rank deficiency,
+/// ill-conditioning, exact zero columns, or underdetermined dimensions ($m < p$) are
+/// detected, it seamlessly falls back to full column-pivoted QR (`col_piv_qr`).
 ///
 /// Rank-deficient systems are solved via the basic pivoted least-squares convention
 /// (aliased / linearly dependent columns receive coefficient `0.0`, matching LINPACK
 /// `dqrdc2` and R `lm.fit`).
 #[derive(Debug, Clone)]
 pub struct ColPivQrSolver {
-    inner: ColPivQr<f64>,
+    inner: QrFactorInner,
     nrows: usize,
     ncols: usize,
     rank: usize,
@@ -82,7 +117,45 @@ pub struct ColPivQrSolver {
 }
 
 impl ColPivQrSolver {
-    /// Compute the column-pivoted QR factorization of `a`.
+    fn factor_pivoted_inner(a: MatRef<'_, f64>, rel: f64) -> Self {
+        let nrows = a.nrows();
+        let ncols = a.ncols();
+        let qr = a.col_piv_qr();
+
+        let r = qr.thin_R();
+        let k = nrows.min(ncols);
+        let mut max_diag = 0.0_f64;
+        for i in 0..k {
+            max_diag = max_diag.max(r[(i, i)].abs());
+        }
+
+        let effective_tol = rel * max_diag;
+        let mut rank = 0usize;
+        if max_diag > 0.0 {
+            for i in 0..k {
+                if r[(i, i)].abs() > effective_tol {
+                    rank = i + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Self {
+            inner: QrFactorInner::Pivoted(qr),
+            nrows,
+            ncols,
+            rank,
+            effective_tol,
+        }
+    }
+
+    /// Compute the rank-revealing QR factorization of `a`.
+    ///
+    /// Attempts `faer`'s blocked BLAS-3 QR first when `a.nrows() >= a.ncols()` and
+    /// accepts it whenever all $R$ diagonal entries are finite and satisfy
+    /// $\min_i |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max_i |R_{ii}|$.
+    /// Otherwise falls back to column-pivoted QR for exact rank detection and stability.
     ///
     /// `tol` is a relative tolerance multiplied by $\max_i |R_{ii}|$; when `None`,
     /// defaults to $\max(m, n) \cdot \varepsilon_{\text{mach}}$.
@@ -98,36 +171,36 @@ impl ColPivQrSolver {
 
         let nrows = a.nrows();
         let ncols = a.ncols();
-        let inner = a.col_piv_qr();
-
-        let r = inner.thin_R();
-        let k = nrows.min(ncols);
-        let mut max_diag = 0.0_f64;
-        for i in 0..k {
-            max_diag = max_diag.max(r[(i, i)].abs());
-        }
-
         let rel = tol.unwrap_or_else(|| (nrows.max(ncols) as f64) * f64::EPSILON);
-        let effective_tol = rel * max_diag;
 
-        let mut rank = 0usize;
-        if max_diag > 0.0 {
-            for i in 0..k {
-                if r[(i, i)].abs() > effective_tol {
-                    rank = i + 1;
-                } else {
+        if nrows >= ncols {
+            let qr = a.qr();
+            let r = qr.thin_R();
+            let mut max_diag = 0.0_f64;
+            let mut min_diag = f64::INFINITY;
+            let mut all_finite = true;
+            for i in 0..ncols {
+                let d = r[(i, i)].abs();
+                if !d.is_finite() {
+                    all_finite = false;
                     break;
                 }
+                max_diag = max_diag.max(d);
+                min_diag = min_diag.min(d);
+            }
+            let fast_rel = 1e-8_f64.max(10.0 * rel);
+            if all_finite && max_diag > 0.0 && min_diag > fast_rel * max_diag {
+                return Ok(Self {
+                    inner: QrFactorInner::Blocked(qr),
+                    nrows,
+                    ncols,
+                    rank: ncols,
+                    effective_tol: rel * max_diag,
+                });
             }
         }
 
-        Ok(Self {
-            inner,
-            nrows,
-            ncols,
-            rank,
-            effective_tol,
-        })
+        Ok(Self::factor_pivoted_inner(a, rel))
     }
 
     /// Number of rows $m$ of the factored matrix.
@@ -164,13 +237,19 @@ impl ColPivQrSolver {
     /// at pivoted position `j`.
     #[must_use]
     pub fn pivot_order(&self) -> Vec<usize> {
-        self.inner.P().arrays().0.to_vec()
+        match &self.inner {
+            QrFactorInner::Blocked(_) => (0..self.ncols).collect(),
+            QrFactorInner::Pivoted(qr) => qr.P().arrays().0.to_vec(),
+        }
     }
 
     /// Indices of the `rank()` linearly independent original columns selected by pivoting.
     #[must_use]
     pub fn independent_columns(&self) -> Vec<usize> {
-        self.inner.P().arrays().0[..self.rank].to_vec()
+        match &self.inner {
+            QrFactorInner::Blocked(_) => (0..self.rank).collect(),
+            QrFactorInner::Pivoted(qr) => qr.P().arrays().0[..self.rank].to_vec(),
+        }
     }
 
     /// Solve the least-squares problem $\min_x \|A x - b\|_2$ for a single RHS column.
@@ -212,31 +291,39 @@ impl ColPivQrSolver {
 
         let mut qtb = b.to_owned();
         let par = faer::get_global_parallelism();
-        let block_size = self.inner.Q_coeff().nrows();
+        let q_basis = self.inner.q_basis();
+        let q_coeff = self.inner.q_coeff();
+        let block_size = q_coeff.nrows();
         let mut mem = MemBuffer::new(
             apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
                 self.nrows, block_size, nrhs,
             ),
         );
         apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
-            self.inner.Q_basis(),
-            self.inner.Q_coeff(),
+            q_basis,
+            q_coeff,
             Conj::No,
             qtb.as_mut(),
             par,
             MemStack::new(&mut mem),
         );
 
-        let r11 = self.inner.thin_R().get(..r, ..r);
+        let r11 = self.inner.thin_r().get(..r, ..r);
         solve_upper_triangular_in_place(r11, qtb.as_mut().subrows_mut(0, r), par);
 
-        let fwd = self.inner.P().arrays().0;
-        let mut out = Mat::<f64>::zeros(p, nrhs);
-        for col in 0..nrhs {
-            for (j, &orig_idx) in fwd[..r].iter().enumerate() {
-                out[(orig_idx, col)] = qtb[(j, col)];
+        let out = match &self.inner {
+            QrFactorInner::Blocked(_) => qtb.as_ref().get(..p, ..).to_owned(),
+            QrFactorInner::Pivoted(qr) => {
+                let fwd = qr.P().arrays().0;
+                let mut unpiv = Mat::<f64>::zeros(p, nrhs);
+                for col in 0..nrhs {
+                    for (j, &orig_idx) in fwd[..r].iter().enumerate() {
+                        unpiv[(orig_idx, col)] = qtb[(j, col)];
+                    }
+                }
+                unpiv
             }
-        }
+        };
         if !out.as_ref().is_all_finite() {
             return Err(SoError::NumericalInstability(
                 "ColPivQrSolver::solve_ls_mat produced non-finite solution".to_owned(),
@@ -259,13 +346,12 @@ impl ColPivQrSolver {
     pub fn xtx_pinv(&self) -> SoResult<Mat<f64>> {
         let p = self.ncols;
         let r = self.rank;
-        let mut out = Mat::<f64>::zeros(p, p);
         if r == 0 {
-            return Ok(out);
+            return Ok(Mat::<f64>::zeros(p, p));
         }
 
         let par = faer::get_global_parallelism();
-        let r11 = self.inner.thin_R().get(..r, ..r);
+        let r11 = self.inner.thin_r().get(..r, ..r);
         let mut r11_inv = Mat::<f64>::identity(r, r);
         solve_upper_triangular_in_place(r11, r11_inv.as_mut(), par);
 
@@ -279,16 +365,26 @@ impl ColPivQrSolver {
             par,
         );
 
-        let fwd = self.inner.P().arrays().0;
-        for (j, &orig_j) in fwd[..r].iter().enumerate() {
-            out[(orig_j, orig_j)] = gram_inv_piv[(j, j)];
-            for (offset, &orig_i) in fwd[(j + 1)..r].iter().enumerate() {
-                let i = j + 1 + offset;
-                let avg = 0.5 * (gram_inv_piv[(i, j)] + gram_inv_piv[(j, i)]);
-                out[(orig_i, orig_j)] = avg;
-                out[(orig_j, orig_i)] = avg;
+        let out = match &self.inner {
+            QrFactorInner::Blocked(_) => {
+                symmetrize_in_place(&mut gram_inv_piv);
+                gram_inv_piv
             }
-        }
+            QrFactorInner::Pivoted(qr) => {
+                let mut unpiv = Mat::<f64>::zeros(p, p);
+                let fwd = qr.P().arrays().0;
+                for (j, &orig_j) in fwd[..r].iter().enumerate() {
+                    unpiv[(orig_j, orig_j)] = gram_inv_piv[(j, j)];
+                    for (offset, &orig_i) in fwd[(j + 1)..r].iter().enumerate() {
+                        let i = j + 1 + offset;
+                        let avg = 0.5 * (gram_inv_piv[(i, j)] + gram_inv_piv[(j, i)]);
+                        unpiv[(orig_i, orig_j)] = avg;
+                        unpiv[(orig_j, orig_i)] = avg;
+                    }
+                }
+                unpiv
+            }
+        };
 
         if !out.as_ref().is_all_finite() {
             return Err(SoError::NumericalInstability(
@@ -299,7 +395,7 @@ impl ColPivQrSolver {
     }
 
     /// Compute the leverage diagonal $h_{ii} = \|Q_{i, 0..r}\|_2^2$ directly from the first
-    /// $r$ columns of thin $Q$ in $O(m r)$ time without forming the $m \times m$ hat matrix.
+    /// $r$ columns of thin $Q$ in $O(m r^2)$ BLAS-3 time without forming the $m \times m$ hat matrix.
     #[must_use]
     pub fn hat_diag(&self) -> Vec<f64> {
         let mut h = vec![0.0_f64; self.nrows];
@@ -309,8 +405,8 @@ impl ColPivQrSolver {
 
         let mut q_r = Mat::<f64>::identity(self.nrows, self.rank);
         let par = faer::get_global_parallelism();
-        let q_basis = self.inner.Q_basis().get(.., ..self.rank);
-        let q_coeff = self.inner.Q_coeff().get(.., ..self.rank);
+        let q_basis = self.inner.q_basis().get(.., ..self.rank);
+        let q_coeff = self.inner.q_coeff().get(.., ..self.rank);
         let block_size = q_coeff.nrows();
         let mut mem = MemBuffer::new(
             apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(
@@ -1136,6 +1232,74 @@ mod tests {
         for (i, &hi) in h_diag.iter().enumerate() {
             assert!((hi - hat_full[(i, i)]).abs() < 1e-13);
         }
+    }
+
+    #[test]
+    fn col_piv_qr_blocked_fast_path_matches_pivoted_to_1e_13() {
+        let m = 200;
+        let p = 12;
+        let x = Mat::from_fn(m, p, |i, j| {
+            if j == 0 {
+                1.0
+            } else {
+                let t = (i as f64 + 1.0) * 0.07;
+                let k = j as f64;
+                (t * k).sin() + 0.5 * (t * (k + 0.5)).cos()
+            }
+        });
+        let y = Col::from_fn(m, |i| {
+            let mut acc = 1.5;
+            for j in 1..p {
+                acc += ((j as f64) * 0.25 - 1.0) * x[(i, j)];
+            }
+            acc + 0.1 * ((i as f64) * 0.31).sin()
+        });
+        let b_mat = Mat::from_fn(m, 3, |i, c| {
+            y[i] * (1.0 + 0.2 * (c as f64)) + ((i + c) as f64 * 0.13).cos()
+        });
+
+        let fast = ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+        assert!(matches!(fast.inner, QrFactorInner::Blocked(_)));
+        assert_eq!(fast.rank(), p);
+        assert!(fast.is_full_rank());
+        assert_eq!(fast.pivot_order(), (0..p).collect::<Vec<_>>());
+        assert_eq!(fast.independent_columns(), (0..p).collect::<Vec<_>>());
+
+        let piv = ColPivQrSolver::factor_pivoted_inner(x.as_ref(), (m as f64) * f64::EPSILON);
+        assert!(matches!(piv.inner, QrFactorInner::Pivoted(_)));
+
+        let beta_fast = fast.solve_ls(y.as_ref()).unwrap();
+        let beta_piv = piv.solve_ls(y.as_ref()).unwrap();
+        for j in 0..p {
+            assert!(
+                (beta_fast[j] - beta_piv[j]).abs() < 1e-13,
+                "solve_ls diff at {j}: {} vs {}",
+                beta_fast[j],
+                beta_piv[j]
+            );
+        }
+
+        let mat_fast = fast.solve_ls_mat(b_mat.as_ref()).unwrap();
+        let mat_piv = piv.solve_ls_mat(b_mat.as_ref()).unwrap();
+        assert!(frobenius_norm((&mat_fast - &mat_piv).as_ref()) < 1e-13);
+
+        let pinv_fast = fast.xtx_pinv().unwrap();
+        let pinv_piv = piv.xtx_pinv().unwrap();
+        assert!(frobenius_norm((&pinv_fast - &pinv_piv).as_ref()) < 1e-13);
+
+        let h_fast = fast.hat_diag();
+        let h_piv = piv.hat_diag();
+        for (i, (&hf, &hp)) in h_fast.iter().zip(h_piv.iter()).enumerate() {
+            assert!(
+                (hf - hp).abs() < 1e-13,
+                "hat_diag diff at {i}: {hf} vs {hp}"
+            );
+        }
+
+        // Verify ill-conditioned Hilbert H_8 automatically falls back to Pivoted.
+        let h8 = hilbert(8);
+        let h8_qr = ColPivQrSolver::factor(h8.as_ref(), None).unwrap();
+        assert!(matches!(h8_qr.inner, QrFactorInner::Pivoted(_)));
     }
 
     #[test]

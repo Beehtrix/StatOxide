@@ -3,7 +3,7 @@
 //! Contains zero statistical algorithms: only audited Arrow C Data/Stream PyCapsule
 //! ingestion (`arrow_bridge`), zero-copy NumPy <-> `faer` marshaling (`numpy_bridge`),
 //! GIL release around native Rust compute, and submodule registrations for
-//! `special`, `dist`, `linalg`, `formula`, and `optim`.
+//! `special`, `dist`, `linalg`, `formula`, `optim`, `stats`, and `reg`.
 
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -26,12 +26,14 @@ mod formula;
 mod linalg;
 mod numpy_bridge;
 mod optim;
+mod reg;
 mod special;
+mod stats;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use so_core::{ColumnView, SoError};
+use so_core::{ColumnView, ConfInt, HypothesisTest, SoError};
 
 pyo3::create_exception!(
     statoxide,
@@ -43,6 +45,35 @@ pyo3::create_exception!(
 /// Convert a native [`SoError`] into a Python [`StatOxideError`].
 pub(crate) fn so_err_to_py(err: SoError) -> PyErr {
     StatOxideError::new_err(err.to_string())
+}
+
+/// Convert a [`ConfInt`] into a Python dict `{lower, upper, level}`.
+pub(crate) fn conf_int_to_dict<'py>(py: Python<'py>, ci: ConfInt) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("lower", ci.lower)?;
+    out.set_item("upper", ci.upper)?;
+    out.set_item("level", ci.level)?;
+    Ok(out)
+}
+
+/// Convert a [`HypothesisTest`] into a standardized Python dict.
+pub(crate) fn hypothesis_test_to_dict<'py>(
+    py: Python<'py>,
+    ht: HypothesisTest,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("test_name", ht.test_name)?;
+    out.set_item("statistic", ht.statistic)?;
+    out.set_item("p_value", ht.p_value)?;
+    out.set_item("df", ht.df)?;
+    out.set_item("alternative", ht.alternative.to_string())?;
+    out.set_item("estimate", ht.estimate)?;
+    out.set_item("null_value", ht.null_value)?;
+    match ht.conf_int {
+        Some(ci) => out.set_item("conf_int", conf_int_to_dict(py, ci)?)?,
+        None => out.set_item("conf_int", py.None())?,
+    }
+    Ok(out)
 }
 
 /// Return the StatOxide native core version string.
@@ -103,5 +134,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     linalg::register(py, m)?;
     formula::register(py, m)?;
     optim::register(py, m)?;
+    stats::register(py, m)?;
+    reg::register(py, m)?;
     Ok(())
 }

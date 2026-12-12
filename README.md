@@ -15,9 +15,9 @@
 ---
 
 > [!NOTE]
-> **Wave 1 — Complete Numerical & Statistical Kernel (`0.3.0-alpha.1`):** StatOxide is undergoing a first-principles architectural reboot with a permanent zero-legacy policy. Legacy `v0.2` is preserved on git tag `archive/v0.2-final`.
+> **Wave 1 Kernel & Wave 2 Core Statistics/Regression (`0.3.0-alpha.1`):** StatOxide is undergoing a first-principles architectural reboot with a permanent zero-legacy policy. Legacy `v0.2` is preserved on git tag `archive/v0.2-final`.
 >
-> **Wave 1** ships the complete **Tier 1 Kernel** (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`), the **`statoxide`** pure-Rust kernel facade, and **`so-py`** zero-copy NumPy & Arrow PyCapsule bindings. Higher-level **Tier 2 Modeling Domains** roll out vertically across **Waves 2–5** (see the [Capability Matrix](#capability-matrix--roadmap) below).
+> **`0.3.0-alpha.1`** ships the complete **Tier 1 Kernel** (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`), the first two **Tier 2 Modeling Domains** in **Wave 2** (`so-stats`, `so-reg`), the **`statoxide`** pure-Rust umbrella facade, and **`so-py`** zero-copy NumPy & Arrow PyCapsule Python bindings validated against live SciPy, statsmodels, and R oracles. Remaining **Wave 2** econometrics/time-series crates (`so-panel`, `so-tsa`) and **Waves 3–5** domains roll out vertically (see the [Capability Matrix](#capability-matrix--roadmap) below).
 
 ---
 
@@ -74,10 +74,10 @@ StatOxide ships in **vertical closed-loop waves (W0 → W5)**: each wave deliver
 
 ### Tier 2 — Modeling Domains (`domain`)
 
-| Crate | Planned Scope | Reference Oracles | Target Wave | Current Status |
+| Crate | Scope | Reference Oracles | Target Wave | Current Status |
 | :--- | :--- | :--- | :---: | :--- |
-| `so-stats` | Descriptive/robust stats, parametric & nonparametric tests, ANOVA, A/B testing (CUPED, mSPRT), multiple testing, resampling, Conformal Prediction | `scipy.stats`, R `stats`, NIST StRD | W2 | Planned (Wave 2) |
-| `so-reg` | OLS/WLS/GLS, GLM/GEE, Discrete Choice, Robust, QuantReg, MixedLM/GLMM, Penalized + Debiased Lasso, Nonparam/GAM, unified HC/HAC/Cluster SEs | `statsmodels`, NIST StRD, R `sandwich`/`lmtest`/`MASS`/`nlme`/`mgcv`, Stata | W2 | Planned (Wave 2) |
+| `so-stats` | Descriptive/robust stats (Hyndman–Fan R1–R9 quantiles, $S_n$/$Q_n$, Huber), correlation/dCor/HSIC, parametric/normality/GoF/ANOVA & Tukey/Games–Howell, exact nonparametric/contingency tests, 9 multiple-testing + Romano–Wolf, FFT-KDE (Sheather–Jones), deterministic BCa bootstrap/permutation, A/B testing (CUPED/Lin CUPAC, ratio Delta, mSPRT, Lan–DeMets), Conformal Prediction (Split/CQR/Jackknife+/APS) | `scipy.stats`, `statsmodels`, R `stats`, NIST StRD | W2 | **Shipped (Wave 2)** |
+| `so-reg` | `ColPivQR` OLS/WLS/GLS/GLSAR/RLS/Rolling/Recursive LS, unified HC0–HC4/HAC/CGM multi-way cluster/CR2/Wild Cluster Bootstrap SEs, diagnostics, GLM (9 families, AME/MEM) & GEE (QIC), Discrete/Count/Tobit/Heckman MLE, RLM/MM & IPM QuantReg, `lme4`-profiled MixedLM & AGQ GLMM, Ridge GCV/ElasticNet CV/Debiased Lasso, LOWESS/KernelReg/Reinsch $O(n)$ Splines/P-Spline GAM | `statsmodels`, NIST StRD, R `stats`/`sandwich`/`lmtest`/`MASS`/`lme4`/`mgcv`, `scikit-learn` | W2 | **Shipped (Wave 2)** |
 | `so-panel` | HDFE (`fixest`-grade), FE/RE/FD, 2SLS/LIML/GMM/CUE, Fama-MacBeth, SUR, Staggered DiD (CS/SA/BJS), Synthetic Control/SDID, Sharp/Fuzzy RDD, Event Study | `linearmodels`, R `fixest`/`did`/`rdrobust`, Stata | W2 | Planned (Wave 2) |
 | `so-tsa` | ARIMA/SARIMAX/Auto-ARIMA, Kalman State-Space, ETS/UCM/DFM/Markov-Switching, VAR/SVAR/VECM/Johansen/Local Projections, STL/MSTL/HP, Unit Root, GARCH family/MIDAS/DCC, Realized Vol, MCS | `statsmodels.tsa`, `arch`, R `rugarch` | W2 | Planned (Wave 2) |
 | `so-survival` | Kaplan-Meier, Nelson-Aalen, Log-Rank, Cox PH (ties/strata/time-varying/penalized), Parametric AFT, Fine-Gray competing risks | `lifelines`, R `survival`, Stata | W3 | Planned (Wave 3) |
@@ -90,14 +90,14 @@ StatOxide ships in **vertical closed-loop waves (W0 → W5)**: each wave deliver
 
 | Crate | Scope | Target Wave | Current Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo feature flags exposing all 7 Wave 1 kernel crates | W1–W5 | **Active (Wave 1 Kernel)** |
-| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing Wave 1 kernel bindings with zero-copy NumPy + Arrow PyCapsule interop | W1–W5 | **Active (Wave 1 Kernel)** |
+| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo feature flags exposing all 7 Wave 1 kernel crates plus Wave 2 `so-stats` and `so-reg` | W1–W5 | **Active (Wave 1 + Wave 2)** |
+| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing Wave 1 kernel and Wave 2 stats/regression bindings with zero-copy NumPy + Arrow PyCapsule interop | W1–W5 | **Active (Wave 1 + Wave 2)** |
 
 ---
 
-## Wave 1 Quickstart (Build & Verification Setup)
+## Quickstart (Build & Verification Setup)
 
-> **Wave 1 (`0.3.0-alpha.1`)** ships the complete 7-crate Rust numerical/statistical kernel alongside the `statoxide` kernel facade and `so-py` zero-copy NumPy & Arrow PyCapsule bindings. Higher-level statistical modeling domains (`so-stats`, `so-reg`, `so-panel`, `so-tsa`, and beyond) arrive across **Waves 2–5**.
+> **`0.3.0-alpha.1`** ships the complete 7-crate Rust numerical/statistical kernel (**Wave 1**) and core statistics & regression domains (`so-stats`, `so-reg`, **Wave 2**) alongside the `statoxide` Rust umbrella crate, `so-py` zero-copy NumPy & Arrow PyCapsule Python bindings, and live SciPy/statsmodels/R oracle verification. Remaining econometrics/time-series domains (`so-panel`, `so-tsa`) and **Waves 3–5** domains are planned next.
 
 ### Prerequisites
 
@@ -116,10 +116,11 @@ make sync
 # Verify formatting, Clippy + Ruff lints, supply-chain policy, architecture rules, and compile
 make check
 
-# Run Rust tests, build the `so-py` abi3-py311 facade, and run Python smoke tests
+# Run Rust tests, build the `so-py` abi3-py311 facade, and run Python unit & oracle suites
 make test-rust
 make build-dev
 make test-py
+make oracle
 ```
 
 All `Makefile` targets default to `CARGO_BUILD_JOBS=4`. See [Makefile](Makefile) for the full target list (`make policy`, `make deny`, `make oracle`, `make bench`) and [AGENTS.md](AGENTS.md) for engineering workflows and build resource limits.

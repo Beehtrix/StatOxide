@@ -19,7 +19,7 @@ Every design note follows five core sections:
 ## Algorithm Design Note Registry
 
 > [!NOTE]
-> All 6 **Tier 1 Kernel (`kernel/`)** algorithm design notes are authored and implemented in **Wave 1**. **Tier 2 Modeling Domain (`domain/`)** design notes remain planned ahead of **Waves 2–5**; planned paths use inline code formatting until authored.
+> All 6 **Tier 1 Kernel (`kernel/`)** algorithm design notes (**Wave 1**) and the first 2 **Tier 2 Modeling Domain (`domain/`)** algorithm design notes (`so-stats` and `so-reg`, **Wave 2**) are authored and implemented. The remaining **Tier 2 Modeling Domain (`domain/`)** notes (remaining Wave 2 and **Waves 3–5**) remain planned; planned paths use inline code formatting until authored.
 
 ### Kernel (`kernel/`) — Implemented (Wave 1)
 
@@ -32,11 +32,12 @@ Every design note follows five core sections:
 | Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts & QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Implemented (Wave 1)** |
 | Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors & Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Implemented (Wave 1)** |
 
-### Modeling Domains (`domain/`) — Planned (Waves 2–5)
+### Modeling Domains (`domain/`) — Wave 2 Active, Waves 3–5 Planned
 
-| Topic | Crates | Planned Path | Target Wave | Status |
+| Topic | Crates | Design Note | Target Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
-| Sandwich/Cluster Covariance Contractions, Penalized Inference, Debiased Lasso, MixedLM REML/Laplace & GAM Smoothing | `so-stats`, `so-reg` | `domain/penalized-mixed-and-gam.md` | W2 | Planned |
+| Statistical Tests, FFT-KDE, Deterministic Resampling, Online A/B Experimentation & Conformal Prediction | `so-stats` | [domain/stats-and-experiments.md](domain/stats-and-experiments.md) | W2 | **Implemented (Wave 2)** |
+| Regression, Unified Sandwich/Cluster/CR2 & Wild Bootstrap Inference, Mixed-Effects, Debiased Lasso & Smoothing Splines/GAM | `so-reg` | [domain/regression-and-inference.md](domain/regression-and-inference.md) | W2 | **Implemented (Wave 2)** |
 | Panel IV/GMM/CUE, PPMLHDFE & Clustered Inference | `so-panel` | `domain/panel-iv-gmm-and-ppmlhdfe.md` | W2 | Planned |
 | Modern Quasi-Experiments: Staggered DiD (CS/SA/BJS), SDID & MSE-Optimal RDD | `so-panel` | `domain/quasi-experiments-did-sdid-rdd.md` | W2 | Planned |
 | Diffuse Kalman Filtering/Smoothing, State-Space MLE, VAR/SVAR & GARCH/MIDAS/DCC | `so-tsa` | `domain/state-space-and-volatility.md` | W2 | Planned |

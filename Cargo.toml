@@ -30,6 +30,8 @@ so-autodiff = { path = "crates/so-autodiff", version = "0.3.0-alpha.1" }
 so-optim = { path = "crates/so-optim", version = "0.3.0-alpha.1" }
 so-dist = { path = "crates/so-dist", version = "0.3.0-alpha.1" }
 so-formula = { path = "crates/so-formula", version = "0.3.0-alpha.1" }
+so-stats = { path = "crates/so-stats", version = "0.3.0-alpha.1" }
+so-reg = { path = "crates/so-reg", version = "0.3.0-alpha.1" }
 
 # Core / error / serialization / collections / RNG / parallelism
 thiserror = "2.0"

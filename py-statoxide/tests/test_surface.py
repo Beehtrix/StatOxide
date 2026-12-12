@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PY_ROOT = REPO_ROOT / "py-statoxide"
 SO_PY_SRC = REPO_ROOT / "crates" / "so-py" / "src"
 
-EXPECTED_SUBMODULES = ("special", "dist", "linalg", "formula", "optim")
+EXPECTED_SUBMODULES = ("special", "dist", "linalg", "formula", "optim", "stats", "reg")
 
 
 def _registered_pyclasses(path: Path) -> set[str]:
@@ -367,3 +367,54 @@ def test_linalg_formula_and_optim_submodules() -> None:
     # Native kernel errors raise StatOxideError
     with pytest.raises(so.StatOxideError):
         so.linalg.cholesky_logdet(np.array([[1.0, 2.0], [2.0, 1.0]]))
+
+
+def test_stats_and_reg_submodules_smoke() -> None:
+    rng = np.random.default_rng(2026)
+    x = rng.normal(0.0, 1.0, size=60)
+    y = rng.normal(1.5, 1.0, size=60)
+
+    desc = so.stats.describe(x)
+    assert desc["count"] == 60
+    assert abs(so.stats.quantile(x, 0.5, method="r7") - desc["median"]) < 1e-14
+
+    tt = so.stats.t_test_ind(x, y, equal_var=False)
+    assert tt["p_value"] < 0.05
+    sw = so.stats.shapiro_wilk(x)
+    assert 0.0 < sw["statistic"] <= 1.0
+
+    adj = so.stats.adjust_pvalues([0.001, 0.02, 0.4], alpha=0.05, method="bh")
+    assert adj["rejected"].tolist() == [True, True, False]
+
+    kde = so.stats.kde1d_eval(x, method="fft", bw="silverman", n_grid=128)
+    assert kde["grid"].shape == (128,)
+    assert kde["density"].shape == (128,)
+
+    n = 80
+    x1 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    y_lin = 1.0 + 2.0 * x1 - 1.5 * x2 + rng.normal(0.0, 0.3, size=n)
+    X = np.column_stack([np.ones(n), x1, x2])
+
+    ols = so.reg.fit_ols(X, y_lin, vcov_kind="hc3")
+    assert np.allclose(ols["coefficients"], [1.0, 2.0, -1.5], atol=0.25)
+    assert ols["vcov"].shape == (3, 3)
+    assert "Linear Regression Results" in ols["summary"]
+
+    ols_f = so.reg.fit_ols_formula("y ~ x1 + x2", {"y": y_lin, "x1": x1, "x2": x2}, vcov_kind="hc1")
+    assert np.allclose(ols_f["coefficients"], ols["coefficients"], atol=1e-12)
+    assert ols_f["col_names"] == ["(Intercept)", "x1", "x2"]
+
+    y_bin = (1.0 / (1.0 + np.exp(-(0.2 + 1.2 * x1 - 0.8 * x2))) > rng.uniform(size=n)).astype(float)
+    glm = so.reg.fit_glm(X, y_bin, family="binomial", link="logit")
+    assert glm["converged"]
+    assert glm["ame"] is not None
+
+    groups = np.arange(n) % 10
+    lmm = so.reg.fit_lmm(X, y_lin, np.ones((n, 1)), groups, reml=True)
+    assert lmm["converged"]
+    assert lmm["n_groups"] == 10
+
+    qr = so.reg.fit_quantreg(X, y_lin, tau=0.5)
+    assert qr["converged"]
+    assert np.allclose(qr["coefficients"], [1.0, 2.0, -1.5], atol=0.35)

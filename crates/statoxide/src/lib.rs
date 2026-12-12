@@ -1,8 +1,9 @@
 //! Pure-Rust umbrella facade for the StatOxide statistical computing workspace.
 //!
-//! Re-exports the Wave 1 mathematical & statistical kernel crates under feature-gated
-//! modules (`core`, `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`) along
-//! with a curated [`prelude`] of high-frequency traits and types.
+//! Re-exports the Wave 1 mathematical & statistical kernel crates (`core`, `special`,
+//! `linalg`, `autodiff`, `optim`, `dist`, `formula`) and Wave 2 core modeling domain
+//! crates (`stats`, `reg`) under feature-gated modules along with a curated [`prelude`]
+//! of high-frequency traits, models, and tests.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -40,7 +41,13 @@ pub use so_dist as dist;
 #[cfg(feature = "formula")]
 pub use so_formula as formula;
 
-/// Curated prelude re-exporting high-frequency StatOxide kernel traits and types.
+#[cfg(feature = "stats")]
+pub use so_stats as stats;
+
+#[cfg(feature = "reg")]
+pub use so_reg as reg;
+
+/// Curated prelude re-exporting high-frequency StatOxide kernel and domain types.
 pub mod prelude {
     pub use so_core::{
         Alternative, CoefficientRow, ColumnView, ConfInt, FitDiagnostics, HacKernel,
@@ -73,6 +80,32 @@ pub mod prelude {
     pub use so_formula::{
         BSplineBasis, ContrastKind, DesignMatrix, Formula, FormulaEncoding, NaturalSplineBasis,
         PolyState,
+    };
+
+    #[cfg(feature = "stats")]
+    pub use so_stats::{
+        AlphaSpending, BandwidthRule, BootstrapMethod, BootstrapResult, ConformalIntervals,
+        CupedResult, DescribeSummary, Kde1d, KdeNd, KendallVariant, KernelKind, LeveneCenter,
+        MultipleTestingMethod, MultipleTestingResult, PermutationKind, QuantileMethod, TieMethod,
+        WilcoxonZeroMethod, adjust_pvalues, anova_oneway, bootstrap_ci, cqr_intervals,
+        cupac_lin_ab_test, cuped_ab_test, describe, group_sequential_bounds, kendall_tau,
+        kruskal_wallis, mann_whitney_u, msprt_normal, pearson_r, permutation_test, shapiro_wilk,
+        spearman_r, split_conformal_regression, t_test_1samp, t_test_ind, t_test_rel, tukey_hsd,
+        wilcoxon_signed_rank,
+    };
+
+    #[cfg(feature = "reg")]
+    pub use so_reg::{
+        ClusterSpec, DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DiscreteConfig,
+        ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig, GeeFit, GeeModel,
+        GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmFit,
+        GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit, LmmConfig, LmmFit,
+        LmmModel, LogitModel, MmEstimator, MultinomialLogit, NegBinModel, OlsModel, OrderedLink,
+        OrderedModel, ProbitModel, QuantRegConfig, QuantRegFit, QuantRegModel, RidgeCvCriterion,
+        RidgeModel, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, SmoothingSpline,
+        TobitModel, VcovRequest, WildBootstrapConfig, WlsModel, WorkingCorrelation,
+        ZeroInflatedKind, ZeroInflatedModel, compute_cr2_vcov, compute_sandwich_vcov, lowess,
+        theil_sen_1d, wild_cluster_bootstrap,
     };
 }
 
@@ -301,5 +334,154 @@ mod tests {
         assert!(en_res.converged);
         assert!((en_res.intercept - 1.0).abs() < 1e-6);
         assert!((en_res.coef[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn end_to_end_stats_umbrella_tests_experiments_and_conformal() {
+        use crate::prelude::*;
+
+        let mut rng = SoRng::seed(2026);
+        let n = 80usize;
+        let x: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+        let y: Vec<f64> = (0..n).map(|_| 0.8 + rng.standard_normal()).collect();
+
+        let desc = describe(&x).expect("describe");
+        assert_eq!(desc.count, n);
+
+        let sw = shapiro_wilk(&x).expect("shapiro_wilk");
+        assert!(sw.statistic > 0.9 && sw.p_value > 0.01);
+
+        let tt = t_test_ind(&x, &y, false, Alternative::TwoSided).expect("t_test_ind");
+        assert!(tt.p_value < 0.01);
+
+        let mw = mann_whitney_u(&x, &y, Alternative::TwoSided, true).expect("mann_whitney_u");
+        assert!(mw.p_value < 0.01);
+
+        let adj = adjust_pvalues(
+            &[0.001, 0.02, 0.04, 0.5],
+            0.05,
+            MultipleTestingMethod::BenjaminiHochberg,
+        )
+        .expect("adjust_pvalues");
+        assert_eq!(adj.rejected, vec![true, true, false, false]);
+
+        let x_ctrl: Vec<f64> = (0..60).map(|_| rng.standard_normal()).collect();
+        let y_ctrl: Vec<f64> = x_ctrl
+            .iter()
+            .map(|&xi| 2.0 * xi + 0.3 * rng.standard_normal())
+            .collect();
+        let x_trt: Vec<f64> = (0..60).map(|_| rng.standard_normal()).collect();
+        let y_trt: Vec<f64> = x_trt
+            .iter()
+            .map(|&xi| 0.5 + 2.0 * xi + 0.3 * rng.standard_normal())
+            .collect();
+        let cuped = cuped_ab_test(&y_ctrl, &x_ctrl, &y_trt, &x_trt, 0.05).expect("cuped_ab_test");
+        assert!(cuped.variance_reduction_pct > 80.0);
+        assert!((cuped.ate - 0.5).abs() < 0.25);
+
+        let sc = split_conformal_regression(
+            &[1.0, 2.0, 3.0, 4.0, 5.0],
+            &[1.1, 1.9, 3.2, 3.8, 5.1],
+            &[2.5, 4.5],
+            0.2,
+        )
+        .expect("split_conformal");
+        assert_eq!(sc.len(), 2);
+        assert!(sc.mean_width() > 0.0);
+    }
+
+    #[cfg(all(feature = "reg", feature = "linalg", feature = "optim"))]
+    #[test]
+    fn end_to_end_reg_umbrella_ols_glm_quantreg_lmm_and_elastic_net() {
+        use crate::prelude::*;
+
+        // 1. Formula OLS + HC3 vcov
+        let mut rng = SoRng::seed(12345);
+        let n = 60usize;
+        let x1: Vec<f64> = (0..n).map(|i| (i as f64) * 0.1 - 3.0).collect();
+        let x2: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+        let y: Vec<f64> = x1
+            .iter()
+            .zip(x2.iter())
+            .map(|(&a, &b)| 1.5 + 2.0 * a - 0.7 * b + 0.2 * rng.standard_normal())
+            .collect();
+        let tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(y.clone())),
+            ("x1", OwnedColumn::F64(x1.clone())),
+            ("x2", OwnedColumn::F64(x2.clone())),
+        ])
+        .expect("table");
+
+        let ols = OlsModel::fit_formula("y ~ x1 + x2", &tbl.as_view(), MissingPolicy::Raise)
+            .expect("ols formula");
+        assert!((ols.coefficients[0] - 1.5).abs() < 0.2);
+        assert!((ols.coefficients[1] - 2.0).abs() < 0.1);
+        assert!((ols.coefficients[2] + 0.7).abs() < 0.1);
+        assert!(!ols.summary().to_markdown().is_empty());
+
+        let x_mat = Mat::from_fn(n, 3, |i, j| match j {
+            0 => 1.0,
+            1 => x1[i],
+            _ => x2[i],
+        });
+        let ols_hc3 = ols
+            .with_vcov(
+                x_mat.as_ref(),
+                &VcovRequest::new(VcovKind::HC3, ols.df_resid),
+            )
+            .expect("hc3");
+        assert!(ols_hc3.std_errors.iter().all(|&s| s.is_finite() && s > 0.0));
+
+        // 2. Poisson GLM + AME
+        let y_pois: Vec<f64> = x1
+            .iter()
+            .map(|&a| (0.5 + 0.3 * a).exp().round().max(0.0))
+            .collect();
+        let glm = GlmModel::fit(
+            x_mat.as_ref(),
+            &y_pois,
+            &GlmConfig::new(GlmFamily::Poisson),
+            None,
+        )
+        .expect("glm poisson");
+        assert!(glm.converged);
+        let ame = glm.average_marginal_effects(x_mat.as_ref()).expect("ame");
+        assert_eq!(ame.effects.len(), 3);
+
+        // 3. Quantile regression
+        let qr = QuantRegModel::fit(x_mat.as_ref(), &y, 0.5, &QuantRegConfig::default(), None)
+            .expect("quantreg");
+        assert!(qr.converged);
+        assert!((qr.coefficients[1] - 2.0).abs() < 0.2);
+
+        // 4. Random-intercept LMM (REML)
+        let n_groups = 12usize;
+        let groups: Vec<usize> = (0..n).map(|i| i % n_groups).collect();
+        let z_mat = Mat::from_fn(n, 1, |_, _| 1.0);
+        let lmm = LmmModel::fit(
+            x_mat.as_ref(),
+            &y,
+            z_mat.as_ref(),
+            &groups,
+            &LmmConfig::default(),
+            None,
+        )
+        .expect("lmm");
+        assert!(lmm.converged);
+        assert_eq!(lmm.n_groups, n_groups);
+
+        // 5. ElasticNet CV
+        let x_feat = Mat::from_fn(n, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+        let en = ElasticNetModel::fit_cv(
+            x_feat.as_ref(),
+            &y,
+            None,
+            5,
+            42,
+            &CoordinateDescentConfig::default(),
+        )
+        .expect("en cv");
+        assert!(en.lambda_min >= 0.0);
     }
 }

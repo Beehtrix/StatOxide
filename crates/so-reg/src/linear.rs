@@ -14,7 +14,7 @@ use so_core::{
 use so_dist::{ContinuousDist, FisherF};
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx,
     validate_finite_mat,
 };
 
@@ -247,32 +247,18 @@ impl LinearFit {
     }
 }
 
-/// Compute Variance Inflation Factors (VIF) for every column of `x`.
-fn compute_vif(x: MatRef<'_, f64>) -> Vec<f64> {
+/// Exact per-column QR fallback for rank-deficient / collinear design matrices so that
+/// every column participating in a linear dependence receives `f64::INFINITY` while
+/// orthogonal independent columns retain exact finite VIFs.
+fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> Vec<f64> {
     let n = x.nrows();
     let p = x.ncols();
-    if p <= 1 {
-        return vec![1.0; p];
-    }
-
     let mut vifs = Vec::with_capacity(p);
-    for target in 0..p {
-        // Constant column gets VIF = 1.0 by convention.
-        let mut mean_t = 0.0_f64;
-        for i in 0..n {
-            mean_t += x[(i, target)];
-        }
-        mean_t /= n as f64;
-        let mut tss_t = 0.0_f64;
-        for i in 0..n {
-            let d = x[(i, target)] - mean_t;
-            tss_t += d * d;
-        }
+    for (target, &tss_t) in tss.iter().enumerate() {
         if tss_t <= 1e-24 {
             vifs.push(1.0);
             continue;
         }
-
         let x_other = Mat::from_fn(n, p - 1, |i, j| {
             let src = if j < target { j } else { j + 1 };
             x[(i, src)]
@@ -306,12 +292,137 @@ fn compute_vif(x: MatRef<'_, f64>) -> Vec<f64> {
     vifs
 }
 
+/// Convert a raw `TSS_j / RSS_j` ratio into a sanitized VIF value matching `1 / (1 - R_j^2)`.
+#[inline]
+fn finalize_vif_ratio(ratio: f64) -> f64 {
+    if !ratio.is_finite() || ratio >= 1e15 {
+        f64::INFINITY
+    } else {
+        ratio.max(1.0)
+    }
+}
+
+/// Compute Variance Inflation Factors (VIF) for every column of `x`.
+///
+/// - **Fast $O(n p)$ path (full-rank OLS):** When `xtx_inv_full_rank` is supplied
+///   ($(X^\top X)^{-1}$ already obtained from $R^{-1} R^{-\top}$), the exact
+///   Schur-complement identity gives $\operatorname{RSS}(x_j \sim X_{-j}) = 1 / (X^\top X)^{-1}_{jj}$,
+///   so $\operatorname{VIF}_j = S_{jj} \cdot (X^\top X)^{-1}_{jj}$ for every non-constant column
+///   with zero extra matrix factorizations.
+/// - **Fast $O(n p^2 + p^3)$ Gram/Correlation path (WLS/GLS/GLSAR):** Computes a single
+///   scale-invariant Gram matrix (`gram_xtx`) plus one $p \times p$ Cholesky inverse.
+/// - **Collinear fallback:** Falls back to exact per-column `ColPivQrSolver` when the
+///   predictor matrix is rank-deficient.
+fn compute_vif(
+    x: MatRef<'_, f64>,
+    xtx_inv_full_rank: Option<MatRef<'_, f64>>,
+    has_intercept: bool,
+) -> Vec<f64> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if p <= 1 {
+        return vec![1.0; p];
+    }
+
+    // Single cache-friendly column-major pass for column means and centered sum-of-squares S_jj.
+    let nf = n as f64;
+    let mut means = vec![0.0_f64; p];
+    let mut tss = vec![0.0_f64; p];
+    for (j, (mean_slot, tss_slot)) in means.iter_mut().zip(tss.iter_mut()).enumerate() {
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            s += x[(i, j)];
+        }
+        let m = s / nf;
+        *mean_slot = m;
+        let mut ss = 0.0_f64;
+        for i in 0..n {
+            let d = x[(i, j)] - m;
+            ss += d * d;
+        }
+        *tss_slot = ss;
+    }
+
+    // Path 1: O(n p) exact Schur-complement reuse of QR-derived (X^T X)^{-1}.
+    if let Some(xtx_inv) = xtx_inv_full_rank {
+        let mut vifs = Vec::with_capacity(p);
+        for (j, &tss_j) in tss.iter().enumerate() {
+            if tss_j <= 1e-24 {
+                vifs.push(1.0);
+            } else {
+                vifs.push(finalize_vif_ratio(tss_j * xtx_inv[(j, j)]));
+            }
+        }
+        return vifs;
+    }
+
+    // Path 2: O(n p^2 + p^3) single scale-invariant Gram matrix + Cholesky inverse.
+    if has_intercept {
+        let nonconst: Vec<usize> = (0..p).filter(|&j| tss[j] > 1e-24).collect();
+        let q = nonconst.len();
+        if q <= 1 {
+            return vec![1.0; p];
+        }
+        let inv_sds: Vec<f64> = nonconst.iter().map(|&j| 1.0 / tss[j].sqrt()).collect();
+        let z_std = Mat::from_fn(n, q, |i, c| {
+            let j = nonconst[c];
+            (x[(i, j)] - means[j]) * inv_sds[c]
+        });
+        let r_xx = gram_xtx(z_std.as_ref());
+        if let Ok(chol) = CholeskySolver::factor(r_xx.as_ref()) {
+            let r_inv = chol.inverse();
+            let mut vifs = vec![1.0; p];
+            for (c, &j) in nonconst.iter().enumerate() {
+                vifs[j] = finalize_vif_ratio(r_inv[(c, c)]);
+            }
+            return vifs;
+        }
+    } else {
+        let mut col_norms = vec![0.0_f64; p];
+        let mut all_nonzero = true;
+        for (j, slot) in col_norms.iter_mut().enumerate() {
+            let mut s2 = 0.0_f64;
+            for i in 0..n {
+                let v = x[(i, j)];
+                s2 += v * v;
+            }
+            let norm = s2.sqrt();
+            if norm <= 1e-24 {
+                all_nonzero = false;
+                break;
+            }
+            *slot = norm;
+        }
+        if all_nonzero {
+            let x_norm = Mat::from_fn(n, p, |i, j| x[(i, j)] / col_norms[j]);
+            let g_norm = gram_xtx(x_norm.as_ref());
+            if let Ok(chol) = CholeskySolver::factor(g_norm.as_ref()) {
+                let g_inv = chol.inverse();
+                let mut vifs = Vec::with_capacity(p);
+                for (j, (&tss_j, &norm_j)) in tss.iter().zip(col_norms.iter()).enumerate() {
+                    if tss_j <= 1e-24 {
+                        vifs.push(1.0);
+                    } else {
+                        let ratio = tss_j * g_inv[(j, j)] / (norm_j * norm_j);
+                        vifs.push(finalize_vif_ratio(ratio));
+                    }
+                }
+                return vifs;
+            }
+        }
+    }
+
+    // Path 3: Rank-deficient / collinear fallback.
+    compute_vif_collinear_qr(x, &tss)
+}
+
 /// Core diagnostic assembly for OLS / WLS / GLS after solving the whitened QR system.
 struct LinearFitComponents<'a> {
     x_orig: MatRef<'a, f64>,
     y_orig: &'a [f64],
     x_eff: MatRef<'a, f64>,
     y_eff: &'a [f64],
+    is_unweighted: bool,
     col_names: Vec<String>,
     weights: Option<Vec<f64>>,
     log_lik_adjust: f64,
@@ -348,13 +459,19 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
         .map(|(&yi, &fi)| yi - fi)
         .collect();
 
-    let fitted_eff = mat_vec_mul(comp.x_eff, &coefficients);
-    let resid_eff: Vec<f64> = comp
-        .y_eff
-        .iter()
-        .zip(fitted_eff.iter())
-        .map(|(&yi, &fi)| yi - fi)
-        .collect();
+    let resid_eff_storage = if comp.is_unweighted {
+        None
+    } else {
+        let fitted_eff = mat_vec_mul(comp.x_eff, &coefficients);
+        Some(
+            comp.y_eff
+                .iter()
+                .zip(fitted_eff.iter())
+                .map(|(&yi, &fi)| yi - fi)
+                .collect::<Vec<f64>>(),
+        )
+    };
+    let resid_eff: &[f64] = resid_eff_storage.as_deref().unwrap_or(&residuals);
     let rss: f64 = resid_eff.iter().map(|&r| r * r).sum();
 
     let has_intercept = has_constant_column(comp.x_orig);
@@ -458,7 +575,8 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
         dffits.push(stud * (hi / om_h).sqrt());
     }
 
-    let vif = compute_vif(comp.x_orig);
+    let xtx_inv_opt = (comp.is_unweighted && rank == p).then_some(xtx_pinv.as_ref());
+    let vif = compute_vif(comp.x_orig, xtx_inv_opt, has_intercept);
 
     let rss_per_n = (rss / nf).max(1e-300);
     let log_likelihood =
@@ -523,6 +641,7 @@ impl OlsModel {
             y_orig: y,
             x_eff: x,
             y_eff: y,
+            is_unweighted: true,
             col_names: names,
             weights: None,
             log_lik_adjust: 0.0,
@@ -555,6 +674,7 @@ impl OlsModel {
             y_orig: &y,
             x_eff: dm.x.as_ref(),
             y_eff: &y,
+            is_unweighted: true,
             col_names: dm.col_names,
             weights: None,
             log_lik_adjust: 0.0,
@@ -624,6 +744,7 @@ impl WlsModel {
             y_orig: y,
             x_eff: x_w.as_ref(),
             y_eff: &y_w,
+            is_unweighted: false,
             col_names: names,
             weights: Some(weights.to_vec()),
             log_lik_adjust: 0.5 * log_w_sum,
@@ -671,6 +792,7 @@ impl GlsModel {
             y_orig: y,
             x_eff: x_white.as_ref(),
             y_eff: &y_white,
+            is_unweighted: false,
             col_names: names,
             weights: None,
             log_lik_adjust: -0.5 * chol.log_det(),
@@ -780,6 +902,7 @@ impl GlsarModel {
                     y_orig: y,
                     x_eff: x_star.as_ref(),
                     y_eff: &y_star,
+                    is_unweighted: false,
                     col_names: names.clone(),
                     weights: None,
                     log_lik_adjust: 0.5 * (1.0 - r1 * r1).ln(),
@@ -812,6 +935,7 @@ impl GlsarModel {
                     y_orig: y_sub,
                     x_eff: x_star.as_ref(),
                     y_eff: &y_star,
+                    is_unweighted: false,
                     col_names: names.clone(),
                     weights: None,
                     log_lik_adjust: 0.0,

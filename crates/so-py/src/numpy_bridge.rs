@@ -302,3 +302,64 @@ pub(crate) fn mat_to_pyarray2<'py>(
     let flat = mat_to_row_major(m);
     PyArray1::from_vec(py, flat).reshape([nrows, ncols])
 }
+
+/// Extract a 1D `usize` vector from a NumPy integer array or Python sequence of non-negative ints.
+pub(crate) fn extract_usize_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, usize>>() {
+        if let Ok(s) = arr.as_slice() {
+            return Ok(s.to_vec());
+        }
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    let vals = extract_i64_vec(obj)?;
+    vals.into_iter()
+        .map(|v| {
+            usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("expected non-negative integer id, got {v}"))
+            })
+        })
+        .collect()
+}
+
+/// Extract a 1D `bool` vector from a NumPy bool/int array or Python sequence of booleans.
+pub(crate) fn extract_bool_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, bool>>() {
+        if let Ok(s) = arr.as_slice() {
+            return Ok(s.to_vec());
+        }
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    if let Ok(v) = obj.extract::<Vec<bool>>() {
+        return Ok(v);
+    }
+    if let Ok(ints) = extract_i64_vec(obj) {
+        return ints
+            .into_iter()
+            .map(|v| match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(PyValueError::new_err(format!(
+                    "expected boolean or 0/1 indicator, got {other}"
+                ))),
+            })
+            .collect();
+    }
+    Err(PyTypeError::new_err(
+        "expected a 1D boolean NumPy array or sequence of booleans/0-1 indicators",
+    ))
+}
+
+/// Convert an owned `Vec<usize>` into a 1D NumPy `int64` array.
+pub(crate) fn vec_usize_to_pyarray1<'py>(
+    py: Python<'py>,
+    data: Vec<usize>,
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let converted: Vec<i64> = data
+        .into_iter()
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| PyValueError::new_err(format!("integer {v} exceeds i64::MAX")))
+        })
+        .collect::<PyResult<Vec<i64>>>()?;
+    Ok(PyArray1::from_vec(py, converted))
+}
