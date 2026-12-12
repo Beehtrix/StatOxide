@@ -1,0 +1,107 @@
+# Crate Specification: `so-multivar`
+
+> **Tier:** Modeling Domain (`domain`)
+> **Target Wave:** Wave 5A (Multivariate Analysis, Structural Equation Modeling, Copulas & Extreme Value Theory)
+> **Status:** Implemented (Wave 5A)
+
+---
+
+## 1. Scope & Non-Goals
+
+`so-multivar` provides StatOxide's first-principles multivariate statistical modeling, latent-variable Structural Equation Modeling (`lavaan`-compatible), elliptical/Archimedean/vine dependence modeling, and Extreme Value Theory (EVT) engines in 100% pure Rust with `#![forbid(unsafe_code)]` and zero panics in production library code.
+
+### In Scope
+
+1. **Dimension Reduction, Factor Analysis & CCA (`pca`)** —
+   - `Pca`: Exact thin-SVD Principal Component Analysis (centered or standardized to unit sample variance) with deterministic right-singular-vector sign orientation, explained variance/ratio, scores, loadings, `transform`, and `inverse_transform`.
+   - `RandomizedPca`: Halko–Martinsson–Tropp (2011) Algorithm 4.4 randomized SVD with Householder QR re-orthogonalized subspace iterations and deterministic `SoRng` seeding.
+   - `ProbabilisticPca`: Tipping & Bishop (1999) closed-form MLE $(\hat{W}, \hat{\sigma}^2)$, exact marginal Gaussian log-likelihood, AIC, BIC, implied covariance, and posterior latent expectations.
+   - `SparsePca`: Zou–Hastie–Tibshirani (2006) alternating L1-penalized regression backed by `so_optim::solve_elastic_net_cd` and Procrustes orthogonal updates with QR-adjusted explained variance.
+   - `FactorAnalysis`: Exploratory Factor Analysis (EFA) supporting Jöreskog (1967) profiled ML with exact analytical gradient and Heywood-case bounds $[0.005, 1]$, Principal Axis Factoring (PAF), and profiled Minimum Residual (MinRes), paired with `None`, Kaiser-normalized `Varimax`, oblique `Promax` ($\kappa = 4$), and Jennrich (2002) GPA oblique `Oblimin` (Direct Quartimin, $\gamma = 0$), communalities/uniquenesses, Bartlett $\chi^2$ goodness-of-fit test, and `Regression`/`Bartlett` factor scores.
+   - `Cca`: Regularized Canonical Correlation Analysis via Cholesky-whitened SVD with sequential Wilks' $\Lambda$ Rao $F$-tests.
+2. **Structural Equation Modeling (`sem`)** —
+   - `SemModelSpec::parse`: Lavaan-compatible DSL (`=~` measurement loadings, `~` structural regressions, `~~` variances/covariances, `c*var` fixed parameter modifiers, `;`/newline separators, `#` comments) with automatic marker-variable identification (`std_lv = false`) or standardized exogenous latents (`std_lv = true`).
+   - Exact Reticular Action Model (RAM) engine $\Sigma(\theta) = F(I - A)^{-1} S (I - A)^{-\top} F^\top$ supporting arbitrary CFA, path analysis, mediation, and latent-variable SEM.
+   - Four discrepancy estimators (`Ml`, `Gls`, `Uls`, `Dwls`) with exact analytical matrix-calculus gradients optimized by `so_optim::minimize_lbfgs_b`.
+   - `Expected` Fisher Information, `Observed` Hessian Information, and **Satorra–Bentler (1994)** `Robust` scaled $\chi^2$ and sandwich standard errors from raw data.
+   - Full `lavaan`-grade fit indices ($\chi^2$, df, p-value, baseline $\chi^2_0$/$\text{df}_0$, CFI, TLI, RMSEA with exact 90% noncentral $\chi^2$ CI, SRMR, log-likelihood, AIC, BIC), completely standardized estimates (`std_all`), and 1-df Lagrange Multiplier **Modification Indices** (MI & EPC).
+3. **Multivariate Inference, Discriminant Analysis, GMM & High-Dimensional Covariance (`inference`)** —
+   - `hotelling_t2_1samp` and `hotelling_t2_2samp` with exact $F$-distribution p-values.
+   - `manova`: One-way MANOVA solving the symmetric whitened eigenproblem $L_E^{-1} H L_E^{-\top}$ and reporting Pillai's Trace, Wilks' $\Lambda$, Hotelling–Lawley Trace, and Roy's Largest Root with exact/Rao $F$-tests.
+   - `box_m_test` (covariance homogeneity with $\chi^2$ and Box's $F$ approximations), `mardia_normality_test` (multivariate skewness & kurtosis), and `henze_zirkler_test` (affine-invariant characteristic-function MVN test).
+   - `LdaModel` and `QdaModel` with optional isotropic shrinkage regularization, log-space posterior probabilities, and class prediction.
+   - `GaussianMixture`: Multi-start Rayon-parallel $k$-means++ seeded EM over deterministic `SoRng::split_streams` with log-space responsibilities (`logsumexp`), four covariance structures (`Full`, `Tied`, `Diag`, `Spherical`), AIC, BIC, and Integrated Completed Likelihood (ICL).
+   - `ledoit_wolf_cov` (exact $O(n p^2)$ analytical optimal shrinkage), `oas_cov` (Oracle Approximating Shrinkage), and `graphical_lasso` (Friedman–Hastie–Tibshirani block coordinate descent with duality gap).
+4. **Elliptical, Archimedean & Vine Copulas (`copula`)** —
+   - `pseudo_observations`: Column-wise empirical probability integral transform $\operatorname{rank}(x_{ij}) / (n + 1)$.
+   - `BivariateCopula` (`Independence`, `Gaussian`, `StudentT`, `Clayton`, `Gumbel`, `Frank`, `Joe`) with exact `pdf`, `log_pdf`, `cdf`, conditional `h_func` ($\partial C/\partial v$), exact inverse `h_inv`, analytical `kendall_tau`, lower/upper `tail_dependence`, MLE & inversion-of-Kendall-$\tau$ fitting, and exact Rosenblatt sampling.
+   - Arbitrary-dimension `GaussianCopula` and `StudentTCopula` (Kendall-$\tau$ + Demarta–McNeil EM correlation refinement + profile MLE on $\nu$).
+   - `VineCopula`: Unified C-Vine, D-Vine, and Dißmann (2013) sequential MST R-Vine engine with Rayon-parallel AIC/BIC pair-copula selection, canonical natural-order R-Vine matrix storage, exact joint `log_pdf`, and exact Rosenblatt inverse sampling.
+5. **Extreme Value Theory (`evt`)** —
+   - `GevFit`: Block maxima GEV MLE (continuous $\xi \to 0$ analytical gradients via L-BFGS-B + observed Fisher covariance) and Hosking–Wallis–Wood (1985) PWM/L-moments estimator, $T$-block return levels with Delta-method and exact Coles (2001) 2D **profile-likelihood** confidence intervals.
+   - `GpdFit`: Peaks-Over-Threshold GPD MLE and Hosking–Wallis (1987) PWM, empirical exceedance rate $\hat{\zeta}_u$, $m$-period return levels incorporating binomial rate variance, and `mean_residual_life` threshold diagnostics.
+   - `hill_estimator` and `pickands_estimator` nonparametric tail-index estimators with exact asymptotic standard errors (Dekkers–de Haan 1989 for Pickands) and 95% CIs.
+
+### Explicit Non-Goals & Tier Boundaries
+
+- **No MCMC / Bayesian SEM or Bayesian Copulas:** Probabilistic programming, HMC/NUTS, and variational inference belong in `so-bayes` (Wave 5B).
+- **No C/C++ or Fortran FFI:** Strictly pure Rust; no LAPACK/BLAS, `nloptr`, `lavaan`, `VineCopula` C++, or `statrs` dependencies.
+- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-stats`, `rayon`, `serde`, and `indexmap`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+
+---
+
+## 2. Public Rust API Contract
+
+### Primary Entry Points & Contracts
+
+| Module | Public Entry Points | Primary Config & Result Structs |
+| :--- | :--- | :--- |
+| `pca` | `Pca::fit`, `RandomizedPca::fit`, `ProbabilisticPca::fit`, `SparsePca::fit`, `FactorAnalysis::{fit, scores}`, `Cca::{fit, transform}` | `FactorMethod`, `FactorRotation`, `FactorScoreMethod`, `CanonicalTest` |
+| `sem` | `SemModelSpec::parse`, `SemModel::{fit, fit_cov, discrepancy_and_grad}` | `SemConfig`, `SemEstimator`, `SemSeKind`, `SemOperator`, `SemFit`, `SemFitIndices`, `SemParamEstimate`, `ModificationIndex` |
+| `inference` | `hotelling_t2_1samp`, `hotelling_t2_2samp`, `manova`, `box_m_test`, `mardia_normality_test`, `henze_zirkler_test`, `LdaModel::fit`, `QdaModel::fit`, `GaussianMixture::fit`, `ledoit_wolf_cov`, `oas_cov`, `graphical_lasso` | `HotellingResult`, `ManovaResult`, `ManovaStat`, `BoxMResult`, `MardiaTestResult`, `HenzeZirklerResult`, `GmmCovType`, `GmmConfig`, `ShrinkageCovResult`, `GraphicalLassoResult` |
+| `copula` | `pseudo_observations`, `BivariateCopula::{pdf, log_pdf, cdf, h_func, h_inv, kendall_tau, tail_dependence, sample, fit_itau, fit_mle}`, `GaussianCopula::{new, fit, log_pdf, sample}`, `StudentTCopula::{new, fit, log_pdf, sample}`, `VineCopula::{fit, log_pdf, sample}` | `BivariateCopulaFamily`, `VineStructure`, `VineCriterion` |
+| `evt` | `GevFit::{fit, return_level, profile_return_level_ci}`, `GpdFit::{fit, return_level}`, `mean_residual_life`, `hill_estimator`, `pickands_estimator` | `EvtMethod`, `ReturnLevelResult`, `MeanResidualLifePoint`, `TailIndexEstimate` |
+
+### Error Taxonomy (`so_core::SoError`)
+
+- `SoError::NonFiniteInput` — Any `NaN`/`Inf` in input matrices, slices, fixed modifiers, or scalar parameters.
+- `SoError::DimensionMismatch` — Row/column count mismatches across paired blocks (`Cca`, `hotelling_t2_2samp`), labels (`manova`, `LdaModel`, `QdaModel`), column names (`SemModel`), or query transforms.
+- `SoError::InsufficientObservations` — Sample size below identifiability thresholds ($n \le p$ for Hotelling/EFA/Box's M, $n \le p + 1$ for Mardia/Henze–Zirkler, $\nu_e < p$ for MANOVA, fewer than 3 maxima/exceedances for GEV/GPD).
+- `SoError::InvalidInput` — Out-of-range component/factor counts, invalid shrinkage/probability parameters, under-identified SEM (`n_free > p(p+1)/2`), copula parameters outside domain, observations outside $[0, 1]$, invalid return periods or $k$ bounds.
+- `SoError::FormulaError` — Malformed SEM DSL syntax, invalid variable identifiers, or self-regression.
+- `SoError::SingularMatrix` — Non-SPD sample/error/pooled covariance matrices or singular $I - A$ in SEM.
+- `SoError::NumericalInstability` — Order-statistic spacing collapse in Pickands or non-finite solver iterates.
+
+---
+
+## 3. Mathematical & Numerical Invariants
+
+1. **Deterministic sign & thread-count invariance:** PCA/RandomizedPCA/SparsePCA/EFA/CCA orient every eigenvector/loading column deterministically; parallel GMM restarts use `SoRng::split_streams` so results are bit-identical independent of `RAYON_NUM_THREADS`.
+2. **Exact rotation covariance invariance:** All orthogonal (`Varimax`) and oblique (`Promax`, `Oblimin`) EFA rotations preserve $\Lambda \Phi \Lambda^\top = \Lambda_0 \Lambda_0^\top$ to $< 10^{-10}$.
+3. **Machine-precision SEM analytical gradients:** RAM matrix-calculus gradients for ML, GLS, ULS, and DWLS match central finite differences to $< 10^{-9}$; under multivariate normality, Satorra–Bentler $c_{\text{SB}} \to 1$ and sandwich SEs reduce identically to normal-theory expected SEs.
+4. **Exact MANOVA–Hotelling equivalence:** For two groups ($g = 2$), all four MANOVA $F$-statistics (Pillai, Wilks, Hotelling–Lawley, Roy) and p-values match `hotelling_t2_2samp` to $< 10^{-10}$.
+5. **Exact copula $h$-function inversion:** All seven bivariate copulas satisfy $h(h^{-1}(p \mid v) \mid v) = p$ and $h^{-1}(h(u \mid v) \mid v) = u$ to $< 10^{-11}$, with exact $C^1$ partial-derivative agreement $\partial C / \partial v = h$ and $\partial h / \partial u = c$.
+6. **Singularity-free $\xi \to 0$ EVT gradients:** Both GEV and GPD use unified cancellation-free Taylor series for $s(z, \xi) = -\ln(1 + \xi z)/\xi$ and $\partial s / \partial \xi$ across $\xi = 0$, guaranteeing smooth convergence on Gumbel and Exponential regimes.
+
+Detailed mathematical derivations are documented in [multivariate-sem-copulas-evt.md](../../algorithms/domain/multivariate-sem-copulas-evt.md).
+
+---
+
+## 4. Surface Exposure Contract
+
+- **Rust umbrella (`statoxide`):** Planned re-export of `so_multivar` under the `multivar` feature flag during Wave 5 surface integration.
+- **Python facade (`so-py` / `py-statoxide`):** Planned zero-copy NumPy/Arrow wrappers releasing the GIL around `so-multivar` compute during Wave 5 Python integration.
+
+---
+
+## 5. Oracle Verification Plan
+
+Following [Verification & Oracles](../../architecture/verification-and-oracles.md):
+
+| Component | Reference Oracles | Tolerance / Validation Target |
+| :--- | :--- | :--- |
+| PCA, PPCA, SparsePCA, EFA, CCA | `scikit-learn` (`PCA`, `FactorAnalysis`, `SparsePCA`), R `stats::factanal`, `psych::fa`, `CCP::p.asym` | $\le 10^{-10}$ on PCA/PPCA/CCA; $\le 10^{-5}$ on EFA ML loadings, uniquenesses & Bartlett $\chi^2$ |
+| Structural Equation Modeling (SEM) | R `lavaan` (`cfa`, `sem`, `modindices`), `semopy` | $\le 10^{-5}$ on ML parameter estimates, CFI/TLI/RMSEA (90% CI)/SRMR, Satorra–Bentler scaled $\chi^2$, and MIs |
+| MANOVA, Box's M, Mardia, HZ, GMM, Shrinkage, Glasso | R `stats::summary.manova`, `biotools::boxM`, `MVN::mvn`, `scikit-learn` (`GaussianMixture`, `LedoitWolf`, `OAS`, `GraphicalLasso`) | $\le 10^{-10}$ on MANOVA/Box's M/Mardia/HZ/Ledoit–Wolf/OAS; exact BIC/ICL parity on GMM & support/gap parity on Glasso |
+| Elliptical, Archimedean & Vine Copulas | R `VineCopula` (`BiCopPDF`, `BiCopHfunc`, `BiCopPar2Tau`, `RVineStructureSelect`, `RVineLogLik`, `RVineSim`) | $\le 10^{-11}$ on bivariate densities, $h$/$h^{-1}$, analytical $\tau$ & tail dependence; joint vine log-likelihood parity |
+| EVT (GEV, GPD, Return Levels, Hill, Pickands) | R `ismev` (`gev.fit`, `gpd.fit`, `gev.prof`), `extRemes`, `lmom`, `evir` | $\le 10^{-6}$ on GEV/GPD MLE & PWM parameters, return levels, profile CIs, Hill & Pickands |

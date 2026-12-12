@@ -1,0 +1,2730 @@
+//! Semi-parametric Cox Proportional Hazards (`CoxPhModel`), Grambsch–Therneau (1994)
+//! proportional hazards assumption testing (`cox_zph_test`), and Andersen–Gill (1982)
+//! counting-process time-varying covariate Cox regression (`CoxTimeVarying`).
+//!
+//! Achieves full parity with R `survival::coxph` / `survival::cox.zph` and `lifelines`:
+//! - Exact tie handling via `Efron` (default), `Breslow`, and `Exact` (Kalbfleisch–Prentice /
+//!   Cox 1972 conditional logistic likelihood via overflow-free log-space elementary symmetric
+//!   polynomial mixture recursion).
+//! - Stratification, non-negative case weights, and $L_1$/$L_2$ elastic-net penalization via
+//!   exact proximal Newton with cyclic coordinate-descent soft-thresholding.
+//! - Classical inverse-information SEs and Lin–Wei (1989) robust / cluster-robust sandwich SEs.
+//! - Exact Breslow/Efron baseline cumulative hazards per stratum, Martingale, Deviance, Score,
+//!   and unscaled/scaled Schoenfeld residuals.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use so_core::{
+    Alternative, ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, SummaryTable,
+    TableView, validate_finite_slice, validate_non_negative, validate_positive,
+};
+use so_formula::{Formula, FormulaEncoding};
+use so_linalg::{Mat, MatRef, validate_finite_mat};
+use so_special::{NeumaierSum, logaddexp};
+
+use crate::metrics::concordance_index;
+use crate::nonparametric::KaplanMeier;
+use crate::utils::{
+    SummarySpec, build_summary_table, build_wald_inference, chisq_sf, extract_event_column,
+    invert_info_matrix, mat_mul, mat_vec_mul, quad_form, resolve_col_names, serde_mat,
+    solve_damped_spd, std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival,
+    validate_weights_opt,
+};
+
+/// Handling method for tied failure times in Cox partial likelihood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TieMethod {
+    /// Efron's approximation (default, matching R `survival::coxph` and `lifelines`).
+    #[default]
+    Efron,
+    /// Breslow's approximation.
+    Breslow,
+    /// Exact Kalbfleisch–Prentice / Cox (1972) discrete conditional logistic partial likelihood
+    /// computed via log-space elementary symmetric polynomial recursion (requires uniform weights).
+    Exact,
+}
+
+/// Time transformation $g(t)$ used by the Grambsch–Therneau (1994) proportional hazards test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZphTransform {
+    /// $g(t) = 1 - \hat{S}_{\mathrm{KM}}(t)$ (default, matching R `survival::cox.zph(transform = "km")`).
+    #[default]
+    KaplanMeier,
+    /// $g(t_k) = \mathrm{rank}(t_k)$ among event times (matching `transform = "rank"`).
+    Rank,
+    /// $g(t) = t$ (matching `transform = "identity"`).
+    Identity,
+    /// $g(t) = \ln(t)$ for positive event times (matching `transform = "log"`).
+    Log,
+}
+
+/// Configuration for [`CoxPhModel`] and [`CoxTimeVarying`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoxConfig {
+    /// Tied-event approximation method (default [`TieMethod::Efron`]).
+    pub tie_method: TieMethod,
+    /// Optional stratum identifiers of length `n` (separate baseline hazards per stratum).
+    pub strata: Option<Vec<usize>>,
+    /// Optional non-negative case weights of length `n`.
+    pub weights: Option<Vec<f64>>,
+    /// Optional cluster identifiers of length `n` for Lin–Wei cluster-robust sandwich SEs.
+    pub clusters: Option<Vec<usize>>,
+    /// Total elastic-net penalty strength $\lambda \ge 0$ (default `0.0`).
+    pub penalizer: f64,
+    /// Elastic-net mixing parameter $\alpha_{\ell_1} \in [0, 1]$ (`0.0` = Ridge, `1.0` = Lasso).
+    pub l1_ratio: f64,
+    /// Use Lin–Wei (1989) robust sandwich SEs as primary SEs (automatically `true` when `clusters` is set).
+    pub robust: bool,
+    /// Maximum outer Newton / proximal-Newton iterations (default `100`).
+    pub max_iter: usize,
+    /// Convergence tolerance on parameter step / score norm (default `1e-9`).
+    pub tol: f64,
+    /// Significance level $\alpha \in (0, 1)$ for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Optional covariate column names of length `p`.
+    pub col_names: Option<Vec<String>>,
+}
+
+impl Default for CoxConfig {
+    fn default() -> Self {
+        Self {
+            tie_method: TieMethod::Efron,
+            strata: None,
+            weights: None,
+            clusters: None,
+            penalizer: 0.0,
+            l1_ratio: 0.0,
+            robust: false,
+            max_iter: 100,
+            tol: 1e-9,
+            alpha: 0.05,
+            col_names: None,
+        }
+    }
+}
+
+impl CoxConfig {
+    /// Set the tie-handling method.
+    #[must_use]
+    pub fn with_tie_method(mut self, tie_method: TieMethod) -> Self {
+        self.tie_method = tie_method;
+        self
+    }
+
+    /// Attach stratum identifiers.
+    #[must_use]
+    pub fn with_strata(mut self, strata: &[usize]) -> Self {
+        self.strata = Some(strata.to_vec());
+        self
+    }
+
+    /// Attach non-negative case weights.
+    #[must_use]
+    pub fn with_weights(mut self, weights: &[f64]) -> Self {
+        self.weights = Some(weights.to_vec());
+        self
+    }
+
+    /// Attach cluster identifiers (automatically enables cluster-robust Lin–Wei sandwich SEs).
+    #[must_use]
+    pub fn with_clusters(mut self, clusters: &[usize]) -> Self {
+        self.clusters = Some(clusters.to_vec());
+        self.robust = true;
+        self
+    }
+
+    /// Set elastic-net penalty strength `penalizer >= 0` and `l1_ratio in [0, 1]`.
+    #[must_use]
+    pub fn with_penalizer(mut self, penalizer: f64, l1_ratio: f64) -> Self {
+        self.penalizer = penalizer;
+        self.l1_ratio = l1_ratio;
+        self
+    }
+
+    /// Enable or disable Lin–Wei robust sandwich SEs as primary SEs.
+    #[must_use]
+    pub fn with_robust(mut self, robust: bool) -> Self {
+        self.robust = robust;
+        self
+    }
+
+    /// Set custom covariate column names.
+    #[must_use]
+    pub fn with_col_names(mut self, col_names: Vec<String>) -> Self {
+        self.col_names = Some(col_names);
+        self
+    }
+
+    fn validate(&self, n: usize) -> SoResult<()> {
+        validate_alpha(self.alpha)?;
+        validate_non_negative("CoxConfig::penalizer", self.penalizer)?;
+        if !self.l1_ratio.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "CoxConfig::l1_ratio".to_owned(),
+                index: 0,
+            });
+        }
+        if !(0.0..=1.0).contains(&self.l1_ratio) {
+            return Err(SoError::InvalidInput(format!(
+                "CoxConfig::l1_ratio must lie in [0, 1], got {}",
+                self.l1_ratio
+            )));
+        }
+        if self.max_iter == 0 {
+            return Err(SoError::InvalidInput(
+                "CoxConfig::max_iter must be at least 1".to_owned(),
+            ));
+        }
+        validate_positive("CoxConfig::tol", self.tol)?;
+        if let Some(ref strata) = self.strata
+            && strata.len() != n
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "CoxConfig::strata".to_owned(),
+                expected: n,
+                actual: strata.len(),
+            });
+        }
+        if let Some(ref clusters) = self.clusters
+            && clusters.len() != n
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "CoxConfig::clusters".to_owned(),
+                expected: n,
+                actual: clusters.len(),
+            });
+        }
+        if let Some(ref w) = self.weights {
+            let validated = validate_weights_opt(n, Some(w))?;
+            if self.tie_method == TieMethod::Exact
+                && validated.iter().any(|&wi| (wi - 1.0).abs() > 1e-12)
+            {
+                return Err(SoError::UnsupportedOperation(
+                    "TieMethod::Exact requires uniform unit case weights".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-stratum baseline cumulative hazard curve estimated via Breslow/Efron increments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StratumBaseline {
+    /// Original stratum identifier (`0` for unstratified fits).
+    pub stratum_id: usize,
+    /// Distinct event times in ascending order.
+    pub timeline: Vec<f64>,
+    /// Cumulative baseline hazard $\hat{H}_{0,s}(t)$ evaluated at $x = 0$.
+    pub cumulative_hazard: Vec<f64>,
+    /// Cumulative baseline hazard $\hat{H}_{0,s}^{\mathrm{centered}}(t)$ evaluated at $x = \bar{x}$
+    /// (overflow-safe anchor matching R `basehaz(..., centered = TRUE)` and `lifelines`).
+    pub centered_cumulative_hazard: Vec<f64>,
+    /// Baseline survival $\exp(-\hat{H}_{0,s}(t))$ at $x = 0$.
+    pub baseline_survival: Vec<f64>,
+}
+
+impl StratumBaseline {
+    /// Evaluate the centered baseline cumulative hazard $\hat{H}_{0,s}^{\mathrm{centered}}(t)$
+    /// as a right-continuous step function.
+    #[must_use]
+    pub fn centered_cum_hazard_at(&self, t: f64) -> f64 {
+        if t.is_nan() {
+            return f64::NAN;
+        }
+        let pos = self.timeline.partition_point(|&ti| ti <= t);
+        if pos == 0 {
+            0.0
+        } else {
+            self.centered_cumulative_hazard[pos - 1]
+        }
+    }
+
+    /// Evaluate the uncentered baseline cumulative hazard $\hat{H}_{0,s}(t)$ at $x = 0$.
+    #[must_use]
+    pub fn cum_hazard_at(&self, t: f64) -> f64 {
+        if t.is_nan() {
+            return f64::NAN;
+        }
+        let pos = self.timeline.partition_point(|&ti| ti <= t);
+        if pos == 0 {
+            0.0
+        } else {
+            self.cumulative_hazard[pos - 1]
+        }
+    }
+}
+
+/// Per-covariate diagnostic row from the Grambsch–Therneau (1994) PH assumption test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZphCovariateRow {
+    /// Covariate name.
+    pub name: String,
+    /// Pearson correlation $\rho$ between transformed event times $g(t_k)$ and scaled Schoenfeld residuals.
+    pub rho: f64,
+    /// One-degree-of-freedom Grambsch–Therneau $\chi^2$ test statistic.
+    pub chisq: f64,
+    /// Degrees of freedom (`1.0`).
+    pub df: f64,
+    /// Upper-tail $\chi^2_1$ p-value.
+    pub p_value: f64,
+}
+
+/// Result of the Grambsch–Therneau (1994) proportional hazards test (`cox_zph_test`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoxZphResult {
+    /// Time transformation applied to event times.
+    pub transform: ZphTransform,
+    /// Per-covariate non-proportionality tests.
+    pub covariates: Vec<ZphCovariateRow>,
+    /// Global $p$-df $\chi^2$ test across all covariates simultaneously.
+    pub global_test: HypothesisTest,
+}
+
+/// Fitted semi-parametric Cox Proportional Hazards model returned by [`CoxPhModel`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoxPhFit {
+    /// Estimated log-hazard-ratio coefficients $\hat{\beta} \in \mathbb{R}^p$.
+    pub coefficients: Vec<f64>,
+    /// Hazard ratios $\exp(\hat{\beta}_j)$.
+    pub hazard_ratios: Vec<f64>,
+    /// Active covariance matrix (`robust_vcov` if `robust` or clustered, else `naive_vcov`).
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Classical inverse observed information covariance $I(\hat{\beta})^{-1}$.
+    #[serde(with = "serde_mat")]
+    pub naive_vcov: Mat<f64>,
+    /// Lin–Wei (1989) robust (or cluster-robust) sandwich covariance $I^{-1} B I^{-1}$.
+    #[serde(with = "serde_mat")]
+    pub robust_vcov: Mat<f64>,
+    /// Standard errors from the active covariance matrix.
+    pub std_errors: Vec<f64>,
+    /// Wald $z$-statistics $\hat{\beta}_j / \widehat{\mathrm{SE}}_j$.
+    pub z_values: Vec<f64>,
+    /// Two-sided Wald p-values.
+    pub p_values: Vec<f64>,
+    /// Confidence intervals for $\beta_j$.
+    pub conf_int: Vec<ConfInt>,
+    /// Confidence intervals for hazard ratios $\exp(\beta_j)$.
+    pub hazard_ratio_conf_int: Vec<ConfInt>,
+    /// Maximized unpenalized partial log-likelihood $\ell(\hat{\beta})$.
+    pub log_partial_likelihood: f64,
+    /// Null partial log-likelihood $\ell(0)$.
+    pub null_log_partial_likelihood: f64,
+    /// Harrell's concordance index evaluated on training data.
+    pub concordance: f64,
+    /// Global likelihood-ratio test $2(\ell(\hat{\beta}) - \ell(0)) \sim \chi^2_p$.
+    pub lr_test: HypothesisTest,
+    /// Global Wald test $\hat{\beta}^\top V^{-1} \hat{\beta} \sim \chi^2_p$.
+    pub wald_test: HypothesisTest,
+    /// Global score (log-rank) test $g(0)^\top I(0)^{-1} g(0) \sim \chi^2_p$.
+    pub score_test: HypothesisTest,
+    /// Baseline cumulative hazards per stratum.
+    pub baseline_hazards: Vec<StratumBaseline>,
+    /// Martingale residuals $M_i = \delta_i - \hat{H}_0(t_i) e^{x_i^\top \hat{\beta}}$ (length `n`).
+    pub martingale_residuals: Vec<f64>,
+    /// Deviance residuals $D_i = \operatorname{sign}(M_i) \sqrt{-2[M_i + \delta_i \ln(\delta_i - M_i)]}$ (length `n`).
+    pub deviance_residuals: Vec<f64>,
+    /// Score residuals matrix $R^{\mathrm{score}} \in \mathbb{R}^{n \times p}$ (matching R `type = "score"`).
+    #[serde(with = "serde_mat")]
+    pub score_residuals: Mat<f64>,
+    /// Event times corresponding to rows of `schoenfeld_residuals` (chronological order).
+    pub schoenfeld_times: Vec<f64>,
+    /// Unscaled Schoenfeld residuals matrix $\in \mathbb{R}^{n_{\mathrm{events}} \times p}$.
+    #[serde(with = "serde_mat")]
+    pub schoenfeld_residuals: Mat<f64>,
+    /// Scaled Schoenfeld residuals $\hat{\beta} + d I^{-1} s_k \in \mathbb{R}^{n_{\mathrm{events}} \times p}$.
+    #[serde(with = "serde_mat")]
+    pub scaled_schoenfeld_residuals: Mat<f64>,
+    /// Training weighted covariate mean $\bar{x}$ used for overflow-safe centering.
+    pub x_mean: Vec<f64>,
+    /// Covariate column names.
+    pub col_names: Vec<String>,
+    /// Tie-handling method used.
+    pub tie_method: TieMethod,
+    /// Whether `vcov` / `std_errors` reflect Lin–Wei robust/clustered sandwich SEs.
+    pub robust: bool,
+    /// Number of observations $n$.
+    pub n_obs: usize,
+    /// Number of uncensored events.
+    pub n_events: usize,
+    /// Whether the optimizer converged cleanly.
+    pub converged: bool,
+    /// Number of Newton / proximal-Newton iterations performed.
+    pub iterations: usize,
+    /// Significance level $\alpha$.
+    pub alpha: f64,
+    /// Fitted formula encoding when constructed via [`CoxPhModel::fit_formula`].
+    pub encoding: Option<FormulaEncoding>,
+    /// Whether a leading intercept column was stripped when fitting from a formula.
+    pub dropped_intercept: bool,
+    /// Pooled event-time Kaplan–Meier survival values $1 - \hat{S}_{\mathrm{KM}}(t_k)$ for `cox_zph_test`.
+    km_transform_at_events: Vec<f64>,
+}
+
+/// Semi-parametric Cox Proportional Hazards model namespace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoxPhModel;
+
+/// Internal per-stratum prepared time-sorted layout for standard right-censored Cox PH.
+struct CoxStratumData {
+    stratum_id: usize,
+    /// Observation indices sorted in **descending** order of duration.
+    desc_indices: Vec<usize>,
+    /// Slices `(start_pos, end_pos)` in `desc_indices` grouping identical durations in descending order.
+    blocks: Vec<(usize, usize)>,
+}
+
+/// Prepared centered design matrix and stratum index structure shared across Newton steps.
+struct CoxPrepared {
+    n: usize,
+    p: usize,
+    /// Centered design matrix $\tilde{X}_{ij} = X_{ij} - \bar{x}_j$ stored row-major for cache locality.
+    x_centered_rm: Vec<f64>,
+    x_mean: Vec<f64>,
+    durations: Vec<f64>,
+    events: Vec<bool>,
+    weights: Vec<f64>,
+    strata: Vec<CoxStratumData>,
+    tie_method: TieMethod,
+}
+
+impl CoxPrepared {
+    fn from_inputs(
+        x: MatRef<'_, f64>,
+        durations: &[f64],
+        events: &[bool],
+        config: &CoxConfig,
+    ) -> SoResult<Self> {
+        validate_design_survival(x, durations, events, false, false)?;
+        let n = x.nrows();
+        let p = x.ncols();
+        config.validate(n)?;
+
+        let n_events = events.iter().filter(|&&e| e).count();
+        if n_events == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "CoxPhModel::fit (uncensored events)".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+
+        let weights = validate_weights_opt(n, config.weights.as_deref())?;
+        let w_total: f64 = weights.iter().sum();
+
+        let mut x_mean = vec![0.0_f64; p];
+        for (j, mean_slot) in x_mean.iter_mut().enumerate() {
+            let mut acc = NeumaierSum::new();
+            for (i, &wi) in weights.iter().enumerate() {
+                acc.add(wi * x[(i, j)]);
+            }
+            *mean_slot = acc.sum() / w_total;
+        }
+
+        let mut x_centered_rm = Vec::with_capacity(n * p);
+        for i in 0..n {
+            for (j, &mj) in x_mean.iter().enumerate() {
+                x_centered_rm.push(x[(i, j)] - mj);
+            }
+        }
+
+        let mut strata_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        match config.strata.as_deref() {
+            Some(s_ids) => {
+                for (i, &sid) in s_ids.iter().enumerate() {
+                    if weights[i] > 0.0 {
+                        strata_map.entry(sid).or_default().push(i);
+                    }
+                }
+            }
+            None => {
+                strata_map.insert(0, (0..n).filter(|&i| weights[i] > 0.0).collect());
+            }
+        }
+
+        let mut strata = Vec::with_capacity(strata_map.len());
+        for (stratum_id, mut desc_indices) in strata_map {
+            desc_indices.sort_by(|&a, &b| durations[b].total_cmp(&durations[a]));
+            let mut blocks = Vec::new();
+            let mut pos = 0usize;
+            let len = desc_indices.len();
+            while pos < len {
+                let t = durations[desc_indices[pos]];
+                let start = pos;
+                while pos < len && durations[desc_indices[pos]] == t {
+                    pos += 1;
+                }
+                blocks.push((start, pos));
+            }
+            strata.push(CoxStratumData {
+                stratum_id,
+                desc_indices,
+                blocks,
+            });
+        }
+
+        Ok(Self {
+            n,
+            p,
+            x_centered_rm,
+            x_mean,
+            durations: durations.to_vec(),
+            events: events.to_vec(),
+            weights,
+            strata,
+            tie_method: config.tie_method,
+        })
+    }
+
+    #[inline]
+    fn row(&self, i: usize) -> &[f64] {
+        let base = i * self.p;
+        &self.x_centered_rm[base..(base + self.p)]
+    }
+
+    /// Evaluate exact partial log-likelihood, gradient, and observed information matrix $I = -H$.
+    fn eval_ll_grad_info(
+        &self,
+        beta: &[f64],
+        need_info: bool,
+    ) -> SoResult<(f64, Vec<f64>, Mat<f64>)> {
+        let p = self.p;
+        let mut eta = vec![0.0_f64; self.n];
+        for (i, slot) in eta.iter_mut().enumerate() {
+            let row = self.row(i);
+            let mut lin = 0.0_f64;
+            for (&xij, &bj) in row.iter().zip(beta.iter()) {
+                lin += xij * bj;
+            }
+            if !lin.is_finite() || lin.abs() > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "Cox linear predictor overflowed safe exp range".to_owned(),
+                ));
+            }
+            *slot = lin;
+        }
+
+        let mut ll = 0.0_f64;
+        let mut grad = vec![0.0_f64; p];
+        let mut info = Mat::<f64>::zeros(p, p);
+
+        let mut s_after_1 = vec![0.0_f64; p];
+        let mut s_after_2 = vec![0.0_f64; p * p];
+        let mut d_1 = vec![0.0_f64; p];
+        let mut d_2 = vec![0.0_f64; p * p];
+        let mut x_d = vec![0.0_f64; p];
+        let mut xbar = vec![0.0_f64; p];
+
+        for stratum in &self.strata {
+            // Shift linear predictor within stratum by its maximum for overflow safety.
+            let eta_shift = stratum
+                .desc_indices
+                .iter()
+                .map(|&i| eta[i])
+                .fold(f64::NEG_INFINITY, f64::max);
+
+            let mut s_after_0 = 0.0_f64;
+            s_after_1.fill(0.0);
+            s_after_2.fill(0.0);
+
+            for &(b_start, b_end) in &stratum.blocks {
+                let block = &stratum.desc_indices[b_start..b_end];
+
+                // First add censored observations at this time into s_after (they remain at risk).
+                let mut m_ev = 0usize;
+                let mut w_ev = 0.0_f64;
+                let mut e_d = 0.0_f64;
+                let mut d_0 = 0.0_f64;
+                d_1.fill(0.0);
+                d_2.fill(0.0);
+                x_d.fill(0.0);
+
+                for &i in block {
+                    let wi = self.weights[i];
+                    let ei = eta[i] - eta_shift;
+                    let ri = wi * ei.exp();
+                    let xi = self.row(i);
+
+                    if self.events[i] {
+                        m_ev += 1;
+                        w_ev += wi;
+                        e_d += wi * ei;
+                        d_0 += ri;
+                        for a in 0..p {
+                            let xia = xi[a];
+                            x_d[a] += wi * xia;
+                            d_1[a] += ri * xia;
+                            if need_info {
+                                let base = a * p;
+                                for b in a..p {
+                                    d_2[base + b] += ri * xia * xi[b];
+                                }
+                            }
+                        }
+                    } else {
+                        s_after_0 += ri;
+                        for a in 0..p {
+                            let xia = xi[a];
+                            s_after_1[a] += ri * xia;
+                            if need_info {
+                                let base = a * p;
+                                for b in a..p {
+                                    s_after_2[base + b] += ri * xia * xi[b];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if m_ev > 0 {
+                    match self.tie_method {
+                        TieMethod::Breslow => {
+                            let s0 = s_after_0 + d_0;
+                            if s0 <= 0.0 || !s0.is_finite() {
+                                return Err(SoError::NumericalInstability(
+                                    "Cox Breslow risk-set denominator vanished".to_owned(),
+                                ));
+                            }
+                            ll += e_d - w_ev * s0.ln();
+                            for a in 0..p {
+                                let xba = (s_after_1[a] + d_1[a]) / s0;
+                                xbar[a] = xba;
+                                grad[a] += x_d[a] - w_ev * xba;
+                            }
+                            if need_info {
+                                for a in 0..p {
+                                    let base = a * p;
+                                    for b in a..p {
+                                        let v = (s_after_2[base + b] + d_2[base + b]) / s0
+                                            - xbar[a] * xbar[b];
+                                        info[(a, b)] += w_ev * v;
+                                    }
+                                }
+                            }
+                        }
+                        TieMethod::Efron => {
+                            let w_bar = w_ev / (m_ev as f64);
+                            ll += e_d;
+                            for a in 0..p {
+                                grad[a] += x_d[a];
+                            }
+                            for l in 0..m_ev {
+                                let rem_frac = ((m_ev - l) as f64) / (m_ev as f64);
+                                // Cancellation-free sum: s_after + (1 - l/m) * d
+                                let a_l = s_after_0 + rem_frac * d_0;
+                                if a_l <= 0.0 || !a_l.is_finite() {
+                                    return Err(SoError::NumericalInstability(
+                                        "Cox Efron risk-set denominator vanished".to_owned(),
+                                    ));
+                                }
+                                ll -= w_bar * a_l.ln();
+                                for a in 0..p {
+                                    let xba = (s_after_1[a] + rem_frac * d_1[a]) / a_l;
+                                    xbar[a] = xba;
+                                    grad[a] -= w_bar * xba;
+                                }
+                                if need_info {
+                                    for a in 0..p {
+                                        let base = a * p;
+                                        for b in a..p {
+                                            let c_ab =
+                                                s_after_2[base + b] + rem_frac * d_2[base + b];
+                                            let v = c_ab / a_l - xbar[a] * xbar[b];
+                                            info[(a, b)] += w_bar * v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        TieMethod::Exact => {
+                            if m_ev == 1 {
+                                let s0 = s_after_0 + d_0;
+                                if s0 <= 0.0 || !s0.is_finite() {
+                                    return Err(SoError::NumericalInstability(
+                                        "Cox Exact risk-set denominator vanished".to_owned(),
+                                    ));
+                                }
+                                ll += e_d - s0.ln();
+                                for a in 0..p {
+                                    let xba = (s_after_1[a] + d_1[a]) / s0;
+                                    xbar[a] = xba;
+                                    grad[a] += x_d[a] - xba;
+                                }
+                                if need_info {
+                                    for a in 0..p {
+                                        let base = a * p;
+                                        for b in a..p {
+                                            let v = (s_after_2[base + b] + d_2[base + b]) / s0
+                                                - xbar[a] * xbar[b];
+                                            info[(a, b)] += v;
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Risk set is all stratum indices in 0..b_end.
+                                let risk_slice = &stratum.desc_indices[..b_end];
+                                let (log_ed, mu_d, sig_d) = exact_tie_block_dp(
+                                    &self.x_centered_rm,
+                                    self.p,
+                                    risk_slice,
+                                    &eta,
+                                    eta_shift,
+                                    m_ev,
+                                    need_info,
+                                );
+                                ll += e_d - log_ed;
+                                for a in 0..p {
+                                    grad[a] += x_d[a] - mu_d[a];
+                                }
+                                if need_info {
+                                    for a in 0..p {
+                                        for b in a..p {
+                                            info[(a, b)] += sig_d[(a, b)];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Merge event subjects into s_after for all strictly earlier blocks.
+                    s_after_0 += d_0;
+                    for a in 0..p {
+                        s_after_1[a] += d_1[a];
+                        if need_info {
+                            let base = a * p;
+                            for b in a..p {
+                                s_after_2[base + b] += d_2[base + b];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_info {
+            for a in 0..p {
+                for b in (a + 1)..p {
+                    info[(b, a)] = info[(a, b)];
+                }
+            }
+        }
+
+        Ok((ll, grad, info))
+    }
+}
+
+/// Overflow-free log-space mixture DP computing $(\ln e_d, \nabla \ln e_d, \nabla^2 \ln e_d)$
+/// for the Kalbfleisch–Prentice / Cox (1972) exact tied partial likelihood.
+fn exact_tie_block_dp(
+    x_centered_rm: &[f64],
+    p: usize,
+    risk_indices: &[usize],
+    eta: &[f64],
+    eta_shift: f64,
+    d: usize,
+    need_info: bool,
+) -> (f64, Vec<f64>, Mat<f64>) {
+    let mut log_z = vec![f64::NEG_INFINITY; d + 1];
+    log_z[0] = 0.0;
+    let mut mu = vec![vec![0.0_f64; p]; d + 1];
+    let mut sigma: Vec<Mat<f64>> = if need_info {
+        (0..=d).map(|_| Mat::<f64>::zeros(p, p)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut delta = vec![0.0_f64; p];
+
+    for (processed, &k) in risk_indices.iter().enumerate() {
+        let ek = eta[k] - eta_shift;
+        let base = k * p;
+        let xk = &x_centered_rm[base..(base + p)];
+        let m_hi = d.min(processed + 1);
+
+        for m in (1..=m_hi).rev() {
+            let log_prev = log_z[m - 1];
+            if !log_prev.is_finite() {
+                continue;
+            }
+            let log_cand = ek + log_prev;
+            let log_old = log_z[m];
+
+            if !log_old.is_finite() {
+                log_z[m] = log_cand;
+                for a in 0..p {
+                    mu[m][a] = mu[m - 1][a] + xk[a];
+                }
+                if need_info {
+                    for a in 0..p {
+                        for b in a..p {
+                            sigma[m][(a, b)] = sigma[m - 1][(a, b)];
+                        }
+                    }
+                }
+            } else {
+                let log_new = logaddexp(log_old, log_cand);
+                let q = (log_cand - log_new).exp().clamp(0.0, 1.0);
+                let one_minus_q = 1.0 - q;
+                for a in 0..p {
+                    delta[a] = (mu[m - 1][a] + xk[a]) - mu[m][a];
+                }
+                if need_info {
+                    let q_omq = q * one_minus_q;
+                    for a in 0..p {
+                        for b in a..p {
+                            let s_old = sigma[m][(a, b)];
+                            let s_prev = sigma[m - 1][(a, b)];
+                            sigma[m][(a, b)] =
+                                one_minus_q * s_old + q * s_prev + q_omq * delta[a] * delta[b];
+                        }
+                    }
+                }
+                for a in 0..p {
+                    mu[m][a] += q * delta[a];
+                }
+                log_z[m] = log_new;
+            }
+        }
+    }
+
+    let sig_d = if need_info {
+        let mut mat = sigma[d].clone();
+        for a in 0..p {
+            for b in (a + 1)..p {
+                mat[(b, a)] = mat[(a, b)];
+            }
+        }
+        mat
+    } else {
+        Mat::<f64>::zeros(p, p)
+    };
+
+    (log_z[d], mu[d].clone(), sig_d)
+}
+
+/// Solve the convex quadratic Lasso subproblem
+/// $\min_u \frac{1}{2} (u - \beta)^\top H (u - \beta) - g^\top (u - \beta) + \lambda_1 \|u\|_1$
+/// via cyclic coordinate descent with exact soft-thresholding.
+fn solve_proximal_newton_subproblem(
+    beta: &[f64],
+    grad_smooth: &[f64],
+    hess_smooth: MatRef<'_, f64>,
+    lambda1: f64,
+) -> Vec<f64> {
+    let p = beta.len();
+    let hb = mat_vec_mul(hess_smooth, beta);
+    let rhs: Vec<f64> = hb
+        .iter()
+        .zip(grad_smooth.iter())
+        .map(|(&hbi, &gi)| hbi + gi)
+        .collect();
+
+    let mut u = beta.to_vec();
+    let max_sweeps = (200 * p).max(200);
+    for _ in 0..max_sweeps {
+        let mut max_change = 0.0_f64;
+        for j in 0..p {
+            let h_jj = hess_smooth[(j, j)].max(1e-12);
+            let mut r_j = rhs[j];
+            for (k, &uk) in u.iter().enumerate() {
+                if k != j && uk != 0.0 {
+                    r_j -= hess_smooth[(j, k)] * uk;
+                }
+            }
+            let u_new = if r_j > lambda1 {
+                (r_j - lambda1) / h_jj
+            } else if r_j < -lambda1 {
+                (r_j + lambda1) / h_jj
+            } else {
+                0.0
+            };
+            max_change = max_change.max((u_new - u[j]).abs());
+            u[j] = u_new;
+        }
+        if max_change <= 1e-12 {
+            break;
+        }
+    }
+    u
+}
+
+/// Generic penalized Newton / proximal-Newton ascent driver shared by `CoxPhModel`,
+/// `CoxTimeVarying`, and `FineGrayModel`.
+pub(crate) struct NewtonResult {
+    pub(crate) beta: Vec<f64>,
+    pub(crate) ll_unpen: f64,
+    pub(crate) ll_null: f64,
+    pub(crate) grad_null: Vec<f64>,
+    pub(crate) info_null: Mat<f64>,
+    pub(crate) info_final: Mat<f64>,
+    pub(crate) converged: bool,
+    pub(crate) iterations: usize,
+}
+
+pub(crate) fn run_penalized_newton<F>(
+    p: usize,
+    penalizer: f64,
+    l1_ratio: f64,
+    max_iter: usize,
+    tol: f64,
+    eval: F,
+) -> SoResult<NewtonResult>
+where
+    F: Fn(&[f64], bool) -> SoResult<(f64, Vec<f64>, Mat<f64>)>,
+{
+    let lambda2 = penalizer * (1.0 - l1_ratio);
+    let lambda1 = penalizer * l1_ratio;
+
+    let mut beta = vec![0.0_f64; p];
+    let (ll_null, grad_null, info_null) = eval(&beta, true)?;
+
+    let pen_penalty = |b: &[f64]| -> f64 {
+        let l2: f64 = b.iter().map(|&v| v * v).sum();
+        let l1: f64 = b.iter().map(|&v| v.abs()).sum();
+        0.5 * lambda2 * l2 + lambda1 * l1
+    };
+
+    let mut ll_curr = ll_null;
+    let mut obj_curr = ll_curr - pen_penalty(&beta);
+    let mut grad = grad_null.clone();
+    let mut info = info_null.clone();
+
+    let mut converged = false;
+    let mut iterations = 0usize;
+
+    for iter in 0..max_iter {
+        // Add ridge penalty contribution to smooth gradient and information.
+        let mut g_smooth = grad.clone();
+        let mut h_smooth = info.clone();
+        if lambda2 > 0.0 {
+            for j in 0..p {
+                g_smooth[j] -= lambda2 * beta[j];
+                h_smooth[(j, j)] += lambda2;
+            }
+        }
+
+        let step_dir = if lambda1 > 0.0 {
+            let u = solve_proximal_newton_subproblem(&beta, &g_smooth, h_smooth.as_ref(), lambda1);
+            u.iter()
+                .zip(beta.iter())
+                .map(|(&uj, &bj)| uj - bj)
+                .collect()
+        } else {
+            solve_damped_spd(h_smooth.as_ref(), &g_smooth)?
+        };
+
+        let step_norm = step_dir.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let grad_norm = if lambda1 > 0.0 {
+            step_norm
+        } else {
+            g_smooth.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()))
+        };
+
+        if step_norm <= tol && grad_norm <= tol * 1e2 {
+            converged = true;
+            iterations = iter;
+            break;
+        }
+        iterations = iter + 1;
+
+        // Safeguarded step-halving line search preventing exp(eta) overflow and ensuring ascent.
+        let mut alpha_step = if step_norm > 10.0 {
+            10.0 / step_norm
+        } else {
+            1.0
+        };
+
+        let mut accepted = false;
+        let mut beta_next = vec![0.0_f64; p];
+        for _ in 0..40 {
+            for j in 0..p {
+                beta_next[j] = beta[j] + alpha_step * step_dir[j];
+            }
+            if let Ok((ll_try, g_try, info_try)) = eval(&beta_next, true) {
+                let obj_try = ll_try - pen_penalty(&beta_next);
+                if obj_try.is_finite() && obj_try >= obj_curr - 1e-12 * (1.0 + obj_curr.abs()) {
+                    let obj_diff = (obj_try - obj_curr).abs();
+                    beta.copy_from_slice(&beta_next);
+                    ll_curr = ll_try;
+                    obj_curr = obj_try;
+                    grad = g_try;
+                    info = info_try;
+                    accepted = true;
+                    if (alpha_step * step_norm) <= tol && obj_diff <= tol * (1.0 + obj_curr.abs()) {
+                        converged = true;
+                    }
+                    break;
+                }
+            }
+            alpha_step *= 0.5;
+        }
+
+        if !accepted {
+            // Try a tiny gradient-ascent nudge before declaring stagnation.
+            converged = grad_norm <= tol * 1e3;
+            break;
+        }
+        if converged {
+            break;
+        }
+    }
+
+    if lambda2 > 0.0 {
+        for j in 0..p {
+            info[(j, j)] += lambda2;
+        }
+    }
+
+    Ok(NewtonResult {
+        beta,
+        ll_unpen: ll_curr,
+        ll_null,
+        grad_null,
+        info_null,
+        info_final: info,
+        converged,
+        iterations,
+    })
+}
+
+/// Residuals and baseline hazards produced in a single post-fit sweep.
+struct CoxPostFit {
+    baselines: Vec<StratumBaseline>,
+    martingale: Vec<f64>,
+    deviance: Vec<f64>,
+    score_res: Mat<f64>,
+    schoenfeld_times: Vec<f64>,
+    schoenfeld_res: Mat<f64>,
+}
+
+/// Compute exact baseline cumulative hazards per stratum, Martingale, Deviance, Score (O(np)),
+/// and unscaled Schoenfeld residuals.
+fn compute_cox_postfit(prep: &CoxPrepared, beta: &[f64]) -> CoxPostFit {
+    let n = prep.n;
+    let p = prep.p;
+
+    let mut eta = vec![0.0_f64; n];
+    for (i, slot) in eta.iter_mut().enumerate() {
+        let row = prep.row(i);
+        *slot = row.iter().zip(beta.iter()).map(|(&x, &b)| x * b).sum();
+    }
+    let mean_linpred: f64 = prep
+        .x_mean
+        .iter()
+        .zip(beta.iter())
+        .map(|(&m, &b)| m * b)
+        .sum();
+    let uncenter_scale = (-mean_linpred).exp();
+
+    let mut baselines = Vec::with_capacity(prep.strata.len());
+    let mut martingale = vec![0.0_f64; n];
+    let mut deviance = vec![0.0_f64; n];
+    let mut score_res = Mat::<f64>::zeros(n, p);
+    let mut sch_entries: Vec<(f64, Vec<f64>)> = Vec::new();
+
+    for stratum in &prep.strata {
+        let n_blocks = stratum.blocks.len();
+        // Descending pass: precompute per-block (s_after_0, s_after_1, d_0, d_1, w_ev, m_ev).
+        struct BlockStats {
+            time: f64,
+            s_after_0: f64,
+            s_after_1: Vec<f64>,
+            d_0: f64,
+            d_1: Vec<f64>,
+            w_ev: f64,
+            m_ev: usize,
+            b_start: usize,
+            b_end: usize,
+        }
+
+        let mut stats_desc = Vec::with_capacity(n_blocks);
+        let mut s_after_0 = 0.0_f64;
+        let mut s_after_1 = vec![0.0_f64; p];
+
+        for &(b_start, b_end) in &stratum.blocks {
+            let block = &stratum.desc_indices[b_start..b_end];
+            let time = prep.durations[block[0]];
+            let mut d_0 = 0.0_f64;
+            let mut d_1 = vec![0.0_f64; p];
+            let mut w_ev = 0.0_f64;
+            let mut m_ev = 0usize;
+
+            for &i in block {
+                let wi = prep.weights[i];
+                let ri = wi * eta[i].exp();
+                let xi = prep.row(i);
+                if prep.events[i] {
+                    m_ev += 1;
+                    w_ev += wi;
+                    d_0 += ri;
+                    for a in 0..p {
+                        d_1[a] += ri * xi[a];
+                    }
+                } else {
+                    s_after_0 += ri;
+                    for a in 0..p {
+                        s_after_1[a] += ri * xi[a];
+                    }
+                }
+            }
+
+            stats_desc.push(BlockStats {
+                time,
+                s_after_0,
+                s_after_1: s_after_1.clone(),
+                d_0,
+                d_1: d_1.clone(),
+                w_ev,
+                m_ev,
+                b_start,
+                b_end,
+            });
+
+            if m_ev > 0 {
+                s_after_0 += d_0;
+                for a in 0..p {
+                    s_after_1[a] += d_1[a];
+                }
+            }
+        }
+
+        // Ascending pass over blocks (reversing stats_desc): accumulate baseline hazard & residuals.
+        let mut timeline = Vec::new();
+        let mut centered_cum_h = Vec::new();
+        let mut uncentered_cum_h = Vec::new();
+        let mut baseline_surv = Vec::new();
+
+        let mut h_cum = 0.0_f64;
+        let mut m_cum = vec![0.0_f64; p];
+        let mut xbar_avg = vec![0.0_f64; p];
+        let mut dh_ev_self_vec = vec![0.0_f64; p];
+
+        for st in stats_desc.into_iter().rev() {
+            let h_prev = h_cum;
+            let m_prev = m_cum.clone();
+
+            let mut dh_full = 0.0_f64;
+            let mut dh_ev_self = 0.0_f64;
+            xbar_avg.fill(0.0);
+            dh_ev_self_vec.fill(0.0);
+
+            if st.m_ev > 0 {
+                match prep.tie_method {
+                    TieMethod::Breslow | TieMethod::Exact => {
+                        let s0 = st.s_after_0 + st.d_0;
+                        dh_full = st.w_ev / s0;
+                        dh_ev_self = dh_full;
+                        for a in 0..p {
+                            let xba = (st.s_after_1[a] + st.d_1[a]) / s0;
+                            xbar_avg[a] = xba;
+                            dh_ev_self_vec[a] = dh_full * xba;
+                            m_cum[a] += dh_full * xba;
+                        }
+                        h_cum += dh_full;
+                    }
+                    TieMethod::Efron => {
+                        let w_bar = st.w_ev / (st.m_ev as f64);
+                        for l in 0..st.m_ev {
+                            let rem_frac = ((st.m_ev - l) as f64) / (st.m_ev as f64);
+                            let a_l = st.s_after_0 + rem_frac * st.d_0;
+                            let dh_l = w_bar / a_l;
+                            dh_full += dh_l;
+                            dh_ev_self += rem_frac * dh_l;
+                            for a in 0..p {
+                                let xba = (st.s_after_1[a] + rem_frac * st.d_1[a]) / a_l;
+                                xbar_avg[a] += xba / (st.m_ev as f64);
+                                dh_ev_self_vec[a] += rem_frac * dh_l * xba;
+                                m_cum[a] += dh_l * xba;
+                            }
+                        }
+                        h_cum += dh_full;
+                    }
+                }
+
+                timeline.push(st.time);
+                centered_cum_h.push(h_cum);
+                let h_unc = h_cum * uncenter_scale;
+                uncentered_cum_h.push(h_unc);
+                baseline_surv.push((-h_unc).exp().clamp(0.0, 1.0));
+            }
+
+            let block = &stratum.desc_indices[st.b_start..st.b_end];
+            for &i in block {
+                let xi = prep.row(i);
+                let risk_i = eta[i].exp();
+                let is_ev = prep.events[i];
+
+                // Martingale & deviance residuals
+                let h_i_eff = if is_ev && prep.tie_method == TieMethod::Efron {
+                    h_prev + dh_ev_self
+                } else {
+                    h_cum
+                };
+                let delta_i = if is_ev { 1.0 } else { 0.0 };
+                let mart = delta_i - h_i_eff * risk_i;
+                martingale[i] = mart;
+
+                let dev_arg = if is_ev {
+                    let diff = (1.0 - mart).max(1e-300);
+                    -2.0 * (mart + diff.ln())
+                } else {
+                    -2.0 * mart
+                };
+                deviance[i] = if mart == 0.0 {
+                    0.0
+                } else {
+                    mart.signum() * dev_arg.max(0.0).sqrt()
+                };
+
+                // Exact Lin-Wei / Therneau-Grambsch score residual R_i^score
+                if is_ev {
+                    let mut sch_row = Vec::with_capacity(p);
+                    for a in 0..p {
+                        let s_a = xi[a] - xbar_avg[a];
+                        sch_row.push(s_a);
+                        let h_term =
+                            (h_prev + dh_ev_self) * xi[a] - (m_prev[a] + dh_ev_self_vec[a]);
+                        score_res[(i, a)] = s_a - risk_i * h_term;
+                    }
+                    sch_entries.push((st.time, sch_row));
+                } else {
+                    for a in 0..p {
+                        score_res[(i, a)] = -risk_i * (h_cum * xi[a] - m_cum[a]);
+                    }
+                }
+            }
+        }
+
+        baselines.push(StratumBaseline {
+            stratum_id: stratum.stratum_id,
+            timeline,
+            cumulative_hazard: uncentered_cum_h,
+            centered_cumulative_hazard: centered_cum_h,
+            baseline_survival: baseline_surv,
+        });
+    }
+
+    // Sort Schoenfeld entries chronologically across all strata.
+    sch_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let n_ev = sch_entries.len();
+    let mut schoenfeld_times = Vec::with_capacity(n_ev);
+    let mut schoenfeld_res = Mat::<f64>::zeros(n_ev, p);
+    for (k, (t, row)) in sch_entries.into_iter().enumerate() {
+        schoenfeld_times.push(t);
+        for (a, &val) in row.iter().enumerate() {
+            schoenfeld_res[(k, a)] = val;
+        }
+    }
+
+    CoxPostFit {
+        baselines,
+        martingale,
+        deviance,
+        score_res,
+        schoenfeld_times,
+        schoenfeld_res,
+    }
+}
+
+/// Compute Lin–Wei (1989) robust or cluster-robust sandwich covariance $I^{-1} B I^{-1}$.
+pub(crate) fn compute_lin_wei_vcov(
+    inv_info: MatRef<'_, f64>,
+    score_res: MatRef<'_, f64>,
+    weights: &[f64],
+    clusters: Option<&[usize]>,
+) -> Mat<f64> {
+    let n = score_res.nrows();
+    let p = score_res.ncols();
+    let mut meat = Mat::<f64>::zeros(p, p);
+
+    match clusters {
+        Some(cluster_ids) => {
+            let mut sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+            for (i, &cid) in cluster_ids.iter().enumerate() {
+                let wi = weights[i];
+                let entry = sums.entry(cid).or_insert_with(|| vec![0.0_f64; p]);
+                for (a, slot) in entry.iter_mut().enumerate() {
+                    *slot += wi * score_res[(i, a)];
+                }
+            }
+            for u in sums.values() {
+                for a in 0..p {
+                    for b in a..p {
+                        meat[(a, b)] += u[a] * u[b];
+                    }
+                }
+            }
+        }
+        None => {
+            for (i, &wi) in weights.iter().enumerate().take(n) {
+                for a in 0..p {
+                    let ua = wi * score_res[(i, a)];
+                    for b in a..p {
+                        meat[(a, b)] += ua * (wi * score_res[(i, b)]);
+                    }
+                }
+            }
+        }
+    }
+
+    for a in 0..p {
+        for b in (a + 1)..p {
+            meat[(b, a)] = meat[(a, b)];
+        }
+    }
+
+    let tmp = mat_mul(inv_info, meat.as_ref());
+    let mut vcov = mat_mul(tmp.as_ref(), inv_info);
+    symmetrize(&mut vcov);
+    vcov
+}
+
+impl CoxPhModel {
+    /// Fit a semi-parametric Cox Proportional Hazards model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs, zero uncensored events, singular information matrix,
+    /// or numerical instability.
+    pub fn fit(
+        x: MatRef<'_, f64>,
+        durations: &[f64],
+        events: &[bool],
+        config: &CoxConfig,
+    ) -> SoResult<CoxPhFit> {
+        let prep = CoxPrepared::from_inputs(x, durations, events, config)?;
+        let p = prep.p;
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+
+        let newton = run_penalized_newton(
+            p,
+            config.penalizer,
+            config.l1_ratio,
+            config.max_iter,
+            config.tol,
+            |b, need_info| prep.eval_ll_grad_info(b, need_info),
+        )?;
+
+        let (naive_vcov, _) = invert_info_matrix(newton.info_final.as_ref())?;
+        let post = compute_cox_postfit(&prep, &newton.beta);
+        let robust_vcov = compute_lin_wei_vcov(
+            naive_vcov.as_ref(),
+            post.score_res.as_ref(),
+            &prep.weights,
+            config.clusters.as_deref(),
+        );
+
+        let use_robust = config.robust || config.clusters.is_some();
+        let active_vcov = if use_robust {
+            robust_vcov.clone()
+        } else {
+            naive_vcov.clone()
+        };
+
+        let std_errors = std_errors_from_vcov(active_vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            build_wald_inference(&newton.beta, &std_errors, config.alpha)?;
+
+        let hazard_ratios: Vec<f64> = newton.beta.iter().map(|&b| b.exp()).collect();
+        let mut hazard_ratio_conf_int = Vec::with_capacity(p);
+        for ci in &conf_int {
+            hazard_ratio_conf_int.push(ConfInt::new(ci.lower.exp(), ci.upper.exp(), ci.level)?);
+        }
+
+        // Global LR, Wald, and Score tests (df = p).
+        let df_p = p as f64;
+        let lr_stat = (2.0 * (newton.ll_unpen - newton.ll_null)).max(0.0);
+        let lr_test = HypothesisTest {
+            test_name: "Cox PH Likelihood-Ratio test".to_owned(),
+            statistic: lr_stat,
+            p_value: chisq_sf(lr_stat, df_p)?,
+            df: Some(df_p),
+            alternative: Alternative::TwoSided,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+
+        let wald_stat = match invert_info_matrix(active_vcov.as_ref()) {
+            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
+            Err(_) => 0.0,
+        };
+        let wald_test = HypothesisTest {
+            test_name: "Cox PH Wald test".to_owned(),
+            statistic: wald_stat,
+            p_value: chisq_sf(wald_stat, df_p)?,
+            df: Some(df_p),
+            alternative: Alternative::TwoSided,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+
+        let score_stat = match invert_info_matrix(newton.info_null.as_ref()) {
+            Ok((i0_inv, _)) => quad_form(&newton.grad_null, i0_inv.as_ref()).max(0.0),
+            Err(_) => 0.0,
+        };
+        let score_test = HypothesisTest {
+            test_name: "Cox PH Score (Log-Rank) test".to_owned(),
+            statistic: score_stat,
+            p_value: chisq_sf(score_stat, df_p)?,
+            df: Some(df_p),
+            alternative: Alternative::TwoSided,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+
+        // Training Harrell concordance index (higher -eta = longer survival).
+        let neg_eta: Vec<f64> = (0..prep.n)
+            .map(|i| {
+                let row = prep.row(i);
+                -row.iter()
+                    .zip(newton.beta.iter())
+                    .map(|(&xij, &bj)| xij * bj)
+                    .sum::<f64>()
+            })
+            .collect();
+        let concordance = concordance_index(durations, events, &neg_eta).unwrap_or(0.5);
+
+        // Scaled Schoenfeld residuals: beta_hat + n_events * I^{-1} s_k.
+        let n_events = post.schoenfeld_times.len();
+        let mut scaled_schoenfeld = Mat::<f64>::zeros(n_events, p);
+        let d_f = n_events as f64;
+        for k in 0..n_events {
+            let s_k: Vec<f64> = (0..p).map(|j| post.schoenfeld_res[(k, j)]).collect();
+            let step = mat_vec_mul(naive_vcov.as_ref(), &s_k);
+            for j in 0..p {
+                scaled_schoenfeld[(k, j)] = newton.beta[j] + d_f * step[j];
+            }
+        }
+
+        // Precompute pooled KM transform 1 - S_KM(t_k) at event times for cox_zph_test.
+        let km_pooled = KaplanMeier::fit(durations, events, None, config.alpha)?;
+        let km_transform_at_events: Vec<f64> = post
+            .schoenfeld_times
+            .iter()
+            .map(|&t| 1.0 - km_pooled.survival_at(t))
+            .collect();
+
+        Ok(CoxPhFit {
+            coefficients: newton.beta,
+            hazard_ratios,
+            vcov: active_vcov,
+            naive_vcov,
+            robust_vcov,
+            std_errors,
+            z_values,
+            p_values,
+            conf_int,
+            hazard_ratio_conf_int,
+            log_partial_likelihood: newton.ll_unpen,
+            null_log_partial_likelihood: newton.ll_null,
+            concordance,
+            lr_test,
+            wald_test,
+            score_test,
+            baseline_hazards: post.baselines,
+            martingale_residuals: post.martingale,
+            deviance_residuals: post.deviance,
+            score_residuals: post.score_res,
+            schoenfeld_times: post.schoenfeld_times,
+            schoenfeld_residuals: post.schoenfeld_res,
+            scaled_schoenfeld_residuals: scaled_schoenfeld,
+            x_mean: prep.x_mean,
+            col_names,
+            tie_method: config.tie_method,
+            robust: use_robust,
+            n_obs: prep.n,
+            n_events,
+            converged: newton.converged,
+            iterations: newton.iterations,
+            alpha: config.alpha,
+            encoding: None,
+            dropped_intercept: false,
+            km_transform_at_events,
+        })
+    }
+
+    /// Fit a Cox Proportional Hazards model from a Wilkinson–Rogers RHS formula string and
+    /// a zero-copy [`TableView`].
+    ///
+    /// Automatically strips any formula-generated `(Intercept)` column (which is absorbed into
+    /// the nonparametric baseline hazard $h_0(t)$).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if formula parsing, column extraction, or Cox estimation fails.
+    pub fn fit_formula(
+        formula: &str,
+        table: &TableView<'_>,
+        duration_col: &str,
+        event_col: &str,
+        config: &CoxConfig,
+    ) -> SoResult<CoxPhFit> {
+        let normalized = if formula.contains('~') {
+            formula.to_owned()
+        } else {
+            format!("~ {formula}")
+        };
+        let parsed = Formula::parse(&normalized)?;
+        let dm = parsed.materialize(table, MissingPolicy::Omit)?;
+
+        let dur_all = table.f64_column(duration_col)?;
+        let ev_all = extract_event_column(table, event_col)?;
+
+        let durations: Vec<f64> = dm.kept_rows.iter().map(|&r| dur_all[r]).collect();
+        let events: Vec<bool> = dm.kept_rows.iter().map(|&r| ev_all[r]).collect();
+
+        // Drop `(Intercept)` if generated by the formula.
+        let has_int = dm.col_names.first().is_some_and(|c| c == "(Intercept)");
+        let (x_mat, col_names) = if has_int {
+            let p_eff = dm.ncols().saturating_sub(1);
+            if p_eff == 0 {
+                return Err(SoError::InvalidInput(
+                    "CoxPhModel::fit_formula requires at least one non-intercept covariate"
+                        .to_owned(),
+                ));
+            }
+            let stripped = Mat::from_fn(dm.nrows(), p_eff, |i, j| dm.x[(i, j + 1)]);
+            (stripped, dm.col_names[1..].to_vec())
+        } else {
+            (dm.x.clone(), dm.col_names.clone())
+        };
+
+        // Subset optional strata/weights/clusters to kept_rows.
+        let mut eff_cfg = config.clone();
+        eff_cfg.col_names = Some(col_names);
+        if let Some(ref strata) = config.strata {
+            if strata.len() != table.nrows() {
+                return Err(SoError::DimensionMismatch {
+                    context: "CoxConfig::strata".to_owned(),
+                    expected: table.nrows(),
+                    actual: strata.len(),
+                });
+            }
+            eff_cfg.strata = Some(dm.kept_rows.iter().map(|&r| strata[r]).collect());
+        }
+        if let Some(ref weights) = config.weights {
+            if weights.len() != table.nrows() {
+                return Err(SoError::DimensionMismatch {
+                    context: "CoxConfig::weights".to_owned(),
+                    expected: table.nrows(),
+                    actual: weights.len(),
+                });
+            }
+            eff_cfg.weights = Some(dm.kept_rows.iter().map(|&r| weights[r]).collect());
+        }
+        if let Some(ref clusters) = config.clusters {
+            if clusters.len() != table.nrows() {
+                return Err(SoError::DimensionMismatch {
+                    context: "CoxConfig::clusters".to_owned(),
+                    expected: table.nrows(),
+                    actual: clusters.len(),
+                });
+            }
+            eff_cfg.clusters = Some(dm.kept_rows.iter().map(|&r| clusters[r]).collect());
+        }
+
+        let mut fit = Self::fit(x_mat.as_ref(), &durations, &events, &eff_cfg)?;
+        fit.encoding = Some(dm.encoding);
+        fit.dropped_intercept = has_int;
+        Ok(fit)
+    }
+}
+
+impl CoxPhFit {
+    /// Predict centered partial hazard $\exp\bigl((x_i - \bar{x})^\top \hat{\beta}\bigr)$
+    /// matching `lifelines.CoxPHFitter.predict_partial_hazard` and R `predict.coxph(type = "risk")`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] or [`SoError::NonFiniteInput`] on invalid `x`.
+    pub fn predict_partial_hazard(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let p = self.coefficients.len();
+        if x.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "CoxPhFit::predict_partial_hazard columns".to_owned(),
+                expected: p,
+                actual: x.ncols(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        let n = x.nrows();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut lin = 0.0_f64;
+            for j in 0..p {
+                lin += (x[(i, j)] - self.x_mean[j]) * self.coefficients[j];
+            }
+            out.push(lin.exp());
+        }
+        Ok(out)
+    }
+
+    /// Predict the uncentered linear predictor $x_i^\top \hat{\beta}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] or [`SoError::NonFiniteInput`] on invalid `x`.
+    pub fn predict_linear_predictor(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let p = self.coefficients.len();
+        if x.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "CoxPhFit::predict_linear_predictor columns".to_owned(),
+                expected: p,
+                actual: x.ncols(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        let n = x.nrows();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut lin = 0.0_f64;
+            for j in 0..p {
+                lin += x[(i, j)] * self.coefficients[j];
+            }
+            out.push(lin);
+        }
+        Ok(out)
+    }
+
+    /// Predict subject-specific survival probabilities $\hat{S}(t \mid x_i) = \exp(-\hat{H}_{0,s}(t) e^{x_i^\top \hat{\beta}})$
+    /// across query `times`, returning a `(x.nrows(), times.len())` matrix.
+    ///
+    /// Uses `stratum_id` (defaulting to the first/only stratum when `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on dimension mismatch, non-finite inputs, or unknown `stratum_id`.
+    pub fn predict_survival_function(
+        &self,
+        x: MatRef<'_, f64>,
+        times: &[f64],
+        stratum_id: Option<usize>,
+    ) -> SoResult<Mat<f64>> {
+        validate_finite_slice("times", times)?;
+        let ph = self.predict_partial_hazard(x)?;
+        let baseline = match stratum_id {
+            Some(sid) => self
+                .baseline_hazards
+                .iter()
+                .find(|b| b.stratum_id == sid)
+                .ok_or_else(|| {
+                    SoError::InvalidInput(format!("stratum_id {sid} not found in CoxPhFit"))
+                })?,
+            None => self.baseline_hazards.first().ok_or_else(|| {
+                SoError::InvalidInput("CoxPhFit has no fitted baseline hazards".to_owned())
+            })?,
+        };
+
+        let n = x.nrows();
+        let m = times.len();
+        let h0_at_times: Vec<f64> = times
+            .iter()
+            .map(|&t| baseline.centered_cum_hazard_at(t))
+            .collect();
+
+        let mut surv = Mat::<f64>::zeros(n, m);
+        for (i, &ph_i) in ph.iter().enumerate() {
+            for (k, &h0) in h0_at_times.iter().enumerate() {
+                surv[(i, k)] = (-h0 * ph_i).exp().clamp(0.0, 1.0);
+            }
+        }
+        Ok(surv)
+    }
+
+    /// Run the Grambsch–Therneau (1994) proportional hazards assumption test using scaled
+    /// Schoenfeld residuals (matching R `survival::cox.zph`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if fewer than 2 events exist or `ZphTransform::Log` encounters a non-positive event time.
+    pub fn cox_zph_test(&self, transform: ZphTransform) -> SoResult<CoxZphResult> {
+        cox_zph_test(self, transform)
+    }
+
+    /// Build a formatted [`SummaryTable`] of fitted Cox PH log-hazard ratios and model diagnostics.
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let metadata = vec![
+            ("Observations".to_owned(), format!("{}", self.n_obs)),
+            ("Events".to_owned(), format!("{}", self.n_events)),
+            (
+                "Partial log-likelihood".to_owned(),
+                format!("{:.4}", self.log_partial_likelihood),
+            ),
+            ("Concordance".to_owned(), format!("{:.4}", self.concordance)),
+            (
+                "LR test".to_owned(),
+                format!(
+                    "{:.4} (p = {:.4})",
+                    self.lr_test.statistic, self.lr_test.p_value
+                ),
+            ),
+            (
+                "Wald test".to_owned(),
+                format!(
+                    "{:.4} (p = {:.4})",
+                    self.wald_test.statistic, self.wald_test.p_value
+                ),
+            ),
+            (
+                "Score test".to_owned(),
+                format!(
+                    "{:.4} (p = {:.4})",
+                    self.score_test.statistic, self.score_test.p_value
+                ),
+            ),
+        ];
+        let mut notes = vec![format!("Tie method: {:?}", self.tie_method)];
+        if self.robust {
+            notes.push("Standard errors: Lin-Wei robust/clustered sandwich".to_owned());
+        } else {
+            notes.push("Standard errors: inverse observed information".to_owned());
+        }
+        build_summary_table(&SummarySpec {
+            title: "Cox Proportional Hazards Results",
+            metadata,
+            col_names: &self.col_names,
+            estimates: &self.coefficients,
+            std_errors: &self.std_errors,
+            z_values: &self.z_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+            notes,
+        })
+    }
+}
+
+/// Perform the Grambsch–Therneau (1994) proportional hazards assumption test on a fitted
+/// [`CoxPhFit`], returning both per-covariate 1-df $\chi^2$ tests and the global $p$-df $\chi^2$
+/// test matching R `survival::cox.zph`.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if fewer than 2 events exist, time transformation fails (e.g., `Log` on
+/// non-positive times), or transformed times have zero variance.
+pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphResult> {
+    let d = fit.schoenfeld_times.len();
+    let p = fit.coefficients.len();
+    if d < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "cox_zph_test (events)".to_owned(),
+            required: 2,
+            actual: d,
+        });
+    }
+
+    let g: Vec<f64> = match transform {
+        ZphTransform::KaplanMeier => fit.km_transform_at_events.clone(),
+        ZphTransform::Rank => {
+            // Average ranks for tied event times (matching R `rank(times)`).
+            let mut ranks = vec![0.0_f64; d];
+            let mut pos = 0usize;
+            while pos < d {
+                let t = fit.schoenfeld_times[pos];
+                let start = pos;
+                while pos < d && fit.schoenfeld_times[pos] == t {
+                    pos += 1;
+                }
+                let avg_rank = 0.5 * ((start + 1 + pos) as f64);
+                for slot in &mut ranks[start..pos] {
+                    *slot = avg_rank;
+                }
+            }
+            ranks
+        }
+        ZphTransform::Identity => fit.schoenfeld_times.clone(),
+        ZphTransform::Log => {
+            let mut out = Vec::with_capacity(d);
+            for (idx, &t) in fit.schoenfeld_times.iter().enumerate() {
+                if t <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "ZphTransform::Log requires strictly positive event times; got {t} at event {idx}"
+                    )));
+                }
+                out.push(t.ln());
+            }
+            out
+        }
+    };
+
+    let d_f = d as f64;
+    let g_mean = g.iter().sum::<f64>() / d_f;
+    let g_centered: Vec<f64> = g.iter().map(|&v| v - g_mean).collect();
+    let g_ss: f64 = g_centered.iter().map(|&v| v * v).sum();
+    if g_ss <= 0.0 || !g_ss.is_finite() {
+        return Err(SoError::InvalidInput(
+            "cox_zph_test: transformed event times have zero variance".to_owned(),
+        ));
+    }
+
+    // u = sum_k (g_k - g_bar) s_k, where s_k are unscaled Schoenfeld residuals.
+    let mut u = vec![0.0_f64; p];
+    for (k, &gk) in g_centered.iter().enumerate() {
+        for (j, slot) in u.iter_mut().enumerate() {
+            *slot += gk * fit.schoenfeld_residuals[(k, j)];
+        }
+    }
+
+    // Scaled Schoenfeld numerator v = I^{-1} u; global T = (d / g_ss) * u^T I^{-1} u.
+    let v = mat_vec_mul(fit.naive_vcov.as_ref(), &u);
+    let global_stat = ((d_f / g_ss)
+        * u.iter()
+            .zip(v.iter())
+            .map(|(&uj, &vj)| uj * vj)
+            .sum::<f64>())
+    .max(0.0);
+    let global_df = p as f64;
+    let global_test = HypothesisTest {
+        test_name: "Grambsch-Therneau Global PH Test".to_owned(),
+        statistic: global_stat,
+        p_value: chisq_sf(global_stat, global_df)?,
+        df: Some(global_df),
+        alternative: Alternative::TwoSided,
+        estimate: None,
+        null_value: Some(0.0),
+        conf_int: None,
+    };
+
+    // Per-covariate chi-square T_j = (d / g_ss) * v_j^2 / (I^{-1})_{jj} and Pearson rho_j.
+    let mut covariates = Vec::with_capacity(p);
+    for j in 0..p {
+        let var_j = fit.naive_vcov[(j, j)];
+        let chisq_j = if var_j > 0.0 {
+            ((d_f / g_ss) * v[j] * v[j] / var_j).max(0.0)
+        } else {
+            0.0
+        };
+        let p_j = chisq_sf(chisq_j, 1.0)?;
+
+        // Pearson correlation between g_centered and scaled_schoenfeld[:, j].
+        let mut r_mean = 0.0_f64;
+        for k in 0..d {
+            r_mean += fit.scaled_schoenfeld_residuals[(k, j)];
+        }
+        r_mean /= d_f;
+        let mut cov_gr = 0.0_f64;
+        let mut r_ss = 0.0_f64;
+        for (k, &gk) in g_centered.iter().enumerate() {
+            let dr = fit.scaled_schoenfeld_residuals[(k, j)] - r_mean;
+            cov_gr += gk * dr;
+            r_ss += dr * dr;
+        }
+        let rho_j = if r_ss > 0.0 {
+            (cov_gr / (g_ss * r_ss).sqrt()).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        covariates.push(ZphCovariateRow {
+            name: fit.col_names[j].clone(),
+            rho: rho_j,
+            chisq: chisq_j,
+            df: 1.0,
+            p_value: p_j,
+        });
+    }
+
+    Ok(CoxZphResult {
+        transform,
+        covariates,
+        global_test,
+    })
+}
+
+// ============================================================================
+// Andersen–Gill Counting-Process Time-Varying Covariate Cox Model
+// ============================================================================
+
+/// Andersen–Gill counting-process `(start, stop, event)` time-varying Cox model namespace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoxTimeVarying;
+
+/// Fitted Andersen–Gill counting-process time-varying Cox regression model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoxTimeVaryingFit {
+    /// Estimated log-hazard-ratio coefficients $\hat{\beta} \in \mathbb{R}^p$.
+    pub coefficients: Vec<f64>,
+    /// Hazard ratios $\exp(\hat{\beta}_j)$.
+    pub hazard_ratios: Vec<f64>,
+    /// Active covariance matrix (subject-clustered robust when `id` or `robust` is set, else `naive_vcov`).
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Classical inverse observed information covariance $I(\hat{\beta})^{-1}$.
+    #[serde(with = "serde_mat")]
+    pub naive_vcov: Mat<f64>,
+    /// Lin–Wei / Andersen–Gill subject-clustered sandwich covariance.
+    #[serde(with = "serde_mat")]
+    pub robust_vcov: Mat<f64>,
+    /// Active standard errors.
+    pub std_errors: Vec<f64>,
+    /// Wald $z$-statistics.
+    pub z_values: Vec<f64>,
+    /// Two-sided Wald p-values.
+    pub p_values: Vec<f64>,
+    /// Parameter confidence intervals.
+    pub conf_int: Vec<ConfInt>,
+    /// Maximized unpenalized partial log-likelihood $\ell(\hat{\beta})$.
+    pub log_partial_likelihood: f64,
+    /// Null partial log-likelihood $\ell(0)$.
+    pub null_log_partial_likelihood: f64,
+    /// Global likelihood-ratio test.
+    pub lr_test: HypothesisTest,
+    /// Global Wald test.
+    pub wald_test: HypothesisTest,
+    /// Global score test.
+    pub score_test: HypothesisTest,
+    /// Per-stratum baseline cumulative hazards.
+    pub baseline_hazards: Vec<StratumBaseline>,
+    /// Interval-level score residuals $\in \mathbb{R}^{n_{\text{intervals}} \times p}$.
+    #[serde(with = "serde_mat")]
+    pub score_residuals: Mat<f64>,
+    /// Weighted covariate means used for centering.
+    pub x_mean: Vec<f64>,
+    /// Covariate column names.
+    pub col_names: Vec<String>,
+    /// Number of counting-process intervals.
+    pub n_intervals: usize,
+    /// Number of distinct subjects (equals `n_intervals` when `id` is omitted).
+    pub n_subjects: usize,
+    /// Number of uncensored events.
+    pub n_events: usize,
+    /// Whether the solver converged cleanly.
+    pub converged: bool,
+    /// Outer Newton iterations completed.
+    pub iterations: usize,
+    /// Significance level $\alpha$.
+    pub alpha: f64,
+}
+
+struct AgStratum {
+    stratum_id: usize,
+    /// Interval indices sorted descending by `stop`.
+    by_stop_desc: Vec<usize>,
+    /// Interval indices sorted descending by `start`.
+    by_start_desc: Vec<usize>,
+    /// Distinct event times in **descending** order with event indices `(time, Vec<usize>)`.
+    event_blocks_desc: Vec<(f64, Vec<usize>)>,
+}
+
+struct AgPrepared {
+    n: usize,
+    p: usize,
+    x_centered_rm: Vec<f64>,
+    x_mean: Vec<f64>,
+    start: Vec<f64>,
+    stop: Vec<f64>,
+    events: Vec<bool>,
+    weights: Vec<f64>,
+    strata: Vec<AgStratum>,
+    tie_method: TieMethod,
+}
+
+impl AgPrepared {
+    #[inline]
+    fn row(&self, i: usize) -> &[f64] {
+        let base = i * self.p;
+        &self.x_centered_rm[base..(base + self.p)]
+    }
+
+    fn eval_ll_grad_info(
+        &self,
+        beta: &[f64],
+        need_info: bool,
+    ) -> SoResult<(f64, Vec<f64>, Mat<f64>)> {
+        let p = self.p;
+        let mut eta = vec![0.0_f64; self.n];
+        for (i, slot) in eta.iter_mut().enumerate() {
+            let row = self.row(i);
+            let mut lin = 0.0_f64;
+            for (&xij, &bj) in row.iter().zip(beta.iter()) {
+                lin += xij * bj;
+            }
+            if !lin.is_finite() || lin.abs() > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "Andersen-Gill linear predictor overflowed safe exp range".to_owned(),
+                ));
+            }
+            *slot = lin;
+        }
+
+        let mut ll = 0.0_f64;
+        let mut grad = vec![0.0_f64; p];
+        let mut info = Mat::<f64>::zeros(p, p);
+
+        let mut s1 = vec![0.0_f64; p];
+        let mut s2 = vec![0.0_f64; p * p];
+        let mut d1 = vec![0.0_f64; p];
+        let mut d2 = vec![0.0_f64; p * p];
+        let mut xd = vec![0.0_f64; p];
+        let mut xbar = vec![0.0_f64; p];
+        let mut active = vec![false; self.n];
+        let mut active_list: Vec<usize> = Vec::new();
+
+        for stratum in &self.strata {
+            if stratum.event_blocks_desc.is_empty() {
+                continue;
+            }
+            let eta_shift = stratum
+                .by_stop_desc
+                .iter()
+                .map(|&i| eta[i])
+                .fold(f64::NEG_INFINITY, f64::max);
+
+            let mut s0 = 0.0_f64;
+            let mut s0_peak = 0.0_f64;
+            s1.fill(0.0);
+            s2.fill(0.0);
+            active_list.clear();
+
+            let mut add_ptr = 0usize;
+            let mut rem_ptr = 0usize;
+            let n_s = stratum.by_stop_desc.len();
+
+            for (t_ev, ev_indices) in &stratum.event_blocks_desc {
+                let t_ev = *t_ev;
+
+                // 1. Add all intervals entering the descending risk set: stop_i >= t_ev.
+                while add_ptr < n_s {
+                    let idx = stratum.by_stop_desc[add_ptr];
+                    if self.stop[idx] >= t_ev {
+                        active[idx] = true;
+                        active_list.push(idx);
+                        let ri = self.weights[idx] * (eta[idx] - eta_shift).exp();
+                        let xi = self.row(idx);
+                        s0 += ri;
+                        s0_peak = s0_peak.max(s0);
+                        for a in 0..p {
+                            let xia = xi[a];
+                            s1[a] += ri * xia;
+                            if need_info {
+                                let base = a * p;
+                                for b in a..p {
+                                    s2[base + b] += ri * xia * xi[b];
+                                }
+                            }
+                        }
+                        add_ptr += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                // 2. Remove all intervals exiting the descending risk set: start_i >= t_ev.
+                let mut need_rebuild = false;
+                while rem_ptr < n_s {
+                    let idx = stratum.by_start_desc[rem_ptr];
+                    if self.start[idx] >= t_ev {
+                        if active[idx] {
+                            active[idx] = false;
+                            let ri = self.weights[idx] * (eta[idx] - eta_shift).exp();
+                            if ri > 0.25 * s0 {
+                                need_rebuild = true;
+                            } else {
+                                let xi = self.row(idx);
+                                s0 -= ri;
+                                for a in 0..p {
+                                    let xia = xi[a];
+                                    s1[a] -= ri * xia;
+                                    if need_info {
+                                        let base = a * p;
+                                        for b in a..p {
+                                            s2[base + b] -= ri * xia * xi[b];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rem_ptr += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Periodic cancellation-proof exact recomputation when removals threaten precision.
+                if need_rebuild || s0 <= 1e-6 * s0_peak {
+                    active_list.retain(|&idx| active[idx]);
+                    s0 = 0.0;
+                    s1.fill(0.0);
+                    s2.fill(0.0);
+                    for &idx in &active_list {
+                        let ri = self.weights[idx] * (eta[idx] - eta_shift).exp();
+                        let xi = self.row(idx);
+                        s0 += ri;
+                        for a in 0..p {
+                            let xia = xi[a];
+                            s1[a] += ri * xia;
+                            if need_info {
+                                let base = a * p;
+                                for b in a..p {
+                                    s2[base + b] += ri * xia * xi[b];
+                                }
+                            }
+                        }
+                    }
+                    s0_peak = s0;
+                }
+
+                // 3. Accumulate event block sums at t_ev.
+                let m_ev = ev_indices.len();
+                let mut w_ev = 0.0_f64;
+                let mut e_d = 0.0_f64;
+                let mut d0 = 0.0_f64;
+                d1.fill(0.0);
+                d2.fill(0.0);
+                xd.fill(0.0);
+                for &i in ev_indices {
+                    let wi = self.weights[i];
+                    let ei = eta[i] - eta_shift;
+                    let ri = wi * ei.exp();
+                    let xi = self.row(i);
+                    w_ev += wi;
+                    e_d += wi * ei;
+                    d0 += ri;
+                    for a in 0..p {
+                        let xia = xi[a];
+                        xd[a] += wi * xia;
+                        d1[a] += ri * xia;
+                        if need_info {
+                            let base = a * p;
+                            for b in a..p {
+                                d2[base + b] += ri * xia * xi[b];
+                            }
+                        }
+                    }
+                }
+
+                match self.tie_method {
+                    TieMethod::Breslow => {
+                        if s0 <= 0.0 || !s0.is_finite() {
+                            return Err(SoError::NumericalInstability(
+                                "Andersen-Gill risk-set denominator vanished".to_owned(),
+                            ));
+                        }
+                        ll += e_d - w_ev * s0.ln();
+                        for a in 0..p {
+                            let xba = s1[a] / s0;
+                            xbar[a] = xba;
+                            grad[a] += xd[a] - w_ev * xba;
+                        }
+                        if need_info {
+                            for a in 0..p {
+                                let base = a * p;
+                                for b in a..p {
+                                    let v = s2[base + b] / s0 - xbar[a] * xbar[b];
+                                    info[(a, b)] += w_ev * v;
+                                }
+                            }
+                        }
+                    }
+                    TieMethod::Exact => {
+                        if m_ev == 1 {
+                            if s0 <= 0.0 || !s0.is_finite() {
+                                return Err(SoError::NumericalInstability(
+                                    "Andersen-Gill exact risk-set denominator vanished".to_owned(),
+                                ));
+                            }
+                            ll += e_d - s0.ln();
+                            for a in 0..p {
+                                let xba = s1[a] / s0;
+                                xbar[a] = xba;
+                                grad[a] += xd[a] - xba;
+                            }
+                            if need_info {
+                                for a in 0..p {
+                                    let base = a * p;
+                                    for b in a..p {
+                                        let v = s2[base + b] / s0 - xbar[a] * xbar[b];
+                                        info[(a, b)] += v;
+                                    }
+                                }
+                            }
+                        } else {
+                            active_list.retain(|&idx| active[idx]);
+                            let (log_ed, mu_d, sig_d) = exact_tie_block_dp(
+                                &self.x_centered_rm,
+                                p,
+                                &active_list,
+                                &eta,
+                                eta_shift,
+                                m_ev,
+                                need_info,
+                            );
+                            ll += e_d - log_ed;
+                            for a in 0..p {
+                                grad[a] += xd[a] - mu_d[a];
+                            }
+                            if need_info {
+                                for a in 0..p {
+                                    for b in a..p {
+                                        info[(a, b)] += sig_d[(a, b)];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TieMethod::Efron => {
+                        let w_bar = w_ev / (m_ev as f64);
+                        let s_non_0 = (s0 - d0).max(0.0);
+                        ll += e_d;
+                        for a in 0..p {
+                            grad[a] += xd[a];
+                        }
+                        for l in 0..m_ev {
+                            let rem_frac = ((m_ev - l) as f64) / (m_ev as f64);
+                            let a_l = s_non_0 + rem_frac * d0;
+                            if a_l <= 0.0 || !a_l.is_finite() {
+                                return Err(SoError::NumericalInstability(
+                                    "Andersen-Gill Efron denominator vanished".to_owned(),
+                                ));
+                            }
+                            ll -= w_bar * a_l.ln();
+                            for a in 0..p {
+                                let xba = ((s1[a] - d1[a]) + rem_frac * d1[a]) / a_l;
+                                xbar[a] = xba;
+                                grad[a] -= w_bar * xba;
+                            }
+                            if need_info {
+                                for a in 0..p {
+                                    let base = a * p;
+                                    for b in a..p {
+                                        let c_ab =
+                                            (s2[base + b] - d2[base + b]) + rem_frac * d2[base + b];
+                                        let v = c_ab / a_l - xbar[a] * xbar[b];
+                                        info[(a, b)] += w_bar * v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clear active flags for next stratum.
+            for &idx in &stratum.by_stop_desc {
+                active[idx] = false;
+            }
+        }
+
+        if need_info {
+            for a in 0..p {
+                for b in (a + 1)..p {
+                    info[(b, a)] = info[(a, b)];
+                }
+            }
+        }
+
+        Ok((ll, grad, info))
+    }
+}
+
+/// Compute per-stratum baseline hazards and exact O((n + m) log m) interval score residuals
+/// for Andersen–Gill counting-process Cox models via prefix-sum differences over `(start_i, stop_i]`.
+fn compute_ag_postfit(prep: &AgPrepared, beta: &[f64]) -> (Vec<StratumBaseline>, Mat<f64>) {
+    let n = prep.n;
+    let p = prep.p;
+
+    let mut eta = vec![0.0_f64; n];
+    for (i, slot) in eta.iter_mut().enumerate() {
+        let row = prep.row(i);
+        *slot = row.iter().zip(beta.iter()).map(|(&x, &b)| x * b).sum();
+    }
+    let mean_linpred: f64 = prep
+        .x_mean
+        .iter()
+        .zip(beta.iter())
+        .map(|(&m, &b)| m * b)
+        .sum();
+    let uncenter_scale = (-mean_linpred).exp();
+
+    let mut baselines = Vec::with_capacity(prep.strata.len());
+    let mut score_res = Mat::<f64>::zeros(n, p);
+    let mut active = vec![false; n];
+    let mut active_list: Vec<usize> = Vec::new();
+
+    for stratum in &prep.strata {
+        let n_s = stratum.by_stop_desc.len();
+        let n_ev_times = stratum.event_blocks_desc.len();
+
+        // Collect (time, dh, dh_xbar, xbar_avg, dh_ev_self, dh_ev_self_vec) descending, then reverse.
+        struct AgEventMeta {
+            time: f64,
+            dh_full: f64,
+            dh_xbar_full: Vec<f64>,
+            xbar_avg: Vec<f64>,
+            dh_ev_self: f64,
+            dh_ev_self_vec: Vec<f64>,
+        }
+
+        let mut meta_desc = Vec::with_capacity(n_ev_times);
+        let mut s0 = 0.0_f64;
+        let mut s0_peak = 0.0_f64;
+        let mut s1 = vec![0.0_f64; p];
+        let mut d1 = vec![0.0_f64; p];
+        active_list.clear();
+        let mut add_ptr = 0usize;
+        let mut rem_ptr = 0usize;
+
+        for (t_ev, ev_indices) in &stratum.event_blocks_desc {
+            let t_ev = *t_ev;
+            while add_ptr < n_s {
+                let idx = stratum.by_stop_desc[add_ptr];
+                if prep.stop[idx] >= t_ev {
+                    active[idx] = true;
+                    active_list.push(idx);
+                    let ri = prep.weights[idx] * eta[idx].exp();
+                    let xi = prep.row(idx);
+                    s0 += ri;
+                    s0_peak = s0_peak.max(s0);
+                    for a in 0..p {
+                        s1[a] += ri * xi[a];
+                    }
+                    add_ptr += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut need_rebuild = false;
+            while rem_ptr < n_s {
+                let idx = stratum.by_start_desc[rem_ptr];
+                if prep.start[idx] >= t_ev {
+                    if active[idx] {
+                        active[idx] = false;
+                        let ri = prep.weights[idx] * eta[idx].exp();
+                        if ri > 0.25 * s0 {
+                            need_rebuild = true;
+                        } else {
+                            let xi = prep.row(idx);
+                            s0 -= ri;
+                            for a in 0..p {
+                                s1[a] -= ri * xi[a];
+                            }
+                        }
+                    }
+                    rem_ptr += 1;
+                } else {
+                    break;
+                }
+            }
+            if need_rebuild || s0 <= 1e-6 * s0_peak {
+                active_list.retain(|&idx| active[idx]);
+                s0 = 0.0;
+                s1.fill(0.0);
+                for &idx in &active_list {
+                    let ri = prep.weights[idx] * eta[idx].exp();
+                    let xi = prep.row(idx);
+                    s0 += ri;
+                    for a in 0..p {
+                        s1[a] += ri * xi[a];
+                    }
+                }
+                s0_peak = s0;
+            }
+
+            let m_ev = ev_indices.len();
+            let mut w_ev = 0.0_f64;
+            let mut d0 = 0.0_f64;
+            d1.fill(0.0);
+            for &i in ev_indices {
+                let wi = prep.weights[i];
+                let ri = wi * eta[i].exp();
+                let xi = prep.row(i);
+                w_ev += wi;
+                d0 += ri;
+                for a in 0..p {
+                    d1[a] += ri * xi[a];
+                }
+            }
+
+            let mut dh_full = 0.0_f64;
+            let mut dh_xbar_full = vec![0.0_f64; p];
+            let mut xbar_avg = vec![0.0_f64; p];
+            let mut dh_ev_self = 0.0_f64;
+            let mut dh_ev_self_vec = vec![0.0_f64; p];
+
+            match prep.tie_method {
+                TieMethod::Breslow | TieMethod::Exact => {
+                    dh_full = w_ev / s0;
+                    dh_ev_self = dh_full;
+                    for a in 0..p {
+                        let xba = s1[a] / s0;
+                        xbar_avg[a] = xba;
+                        dh_xbar_full[a] = dh_full * xba;
+                        dh_ev_self_vec[a] = dh_full * xba;
+                    }
+                }
+                TieMethod::Efron => {
+                    let w_bar = w_ev / (m_ev as f64);
+                    let s_non_0 = (s0 - d0).max(0.0);
+                    for l in 0..m_ev {
+                        let rem_frac = ((m_ev - l) as f64) / (m_ev as f64);
+                        let a_l = s_non_0 + rem_frac * d0;
+                        let dh_l = w_bar / a_l;
+                        dh_full += dh_l;
+                        dh_ev_self += rem_frac * dh_l;
+                        for a in 0..p {
+                            let xba = ((s1[a] - d1[a]) + rem_frac * d1[a]) / a_l;
+                            xbar_avg[a] += xba / (m_ev as f64);
+                            dh_xbar_full[a] += dh_l * xba;
+                            dh_ev_self_vec[a] += rem_frac * dh_l * xba;
+                        }
+                    }
+                }
+            }
+
+            meta_desc.push(AgEventMeta {
+                time: t_ev,
+                dh_full,
+                dh_xbar_full,
+                xbar_avg,
+                dh_ev_self,
+                dh_ev_self_vec,
+            });
+        }
+        for &idx in &stratum.by_stop_desc {
+            active[idx] = false;
+        }
+
+        // Reverse into chronological ascending order and build prefix sums.
+        meta_desc.reverse();
+        let m_t = meta_desc.len();
+        let mut timeline = Vec::with_capacity(m_t);
+        let mut centered_cum_h = Vec::with_capacity(m_t);
+        let mut uncentered_cum_h = Vec::with_capacity(m_t);
+        let mut baseline_surv = Vec::with_capacity(m_t);
+
+        // Prefix arrays of length m_t + 1 (prefix[0] = 0, prefix[k] = sum over 0..k).
+        let mut h_pref = vec![0.0_f64; m_t + 1];
+        let mut m_pref = vec![vec![0.0_f64; p]; m_t + 1];
+
+        for (k, meta) in meta_desc.iter().enumerate() {
+            timeline.push(meta.time);
+            let hc = h_pref[k] + meta.dh_full;
+            h_pref[k + 1] = hc;
+            for a in 0..p {
+                m_pref[k + 1][a] = m_pref[k][a] + meta.dh_xbar_full[a];
+            }
+            centered_cum_h.push(hc);
+            let hu = hc * uncenter_scale;
+            uncentered_cum_h.push(hu);
+            baseline_surv.push((-hu).exp().clamp(0.0, 1.0));
+        }
+
+        // Evaluate interval-level score residuals in O(n_s * log m_t * p) via binary search.
+        for &i in &stratum.by_stop_desc {
+            let xi = prep.row(i);
+            let risk_i = eta[i].exp();
+            // Active event indices are k with start_i < timeline[k] <= stop_i.
+            let k_lo = timeline.partition_point(|&t| t <= prep.start[i]);
+            let k_hi = timeline.partition_point(|&t| t <= prep.stop[i]);
+
+            if prep.events[i] {
+                // Event occurs at timeline[k_hi - 1] == stop[i].
+                let k_ev = k_hi.saturating_sub(1);
+                let h_before_ev = h_pref[k_ev] - h_pref[k_lo];
+                let meta = &meta_desc[k_ev];
+                for a in 0..p {
+                    let m_before_ev = m_pref[k_ev][a] - m_pref[k_lo][a];
+                    let h_part = (h_before_ev + meta.dh_ev_self) * xi[a]
+                        - (m_before_ev + meta.dh_ev_self_vec[a]);
+                    score_res[(i, a)] = (xi[a] - meta.xbar_avg[a]) - risk_i * h_part;
+                }
+            } else {
+                let dh_span = h_pref[k_hi] - h_pref[k_lo];
+                for a in 0..p {
+                    let dm_span = m_pref[k_hi][a] - m_pref[k_lo][a];
+                    score_res[(i, a)] = -risk_i * (dh_span * xi[a] - dm_span);
+                }
+            }
+        }
+
+        baselines.push(StratumBaseline {
+            stratum_id: stratum.stratum_id,
+            timeline,
+            cumulative_hazard: uncentered_cum_h,
+            centered_cumulative_hazard: centered_cum_h,
+            baseline_survival: baseline_surv,
+        });
+    }
+
+    (baselines, score_res)
+}
+
+impl CoxTimeVarying {
+    /// Fit an Andersen–Gill counting-process time-varying covariate Cox model on
+    /// `(start, stop, event)` intervals with optional subject identifiers `id_opt` for
+    /// cluster-by-subject Lin–Wei robust standard errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if interval endpoints violate `start[i] < stop[i]`, inputs are
+    /// non-finite or mismatched, no events occur, or the information matrix is singular.
+    pub fn fit(
+        x: MatRef<'_, f64>,
+        start: &[f64],
+        stop: &[f64],
+        event: &[bool],
+        id_opt: Option<&[usize]>,
+        config: &CoxConfig,
+    ) -> SoResult<CoxTimeVaryingFit> {
+        let n = x.nrows();
+        let p = x.ncols();
+        if n == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "CoxTimeVarying::fit".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if p == 0 {
+            return Err(SoError::InvalidInput(
+                "CoxTimeVarying::fit requires at least one covariate column".to_owned(),
+            ));
+        }
+        if start.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "start".to_owned(),
+                expected: n,
+                actual: start.len(),
+            });
+        }
+        if stop.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "stop".to_owned(),
+                expected: n,
+                actual: stop.len(),
+            });
+        }
+        if event.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "event".to_owned(),
+                expected: n,
+                actual: event.len(),
+            });
+        }
+        if let Some(ids) = id_opt
+            && ids.len() != n
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "id".to_owned(),
+                expected: n,
+                actual: ids.len(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        validate_finite_slice("start", start)?;
+        validate_finite_slice("stop", stop)?;
+        for i in 0..n {
+            if start[i] >= stop[i] {
+                return Err(SoError::InvalidInput(format!(
+                    "interval {i} must satisfy start < stop, got ({}, {})",
+                    start[i], stop[i]
+                )));
+            }
+        }
+        config.validate(n)?;
+
+        let n_events = event.iter().filter(|&&e| e).count();
+        if n_events == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "CoxTimeVarying::fit (uncensored events)".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+        let weights = validate_weights_opt(n, config.weights.as_deref())?;
+        let w_total: f64 = weights.iter().sum();
+
+        let mut x_mean = vec![0.0_f64; p];
+        for (j, mean_slot) in x_mean.iter_mut().enumerate() {
+            let mut acc = NeumaierSum::new();
+            for (i, &wi) in weights.iter().enumerate() {
+                acc.add(wi * x[(i, j)]);
+            }
+            *mean_slot = acc.sum() / w_total;
+        }
+        let mut x_centered_rm = Vec::with_capacity(n * p);
+        for i in 0..n {
+            for (j, &mj) in x_mean.iter().enumerate() {
+                x_centered_rm.push(x[(i, j)] - mj);
+            }
+        }
+
+        let mut strata_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        match config.strata.as_deref() {
+            Some(s_ids) => {
+                for (i, &sid) in s_ids.iter().enumerate() {
+                    if weights[i] > 0.0 {
+                        strata_map.entry(sid).or_default().push(i);
+                    }
+                }
+            }
+            None => {
+                strata_map.insert(0, (0..n).filter(|&i| weights[i] > 0.0).collect());
+            }
+        }
+
+        let mut strata = Vec::with_capacity(strata_map.len());
+        for (stratum_id, indices) in strata_map {
+            let mut by_stop_desc = indices.clone();
+            by_stop_desc.sort_by(|&a, &b| stop[b].total_cmp(&stop[a]));
+
+            let mut by_start_desc = indices;
+            by_start_desc.sort_by(|&a, &b| start[b].total_cmp(&start[a]));
+
+            let mut event_blocks_desc: Vec<(f64, Vec<usize>)> = Vec::new();
+            let mut pos = 0usize;
+            while pos < by_stop_desc.len() {
+                let t = stop[by_stop_desc[pos]];
+                let mut evs = Vec::new();
+                while pos < by_stop_desc.len() && stop[by_stop_desc[pos]] == t {
+                    let idx = by_stop_desc[pos];
+                    if event[idx] {
+                        evs.push(idx);
+                    }
+                    pos += 1;
+                }
+                if !evs.is_empty() {
+                    event_blocks_desc.push((t, evs));
+                }
+            }
+
+            strata.push(AgStratum {
+                stratum_id,
+                by_stop_desc,
+                by_start_desc,
+                event_blocks_desc,
+            });
+        }
+
+        let prep = AgPrepared {
+            n,
+            p,
+            x_centered_rm,
+            x_mean,
+            start: start.to_vec(),
+            stop: stop.to_vec(),
+            events: event.to_vec(),
+            weights,
+            strata,
+            tie_method: config.tie_method,
+        };
+
+        let newton = run_penalized_newton(
+            p,
+            config.penalizer,
+            config.l1_ratio,
+            config.max_iter,
+            config.tol,
+            |b, need_info| prep.eval_ll_grad_info(b, need_info),
+        )?;
+
+        let (naive_vcov, _) = invert_info_matrix(newton.info_final.as_ref())?;
+        let (baselines, score_res) = compute_ag_postfit(&prep, &newton.beta);
+
+        let cluster_slice = id_opt.or(config.clusters.as_deref());
+        let robust_vcov = compute_lin_wei_vcov(
+            naive_vcov.as_ref(),
+            score_res.as_ref(),
+            &prep.weights,
+            cluster_slice,
+        );
+        let use_robust = config.robust || cluster_slice.is_some();
+        let active_vcov = if use_robust {
+            robust_vcov.clone()
+        } else {
+            naive_vcov.clone()
+        };
+
+        let std_errors = std_errors_from_vcov(active_vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            build_wald_inference(&newton.beta, &std_errors, config.alpha)?;
+        let hazard_ratios: Vec<f64> = newton.beta.iter().map(|&b| b.exp()).collect();
+
+        let df_p = p as f64;
+        let lr_stat = (2.0 * (newton.ll_unpen - newton.ll_null)).max(0.0);
+        let lr_test = HypothesisTest {
+            test_name: "Andersen-Gill Likelihood-Ratio test".to_owned(),
+            statistic: lr_stat,
+            p_value: chisq_sf(lr_stat, df_p)?,
+            df: Some(df_p),
+            alternative: Alternative::TwoSided,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+        let wald_stat = match invert_info_matrix(active_vcov.as_ref()) {
+            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
+            Err(_) => 0.0,
+        };
+        let wald_test = HypothesisTest {
+            test_name: "Andersen-Gill Wald test".to_owned(),
+            statistic: wald_stat,
+            p_value: chisq_sf(wald_stat, df_p)?,
+            df: Some(df_p),
+            alternative: Alternative::TwoSided,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+        let score_stat = match invert_info_matrix(newton.info_null.as_ref()) {
+            Ok((i0_inv, _)) => quad_form(&newton.grad_null, i0_inv.as_ref()).max(0.0),
+            Err(_) => 0.0,
+        };
+        let score_test = HypothesisTest {
+            test_name: "Andersen-Gill Score test".to_owned(),
+            statistic: score_stat,
+            p_value: chisq_sf(score_stat, df_p)?,
+            df: Some(df_p),
+            alternative: Alternative::TwoSided,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        };
+
+        let n_subjects = match cluster_slice {
+            Some(ids) => {
+                let mut uniq = ids.to_vec();
+                uniq.sort_unstable();
+                uniq.dedup();
+                uniq.len()
+            }
+            None => n,
+        };
+
+        Ok(CoxTimeVaryingFit {
+            coefficients: newton.beta,
+            hazard_ratios,
+            vcov: active_vcov,
+            naive_vcov,
+            robust_vcov,
+            std_errors,
+            z_values,
+            p_values,
+            conf_int,
+            log_partial_likelihood: newton.ll_unpen,
+            null_log_partial_likelihood: newton.ll_null,
+            lr_test,
+            wald_test,
+            score_test,
+            baseline_hazards: baselines,
+            score_residuals: score_res,
+            x_mean: prep.x_mean,
+            col_names,
+            n_intervals: n,
+            n_subjects,
+            n_events,
+            converged: newton.converged,
+            iterations: newton.iterations,
+            alpha: config.alpha,
+        })
+    }
+}

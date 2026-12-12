@@ -1,0 +1,550 @@
+//! Shared internal numerical, cross-fitting, linear-algebra, and inference helpers
+//! for `so-causal`.
+
+use std::collections::BTreeMap;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use so_core::{
+    ConfInt, SoError, SoResult, SoRng, VcovKind, validate_finite_slice, validate_non_empty,
+};
+use so_dist::{ChiSquared, ContinuousDist, Normal, StudentT};
+use so_learners::{ClassifierFactory, RegressorFactory};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_from_row_major,
+    mat_to_row_major, validate_finite_mat,
+};
+use so_reg::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
+
+type FoldPredResult = SoResult<Vec<(usize, f64)>>;
+
+/// Serde helper for owned [`Mat<f64>`] fields.
+pub(crate) mod serde_mat {
+    use super::*;
+
+    pub(crate) fn serialize<S>(mat: &Mat<f64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let payload = (mat.nrows(), mat.ncols(), mat_to_row_major(mat.as_ref()));
+        payload.serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Mat<f64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let (nrows, ncols, data) = <(usize, usize, Vec<f64>)>::deserialize(deserializer)?;
+        mat_from_row_major(&data, nrows, ncols).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validate slice length against expected observation count.
+pub(crate) fn validate_vec_len(context: &str, actual: usize, expected: usize) -> SoResult<()> {
+    if actual != expected {
+        return Err(SoError::DimensionMismatch {
+            context: context.to_owned(),
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Validate finite `x` and `y` with non-empty rows and matching length.
+pub(crate) fn validate_x_and_y(
+    context: &str,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+) -> SoResult<(usize, usize)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n == 0 || p == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: feature matrix must be non-empty, got {n}x{p}"
+        )));
+    }
+    validate_vec_len(&format!("{context} y"), y.len(), n)?;
+    validate_finite_mat(&format!("{context} x"), x)?;
+    validate_finite_slice(&format!("{context} y"), y)?;
+    Ok((n, p))
+}
+
+/// Validate that every entry of a binary indicator slice is finite and equals `0.0` or `1.0`.
+pub(crate) fn validate_binary_slice(context: &str, vals: &[f64]) -> SoResult<()> {
+    validate_non_empty(context, vals)?;
+    validate_finite_slice(context, vals)?;
+    for (idx, &v) in vals.iter().enumerate() {
+        if (v - 0.0).abs() > 1e-12 && (v - 1.0).abs() > 1e-12 {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: expected binary 0/1 values, got {v} at index {idx}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate significance level `alpha` strictly inside `(0, 1)`.
+pub(crate) fn validate_alpha(context: &str, alpha: f64) -> SoResult<()> {
+    if !alpha.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: format!("{context} alpha"),
+            index: 0,
+        });
+    }
+    if alpha <= 0.0 || alpha >= 1.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: alpha must lie strictly in (0, 1), got {alpha}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate propensity clipping margin strictly inside `(0, 0.5)`.
+pub(crate) fn validate_propensity_clip(context: &str, clip: f64) -> SoResult<()> {
+    if !clip.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: format!("{context} propensity_clip"),
+            index: 0,
+        });
+    }
+    if clip <= 0.0 || clip >= 0.5 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: propensity_clip must lie strictly in (0, 0.5), got {clip}"
+        )));
+    }
+    Ok(())
+}
+
+/// Extract selected rows of matrix `x` into a fresh owned matrix.
+pub(crate) fn subset_mat(x: MatRef<'_, f64>, rows: &[usize]) -> Mat<f64> {
+    let p = x.ncols();
+    Mat::from_fn(rows.len(), p, |i, j| x[(rows[i], j)])
+}
+
+/// Extract selected entries of slice `v`.
+pub(crate) fn subset_slice(v: &[f64], rows: &[usize]) -> Vec<f64> {
+    rows.iter().map(|&idx| v[idx]).collect()
+}
+
+/// Horizontally stack two matrices with identical row counts.
+pub(crate) fn hstack_mats(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    if a.nrows() != b.nrows() {
+        return Err(SoError::DimensionMismatch {
+            context: "hstack_mats rows".to_owned(),
+            expected: a.nrows(),
+            actual: b.nrows(),
+        });
+    }
+    let pa = a.ncols();
+    let pb = b.ncols();
+    Ok(Mat::from_fn(a.nrows(), pa + pb, |i, j| {
+        if j < pa { a[(i, j)] } else { b[(i, j - pa)] }
+    }))
+}
+
+/// Append a single column slice to the right of matrix `x`.
+pub(crate) fn append_col(x: MatRef<'_, f64>, col: &[f64]) -> Mat<f64> {
+    let p = x.ncols();
+    Mat::from_fn(
+        x.nrows(),
+        p + 1,
+        |i, j| {
+            if j < p { x[(i, j)] } else { col[i] }
+        },
+    )
+}
+
+/// Dense matrix-vector product $A v$.
+pub(crate) fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
+    let m = a.nrows();
+    let k = a.ncols();
+    let mut out = vec![0.0_f64; m];
+    for (j, &vj) in v.iter().enumerate().take(k) {
+        if vj != 0.0 {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot += a[(i, j)] * vj;
+            }
+        }
+    }
+    out
+}
+
+/// Quadratic form $v^\top M v$ for square matrix `m`.
+pub(crate) fn quad_form_vec(v: &[f64], m: MatRef<'_, f64>) -> f64 {
+    let p = v.len();
+    let mut acc = 0.0_f64;
+    for (i, &vi) in v.iter().enumerate().take(p) {
+        let mut row_dot = 0.0_f64;
+        for (j, &vj) in v.iter().enumerate().take(p) {
+            row_dot += m[(i, j)] * vj;
+        }
+        acc += vi * row_dot;
+    }
+    acc
+}
+
+/// Two-sided standard normal critical value $z_{1 - \alpha / 2}$.
+pub(crate) fn normal_crit(alpha: f64) -> f64 {
+    Normal::standard().ppf(1.0 - 0.5 * alpha)
+}
+
+/// Two-sided standard normal p-value $2 \bar{\Phi}(|z|)$.
+pub(crate) fn normal_two_sided_p(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.0;
+    }
+    (2.0 * Normal::standard().sf(z.abs())).clamp(0.0, 1.0)
+}
+
+/// Two-sided Student-$t$ p-value with `df > 0` degrees of freedom.
+pub(crate) fn student_t_two_sided_p(t_stat: f64, df: f64) -> SoResult<f64> {
+    if !t_stat.is_finite() {
+        return Ok(0.0);
+    }
+    let dist = StudentT::new(df)?;
+    Ok((2.0 * dist.sf(t_stat.abs())).clamp(0.0, 1.0))
+}
+
+/// Two-sided Student-$t$ critical value $t_{\text{df}, 1 - \alpha / 2}$.
+pub(crate) fn student_t_crit(alpha: f64, df: f64) -> SoResult<f64> {
+    let dist = StudentT::new(df)?;
+    Ok(dist.ppf(1.0 - 0.5 * alpha))
+}
+
+/// Upper-tail $\chi^2_{\text{df}}$ survival p-value.
+pub(crate) fn chi2_sf(stat: f64, df: f64) -> SoResult<f64> {
+    let dist = ChiSquared::new(df)?;
+    Ok(dist.sf(stat.max(0.0)).clamp(0.0, 1.0))
+}
+
+/// Numerically stable logistic sigmoid $\sigma(x) = 1 / (1 + e^{-x})$.
+#[inline]
+pub(crate) fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Clipped logit $\ln(p / (1 - p))$ with probability clamped to `[eps, 1 - eps]`.
+#[inline]
+pub(crate) fn logit_clipped(p: f64, eps: f64) -> f64 {
+    let pc = p.clamp(eps, 1.0 - eps);
+    (pc / (1.0 - pc)).ln()
+}
+
+/// Exact empirical median of a non-empty slice (sorts in place).
+pub(crate) fn median_in_place(vals: &mut [f64]) -> f64 {
+    vals.sort_by(f64::total_cmp);
+    let m = vals.len();
+    if m == 0 {
+        return 0.0;
+    }
+    if m.is_multiple_of(2) {
+        0.5 * (vals[m / 2 - 1] + vals[m / 2])
+    } else {
+        vals[m / 2]
+    }
+}
+
+/// Empirical sample mean of a non-empty slice.
+pub(crate) fn mean_slice(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.iter().sum::<f64>() / (vals.len() as f64)
+}
+
+/// Build deterministic K-fold cross-fitting splits supporting optional stratification
+/// and cluster-grouped cross-fitting.
+pub(crate) fn build_folds(
+    n: usize,
+    n_folds: usize,
+    strata: Option<&[i32]>,
+    clusters: Option<&[usize]>,
+    rng: &mut SoRng,
+) -> SoResult<Vec<Vec<usize>>> {
+    if n_folds < 2 {
+        return Err(SoError::InvalidInput(format!(
+            "cross-fitting requires n_folds >= 2, got {n_folds}"
+        )));
+    }
+    if let Some(cl) = clusters {
+        validate_vec_len("clusters", cl.len(), n)?;
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, &gid) in cl.iter().enumerate() {
+            groups.entry(gid).or_default().push(idx);
+        }
+        let n_clusters = groups.len();
+        if n_clusters < n_folds {
+            return Err(SoError::InsufficientObservations {
+                context: "cluster-grouped cross-fitting (distinct clusters)".to_owned(),
+                required: n_folds,
+                actual: n_clusters,
+            });
+        }
+        let mut cluster_vecs: Vec<Vec<usize>> = groups.into_values().collect();
+        rng.shuffle(&mut cluster_vecs);
+        let mut folds: Vec<Vec<usize>> = (0..n_folds).map(|_| Vec::new()).collect();
+        for (idx, rows) in cluster_vecs.into_iter().enumerate() {
+            folds[idx % n_folds].extend(rows);
+        }
+        for fold in &mut folds {
+            fold.sort_unstable();
+        }
+        return Ok(folds);
+    }
+
+    if let Some(s) = strata {
+        validate_vec_len("strata", s.len(), n)?;
+        if let Ok(folds) = rng.stratified_kfold_indices(s, n_folds) {
+            return Ok(folds);
+        }
+    }
+    rng.kfold_indices(n, n_folds)
+}
+
+/// Cross-fit a continuous [`RegressorFactory`] across `folds`, optionally restricting
+/// training observations within each fold to rows where `train_mask[i] == true`.
+/// Predictions are always returned for all `n` observations.
+pub(crate) fn cross_fit_subset_regressor(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    train_mask: Option<&[bool]>,
+    folds: &[Vec<usize>],
+    learner: &dyn RegressorFactory,
+    seed: u64,
+) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let fold_seeds = SoRng::seed(seed).split_streams(folds.len());
+
+    let fold_results: Vec<FoldPredResult> = folds
+        .iter()
+        .zip(fold_seeds.iter())
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(val_rows, fold_rng)| {
+            let mut is_val = vec![false; n];
+            for &idx in val_rows {
+                is_val[idx] = true;
+            }
+            let train_rows: Vec<usize> = (0..n)
+                .filter(|&i| !is_val[i] && train_mask.is_none_or(|m| m[i]))
+                .collect();
+            if train_rows.len() < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "cross-fitting regressor training fold".to_owned(),
+                    required: 2,
+                    actual: train_rows.len(),
+                });
+            }
+            let x_tr = subset_mat(x, &train_rows);
+            let y_tr = subset_slice(y, &train_rows);
+            let fitted = learner.fit(x_tr.as_ref(), &y_tr, None, fold_rng.seed_value())?;
+            let x_val = subset_mat(x, val_rows);
+            let preds = fitted.predict(x_val.as_ref())?;
+            Ok(val_rows.iter().copied().zip(preds).collect())
+        })
+        .collect();
+
+    let mut out = vec![0.0_f64; n];
+    for res in fold_results {
+        for (idx, val) in res? {
+            out[idx] = val;
+        }
+    }
+    Ok(out)
+}
+
+/// Cross-fit a continuous [`RegressorFactory`] on all training rows per fold.
+pub(crate) fn cross_fit_regressor(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    folds: &[Vec<usize>],
+    learner: &dyn RegressorFactory,
+    seed: u64,
+) -> SoResult<Vec<f64>> {
+    cross_fit_subset_regressor(x, y, None, folds, learner, seed)
+}
+
+/// Cross-fit a binary [`ClassifierFactory`] across `folds`, optionally restricting
+/// training rows to `train_mask`, clipping predicted probabilities to `[clip, 1 - clip]`.
+pub(crate) fn cross_fit_subset_classifier(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    train_mask: Option<&[bool]>,
+    folds: &[Vec<usize>],
+    learner: &dyn ClassifierFactory,
+    clip: f64,
+    seed: u64,
+) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let fold_seeds = SoRng::seed(seed).split_streams(folds.len());
+
+    let fold_results: Vec<FoldPredResult> = folds
+        .iter()
+        .zip(fold_seeds.iter())
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(val_rows, fold_rng)| {
+            let mut is_val = vec![false; n];
+            for &idx in val_rows {
+                is_val[idx] = true;
+            }
+            let train_rows: Vec<usize> = (0..n)
+                .filter(|&i| !is_val[i] && train_mask.is_none_or(|m| m[i]))
+                .collect();
+            if train_rows.len() < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "cross-fitting classifier training fold".to_owned(),
+                    required: 2,
+                    actual: train_rows.len(),
+                });
+            }
+            let y_tr = subset_slice(y, &train_rows);
+            let n_pos = y_tr.iter().filter(|&&v| v >= 0.5).count();
+            if n_pos == 0 || n_pos == y_tr.len() {
+                let const_p = ((n_pos as f64) / (y_tr.len() as f64)).clamp(clip, 1.0 - clip);
+                return Ok(val_rows.iter().map(|&idx| (idx, const_p)).collect());
+            }
+            let x_tr = subset_mat(x, &train_rows);
+            let fitted = learner.fit(x_tr.as_ref(), &y_tr, None, fold_rng.seed_value())?;
+            let x_val = subset_mat(x, val_rows);
+            let probs = fitted.predict_proba(x_val.as_ref())?;
+            Ok(val_rows
+                .iter()
+                .copied()
+                .zip(probs.into_iter().map(|p| p.clamp(clip, 1.0 - clip)))
+                .collect())
+        })
+        .collect();
+
+    let mut out = vec![0.0_f64; n];
+    for res in fold_results {
+        for (idx, val) in res? {
+            out[idx] = val;
+        }
+    }
+    Ok(out)
+}
+
+/// Cross-fit a binary [`ClassifierFactory`] on all training rows per fold.
+pub(crate) fn cross_fit_classifier(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    folds: &[Vec<usize>],
+    learner: &dyn ClassifierFactory,
+    clip: f64,
+    seed: u64,
+) -> SoResult<Vec<f64>> {
+    cross_fit_subset_classifier(x, y, None, folds, learner, clip, seed)
+}
+
+/// Internal OLS + robust/clustered sandwich inference result.
+pub(crate) struct OlsVcovOutput {
+    pub(crate) coef: Vec<f64>,
+    pub(crate) vcov: Mat<f64>,
+    pub(crate) std_errors: Vec<f64>,
+    pub(crate) t_stats: Vec<f64>,
+    pub(crate) p_values: Vec<f64>,
+    pub(crate) conf_int: Vec<ConfInt>,
+}
+
+/// Solve least squares $\min_\theta \|X \theta - y\|_2$ via rank-revealing QR and compute
+/// exact heteroskedasticity- or cluster-robust covariance via `so_reg::compute_sandwich_vcov`.
+pub(crate) fn ols_with_vcov(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    vcov_kind: VcovKind,
+    clusters: Option<&[usize]>,
+    alpha: f64,
+) -> SoResult<OlsVcovOutput> {
+    let (n, p) = validate_x_and_y("ols_with_vcov", x, y)?;
+    validate_alpha("ols_with_vcov", alpha)?;
+
+    let qr = ColPivQrSolver::factor(x, None)?;
+    let rank = qr.rank();
+    if rank == 0 {
+        return Err(SoError::SingularMatrix(
+            "design matrix has numerical rank 0".to_owned(),
+        ));
+    }
+    if n <= rank {
+        return Err(SoError::InsufficientObservations {
+            context: "ols_with_vcov residual degrees of freedom".to_owned(),
+            required: rank + 1,
+            actual: n,
+        });
+    }
+
+    let beta_col = qr.solve_ls(col_ref_from_slice(y))?;
+    let coef = col_to_vec(beta_col.as_ref());
+    let fitted = mat_vec_mul(x, &coef);
+    let resid: Vec<f64> = y
+        .iter()
+        .zip(fitted.iter())
+        .map(|(&yi, &fi)| yi - fi)
+        .collect();
+    let rss: f64 = resid.iter().map(|&r| r * r).sum();
+    let df_resid = (n - rank) as f64;
+    let sigma2 = rss / df_resid;
+
+    let bread = qr.xtx_pinv()?;
+    let hat_diag = qr.hat_diag();
+    let scores = Mat::from_fn(n, p, |i, j| x[(i, j)] * resid[i]);
+
+    let eff_kind = if let Some(cl) = clusters {
+        let mut uniq = cl.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        VcovKind::Clustered {
+            groups: uniq.len(),
+            small_sample_correction: true,
+        }
+    } else {
+        vcov_kind
+    };
+
+    let mut req = VcovRequest::new(eff_kind, df_resid)
+        .with_hat_diag(&hat_diag)
+        .with_sigma2(sigma2);
+    if let Some(cl) = clusters {
+        req = req.with_cluster(ClusterSpec::OneWay(cl));
+    }
+
+    let vcov = compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &req)?;
+    let crit = normal_crit(alpha);
+    let mut std_errors = Vec::with_capacity(p);
+    let mut t_stats = Vec::with_capacity(p);
+    let mut p_values = Vec::with_capacity(p);
+    let mut conf_int = Vec::with_capacity(p);
+
+    for (j, &bj) in coef.iter().enumerate() {
+        let se = vcov[(j, j)].max(0.0).sqrt();
+        let stat = if se > 0.0 {
+            bj / se
+        } else if bj.abs() <= 1e-15 {
+            0.0
+        } else {
+            f64::INFINITY * bj.signum()
+        };
+        let pval = normal_two_sided_p(stat);
+        let half = crit * se;
+        std_errors.push(se);
+        t_stats.push(stat);
+        p_values.push(pval);
+        conf_int.push(ConfInt::new(bj - half, bj + half, 1.0 - alpha)?);
+    }
+
+    Ok(OlsVcovOutput {
+        coef,
+        vcov,
+        std_errors,
+        t_stats,
+        p_values,
+        conf_int,
+    })
+}

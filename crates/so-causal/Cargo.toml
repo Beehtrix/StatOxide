@@ -1,0 +1,24 @@
+[package]
+name = "so-causal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles causal inference for StatOxide: SCM/ADMG identification (Shpitser-Pearl ID), DoWhy refuters & sensitivity analysis, IPW/AIPW/TMLE/Abadie-Imbens matching, DoubleML (PLR/PLIV/IRM/IIVM/DiD/SSM), and EconML CATE, heterogeneity tests & optimal PolicyTree."
+
+[dependencies]
+indexmap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-learners.workspace = true
+so-linalg.workspace = true
+so-reg.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,57 @@
+//! First-principles multivariate analysis, dimension reduction, exploratory factor analysis,
+//! lavaan-style Structural Equation Modeling (SEM), multivariate inference, Gaussian mixture
+//! models, high-dimensional covariance/precision estimation, elliptical/Archimedean/vine copulas,
+//! and extreme value theory (EVT) for StatOxide.
+//!
+//! `so-multivar` sits in the `domain` tier and builds strictly on StatOxide `kernel` crates
+//! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) plus whitelisted `so-stats`,
+//! with `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero panics
+//! in non-test library code.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::expect_used,
+        clippy::unwrap_used,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
+
+pub mod copula;
+pub mod evt;
+pub mod inference;
+pub mod pca;
+pub mod sem;
+pub(crate) mod utils;
+
+pub use copula::{
+    BivariateCopula, BivariateCopulaFamily, GaussianCopula, StudentTCopula, VineCopula,
+    VineCriterion, VineStructure, pseudo_observations,
+};
+pub use evt::{
+    EvtMethod, GevFit, GpdFit, MeanResidualLifePoint, ReturnLevelResult, TailIndexEstimate,
+    hill_estimator, mean_residual_life, pickands_estimator,
+};
+pub use inference::{
+    BoxMResult, GaussianMixture, GmmConfig, GmmCovType, GraphicalLassoResult, HenzeZirklerResult,
+    HotellingResult, LdaModel, ManovaResult, ManovaStat, MardiaTestResult, QdaModel,
+    ShrinkageCovResult, box_m_test, graphical_lasso, henze_zirkler_test, hotelling_t2_1samp,
+    hotelling_t2_2samp, ledoit_wolf_cov, manova, mardia_normality_test, oas_cov,
+};
+pub use pca::{
+    CanonicalTest, Cca, FactorAnalysis, FactorMethod, FactorRotation, FactorScoreMethod, Pca,
+    ProbabilisticPca, RandomizedPca, SparsePca,
+};
+pub use sem::{
+    ModificationIndex, SemConfig, SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel,
+    SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm,
+};
+
+#[cfg(test)]
+mod tests;

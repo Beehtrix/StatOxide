@@ -1,0 +1,2384 @@
+//! Parametric Accelerated Failure Time (AFT) survival models and Royston–Parmar (2002)
+//! flexible parametric natural-cubic-spline survival models.
+//!
+//! Supported parametric AFT families (supporting right-, left-, and interval-censored data):
+//! - [`AftFamily::Weibull`]
+//! - [`AftFamily::Exponential`]
+//! - [`AftFamily::LogNormal`]
+//! - [`AftFamily::LogLogistic`]
+//! - [`AftFamily::GeneralizedGamma`] (Prentice 1974 smooth parameterization matching R `flexsurv`)
+//! - [`AftFamily::PiecewiseExponential`] (arbitrary positive knot intervals)
+//!
+//! Supported Royston–Parmar spline scales (powered by [`so_formula::NaturalSplineBasis`]):
+//! - [`RoystonParmarScale::Hazard`] ($\ln H(t \mid x) = s(\ln t; \gamma) + x^\top \beta$)
+//! - [`RoystonParmarScale::Odds`] ($\ln\bigl((1 - S(t \mid x)) / S(t \mid x)\bigr) = s(\ln t; \gamma) + x^\top \beta$)
+//! - [`RoystonParmarScale::Normal`] ($\Phi^{-1}(1 - S(t \mid x)) = s(\ln t; \gamma) + x^\top \beta$)
+
+use std::f64::consts::{LN_2, PI};
+
+use serde::{Deserialize, Serialize};
+use so_core::{
+    ConfInt, SoError, SoResult, SummaryTable, validate_finite_slice, validate_non_negative,
+    validate_positive,
+};
+use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
+use so_formula::NaturalSplineBasis;
+use so_linalg::{Col, ColPivQrSolver, Mat, MatRef, validate_finite_mat};
+use so_optim::{
+    DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_bfgs, minimize_lbfgs,
+};
+use so_special::{
+    expit, gammainc, gammaincc, gammaincinv, lgamma, log_ndtr, log_norm_sf, logsubexp, norm_ppf,
+    norm_sf, softplus,
+};
+
+use crate::nonparametric::KaplanMeier;
+use crate::utils::{
+    HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, invert_info_matrix,
+    log_norm_cdf_deriv, log_norm_sf_deriv, resolve_col_names, serde_mat, std_errors_from_vcov,
+    symmetrize, validate_alpha, validate_design_survival, validate_weights_opt,
+};
+
+/// Parametric Accelerated Failure Time (AFT) distribution family.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AftFamily {
+    /// Weibull AFT ($\ln T = \mu + \sigma \varepsilon$, $\varepsilon \sim \mathrm{ExtremeValueMin}$,
+    /// shape $k = 1/\sigma$, scale $\lambda = e^\mu$).
+    Weibull,
+    /// Exponential AFT (Weibull with $\sigma \equiv 1$ fixed, rate $\lambda = e^{-\mu}$).
+    Exponential,
+    /// Log-Normal AFT ($\ln T \sim \mathcal{N}(\mu, \sigma^2)$).
+    LogNormal,
+    /// Log-Logistic (Fisk) AFT ($\ln T = \mu + \sigma \varepsilon$, $\varepsilon \sim \mathrm{Logistic}(0, 1)$,
+    /// shape $\beta = 1/\sigma$, scale $\alpha = e^\mu$).
+    LogLogistic,
+    /// Generalized Gamma AFT in Prentice's (1974) smooth unconstrained shape parameterization
+    /// $(\mu, \sigma > 0, q \in \mathbb{R})$ matching R `flexsurv::flexsurvreg(dist = "gengamma")`.
+    /// Smoothly nests Weibull ($q = 1$), Log-Normal ($q = 0$), and Gamma ($q = \sigma$).
+    GeneralizedGamma,
+    /// Piecewise-Exponential AFT/PH model with constant baseline hazards $\exp(\alpha_m)$ on
+    /// intervals partitioned by strictly increasing positive `knots` and acceleration factor
+    /// $h(t \mid x) = \exp(\alpha_{m(t)} - x^\top \beta)$.
+    PiecewiseExponential {
+        /// Strictly increasing positive interval boundaries $0 < \kappa_1 < \dots < \kappa_{M-1}$.
+        knots: Vec<f64>,
+    },
+}
+
+impl AftFamily {
+    fn validate(&self) -> SoResult<()> {
+        if let Self::PiecewiseExponential { knots } = self {
+            validate_finite_slice("PiecewiseExponential::knots", knots)?;
+            for (idx, &k) in knots.iter().enumerate() {
+                if k <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "PiecewiseExponential knot[{idx}] must be strictly positive, got {k}"
+                    )));
+                }
+                if idx > 0 && k <= knots[idx - 1] {
+                    return Err(SoError::InvalidInput(format!(
+                        "PiecewiseExponential knots must be strictly increasing, got {} after {}",
+                        k,
+                        knots[idx - 1]
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn display_name(&self) -> &'static str {
+        match self {
+            Self::Weibull => "Weibull AFT",
+            Self::Exponential => "Exponential AFT",
+            Self::LogNormal => "Log-Normal AFT",
+            Self::LogLogistic => "Log-Logistic AFT",
+            Self::GeneralizedGamma => "Generalized Gamma AFT (Prentice)",
+            Self::PiecewiseExponential { .. } => "Piecewise-Exponential AFT",
+        }
+    }
+}
+
+/// Configuration for [`AftModel`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AftConfig {
+    /// Include an intercept $\beta_0$ in location $\mu_i = \beta_0 + x_i^\top \beta$
+    /// (default `true`; ignored by `PiecewiseExponential` whose interval hazards absorb the baseline).
+    pub fit_intercept: bool,
+    /// Optional non-negative case weights of length `n`.
+    pub weights: Option<Vec<f64>>,
+    /// Optional $L_2$ ridge stabilization $\lambda \ge 0$ on covariate slopes $\beta$ (default `0.0`).
+    pub ridge: f64,
+    /// Continuous optimizer convergence configuration.
+    pub optim: OptimConfig,
+    /// Significance level $\alpha \in (0, 1)$ for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Optional covariate column names (length `x.ncols()`).
+    pub col_names: Option<Vec<String>>,
+}
+
+impl Default for AftConfig {
+    fn default() -> Self {
+        Self {
+            fit_intercept: true,
+            weights: None,
+            ridge: 0.0,
+            optim: OptimConfig {
+                max_iter: 500,
+                grad_tol: 1e-8,
+                f_tol: 1e-13,
+                x_tol: 1e-13,
+            },
+            alpha: 0.05,
+            col_names: None,
+        }
+    }
+}
+
+impl AftConfig {
+    /// Set whether to include an automatic intercept term.
+    #[must_use]
+    pub fn with_intercept(mut self, fit_intercept: bool) -> Self {
+        self.fit_intercept = fit_intercept;
+        self
+    }
+
+    /// Attach non-negative case weights.
+    #[must_use]
+    pub fn with_weights(mut self, weights: &[f64]) -> Self {
+        self.weights = Some(weights.to_vec());
+        self
+    }
+
+    /// Set $L_2$ ridge penalty strength $\lambda \ge 0$.
+    #[must_use]
+    pub fn with_ridge(mut self, ridge: f64) -> Self {
+        self.ridge = ridge;
+        self
+    }
+
+    fn validate(&self) -> SoResult<()> {
+        validate_alpha(self.alpha)?;
+        validate_non_negative("AftConfig::ridge", self.ridge)?;
+        self.optim.validate()?;
+        Ok(())
+    }
+}
+
+/// Internal censoring representation supporting exact, right-, left-, and interval-censored lifetimes.
+#[derive(Debug, Clone, Copy)]
+enum CensorObs {
+    Exact(f64),
+    Right(f64),
+    Left(f64),
+    Interval(f64, f64),
+}
+
+/// Fitted parametric Accelerated Failure Time model returned by [`AftModel`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AftFit {
+    /// Parametric AFT family fitted.
+    pub family: AftFamily,
+    /// Estimated covariate slope coefficients $\hat{\beta} \in \mathbb{R}^p$ (positive = longer survival).
+    pub coefficients: Vec<f64>,
+    /// Estimated baseline intercept $\hat{\beta}_0$ when `fit_intercept == true` (except `PiecewiseExponential`).
+    pub intercept: Option<f64>,
+    /// Scale parameter $\hat{\sigma} > 0$ (`1.0` for `Exponential` and `PiecewiseExponential`).
+    pub scale: f64,
+    /// Log-scale parameter $\ln \hat{\sigma}$.
+    pub log_scale: f64,
+    /// Prentice (1974) shape parameter $\hat{q} \in \mathbb{R}$ for `GeneralizedGamma` (`None` otherwise).
+    pub shape: Option<f64>,
+    /// Interval log baseline hazards $\hat{\alpha}_1, \dots, \hat{\alpha}_M$ for `PiecewiseExponential`.
+    pub piecewise_log_hazards: Option<Vec<f64>>,
+    /// Full parameter covariance matrix $\widehat{\mathrm{Cov}}(\hat{\theta})$ in optimization parameter order:
+    /// `[intercept?, beta..., log_sigma?, q?]` (or `[alpha_1..alpha_M, beta...]` for `PiecewiseExponential`).
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Names of all estimated parameters matching rows/columns of `vcov`.
+    pub param_names: Vec<String>,
+    /// All estimated parameters matching `param_names`.
+    pub params: Vec<f64>,
+    /// Standard errors for `params`.
+    pub std_errors: Vec<f64>,
+    /// Wald $z$-statistics for `params`.
+    pub z_values: Vec<f64>,
+    /// Two-sided Wald p-values for `params`.
+    pub p_values: Vec<f64>,
+    /// Confidence intervals for `params`.
+    pub conf_int: Vec<ConfInt>,
+    /// Maximized unpenalized log-likelihood $\ell(\hat{\theta})$.
+    pub log_likelihood: f64,
+    /// Akaike Information Criterion $\mathrm{AIC} = -2 \ell + 2 k$.
+    pub aic: f64,
+    /// Bayesian Information Criterion $\mathrm{BIC} = -2 \ell + k \ln n$.
+    pub bic: f64,
+    /// Number of observations $n$.
+    pub n_obs: usize,
+    /// Number of exact uncensored events.
+    pub n_events: usize,
+    /// Whether the optimizer converged cleanly.
+    pub converged: bool,
+    /// Number of optimizer iterations completed.
+    pub iterations: usize,
+    /// Covariate column names (length `p`).
+    pub col_names: Vec<String>,
+    /// Significance level $\alpha$.
+    pub alpha: f64,
+}
+
+/// Parametric Accelerated Failure Time survival model namespace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AftModel;
+
+// ============================================================================
+// Location-Scale Error Distribution Kernels (Log-PDF, Log-SF, Log-CDF & Exact Gradients)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+enum LocScaleKind {
+    Weibull,
+    Exponential,
+    LogNormal,
+    LogLogistic,
+    GeneralizedGamma,
+}
+
+/// Compute `(log_f, d/dz log_f)` for standard error variable $\varepsilon$ at standardized residual `z`.
+fn std_log_pdf_and_deriv(kind: LocScaleKind, z: f64, q: f64) -> SoResult<(f64, f64)> {
+    match kind {
+        LocScaleKind::Weibull | LocScaleKind::Exponential => {
+            if z > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "Weibull standardized residual overflowed exp(z)".to_owned(),
+                ));
+            }
+            let ez = z.exp();
+            Ok((z - ez, 1.0 - ez))
+        }
+        LocScaleKind::LogNormal => Ok((-HALF_LN_2PI - 0.5 * z * z, -z)),
+        LocScaleKind::LogLogistic => {
+            let lf = -softplus(z) - softplus(-z);
+            let gf = 1.0 - 2.0 * expit(z);
+            Ok((lf, gf))
+        }
+        LocScaleKind::GeneralizedGamma => gengamma_log_pdf_and_deriv(z, q),
+    }
+}
+
+/// Compute `(log_sf, d/dz log_sf)` for standard error variable $\varepsilon$ at `z`.
+fn std_log_sf_and_deriv(kind: LocScaleKind, z: f64, q: f64) -> SoResult<(f64, f64)> {
+    match kind {
+        LocScaleKind::Weibull | LocScaleKind::Exponential => {
+            if z > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "Weibull survival residual overflowed exp(z)".to_owned(),
+                ));
+            }
+            let ez = z.exp();
+            Ok((-ez, -ez))
+        }
+        LocScaleKind::LogNormal => Ok((log_norm_sf(z), log_norm_sf_deriv(z))),
+        LocScaleKind::LogLogistic => Ok((-softplus(z), -expit(z))),
+        LocScaleKind::GeneralizedGamma => {
+            let ls = gengamma_log_sf(z, q)?;
+            let (lf, _) = gengamma_log_pdf_and_deriv(z, q)?;
+            let gs = if (lf - ls) > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "GeneralizedGamma hazard ratio overflowed".to_owned(),
+                ));
+            } else {
+                -(lf - ls).exp()
+            };
+            Ok((ls, gs))
+        }
+    }
+}
+
+/// Compute `(log_cdf, d/dz log_cdf)` for standard error variable $\varepsilon$ at `z`.
+fn std_log_cdf_and_deriv(kind: LocScaleKind, z: f64, q: f64) -> SoResult<(f64, f64)> {
+    match kind {
+        LocScaleKind::Weibull | LocScaleKind::Exponential => {
+            if z > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "Weibull CDF residual overflowed exp(z)".to_owned(),
+                ));
+            }
+            let ez = z.exp();
+            let lc = if z < -30.0 {
+                z - 0.5 * ez
+            } else if ez > 50.0 {
+                0.0
+            } else {
+                (-(-ez).exp_m1()).ln()
+            };
+            let gc = if ez < 1e-7 {
+                1.0 - 0.5 * ez + (ez * ez) / 12.0
+            } else if ez > 50.0 {
+                0.0
+            } else {
+                ez / ez.exp_m1()
+            };
+            Ok((lc, gc))
+        }
+        LocScaleKind::LogNormal => Ok((log_ndtr(z), log_norm_cdf_deriv(z))),
+        LocScaleKind::LogLogistic => Ok((-softplus(-z), expit(-z))),
+        LocScaleKind::GeneralizedGamma => {
+            let lc = gengamma_log_cdf(z, q)?;
+            let (lf, _) = gengamma_log_pdf_and_deriv(z, q)?;
+            let gc = if (lf - lc) > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "GeneralizedGamma reverse hazard overflowed".to_owned(),
+                ));
+            } else {
+                (lf - lc).exp()
+            };
+            Ok((lc, gc))
+        }
+    }
+}
+
+/// Smooth Prentice (1974) Generalized Gamma log-density and $z$-derivative across all $q \in \mathbb{R}$.
+fn gengamma_log_pdf_and_deriv(z: f64, q: f64) -> SoResult<(f64, f64)> {
+    if !q.is_finite() || q.abs() > 50.0 {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma shape parameter q out of safe range".to_owned(),
+        ));
+    }
+    let aq = q.abs();
+    if aq < 1e-3 {
+        let x = q * z;
+        if x.abs() > 500.0 {
+            return Err(SoError::NumericalInstability(
+                "GeneralizedGamma q*z overflow".to_owned(),
+            ));
+        }
+        let q2 = q * q;
+        let stirling = -HALF_LN_2PI - q2 / 12.0 + (q2 * q2 * q2) / 360.0;
+        let (quad_term, gf) = if x.abs() < 1e-2 {
+            let t = 0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x / 720.0)));
+            let g = -z * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x / 120.0))));
+            (-z * z * t, g)
+        } else {
+            let k = 1.0 / q2;
+            (-k * (x.exp_m1() - x), -x.exp_m1() / q)
+        };
+        return Ok((stirling + quad_term, gf));
+    }
+
+    let x = q * z;
+    if x > 500.0 || x < -500.0 {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma q*z exceeded safe range".to_owned(),
+        ));
+    }
+    let k = 1.0 / (q * q);
+    let log_const = aq.ln() + k * k.ln() - k - lgamma(k);
+    let lf = log_const - k * (x.exp_m1() - x);
+    let gf = -x.exp_m1() / q;
+    if !lf.is_finite() || !gf.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma log-density became non-finite".to_owned(),
+        ));
+    }
+    Ok((lf, gf))
+}
+
+/// Smooth Prentice (1974) Generalized Gamma log-survival function $\ln S_\varepsilon(z; q)$.
+fn gengamma_log_sf(z: f64, q: f64) -> SoResult<f64> {
+    if !q.is_finite() || q.abs() > 50.0 {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma shape parameter q out of safe range".to_owned(),
+        ));
+    }
+    if q.abs() < 1e-3 {
+        let z_eff = z + (q / 6.0) * (z * z + 2.0);
+        return Ok(log_norm_sf(z_eff));
+    }
+    let x = q * z;
+    if x > 500.0 || x < -500.0 {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma q*z exceeded safe range".to_owned(),
+        ));
+    }
+    let k = 1.0 / (q * q);
+    let w = k * x.exp();
+    let (s_val, f_val) = if q > 0.0 {
+        (gammaincc(k, w), gammainc(k, w))
+    } else {
+        (gammainc(k, w), gammaincc(k, w))
+    };
+    if s_val > 0.5 && f_val < 0.5 {
+        Ok((-f_val).ln_1p())
+    } else if s_val > 1e-300 {
+        Ok(s_val.ln())
+    } else {
+        // Extreme-tail asymptotic log-survival without f64 underflow.
+        let (lf, _) = gengamma_log_pdf_and_deriv(z, q)?;
+        let tail = if q > 0.0 {
+            lf - (q.abs() * w.max(1e-300)).ln()
+        } else {
+            lf - (q.abs() * k).ln()
+        };
+        Ok(tail.min(-690.0))
+    }
+}
+
+/// Smooth Prentice (1974) Generalized Gamma log-CDF $\ln F_\varepsilon(z; q)$.
+fn gengamma_log_cdf(z: f64, q: f64) -> SoResult<f64> {
+    if !q.is_finite() || q.abs() > 50.0 {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma shape parameter q out of safe range".to_owned(),
+        ));
+    }
+    if q.abs() < 1e-3 {
+        let z_eff = z + (q / 6.0) * (z * z + 2.0);
+        return Ok(log_ndtr(z_eff));
+    }
+    let x = q * z;
+    if x > 500.0 || x < -500.0 {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma q*z exceeded safe range".to_owned(),
+        ));
+    }
+    let k = 1.0 / (q * q);
+    let w = k * x.exp();
+    let (f_val, s_val) = if q > 0.0 {
+        (gammainc(k, w), gammaincc(k, w))
+    } else {
+        (gammaincc(k, w), gammainc(k, w))
+    };
+    if f_val > 0.5 && s_val < 0.5 {
+        Ok((-s_val).ln_1p())
+    } else if f_val > 1e-300 {
+        Ok(f_val.ln())
+    } else {
+        let (lf, _) = gengamma_log_pdf_and_deriv(z, q)?;
+        let tail = if q > 0.0 {
+            lf - (q.abs() * k).ln()
+        } else {
+            lf - (q.abs() * w.max(1e-300)).ln()
+        };
+        Ok(tail.min(-690.0))
+    }
+}
+
+/// Compute interval log-probability $\ln(S(z_l) - S(z_u))$ without cancellation.
+fn std_interval_log_prob(kind: LocScaleKind, zl: f64, zu: f64, q: f64) -> SoResult<f64> {
+    if zl >= 0.0 {
+        let (ls_l, _) = std_log_sf_and_deriv(kind, zl, q)?;
+        let (ls_u, _) = std_log_sf_and_deriv(kind, zu, q)?;
+        let lp = logsubexp(ls_l, ls_u);
+        if lp.is_finite() {
+            Ok(lp)
+        } else {
+            Err(SoError::NumericalInstability(
+                "interval-censored log-probability degenerated".to_owned(),
+            ))
+        }
+    } else if zu <= 0.0 {
+        let (lc_u, _) = std_log_cdf_and_deriv(kind, zu, q)?;
+        let (lc_l, _) = std_log_cdf_and_deriv(kind, zl, q)?;
+        let lp = logsubexp(lc_u, lc_l);
+        if lp.is_finite() {
+            Ok(lp)
+        } else {
+            Err(SoError::NumericalInstability(
+                "interval-censored log-probability degenerated".to_owned(),
+            ))
+        }
+    } else {
+        let (lc_l, _) = std_log_cdf_and_deriv(kind, zl, q)?;
+        let (ls_u, _) = std_log_sf_and_deriv(kind, zu, q)?;
+        let tails = lc_l.exp() + ls_u.exp();
+        if tails < 0.5 {
+            Ok((-tails).ln_1p())
+        } else {
+            let (ls_l, _) = std_log_sf_and_deriv(kind, zl, q)?;
+            let lp = logsubexp(ls_l, ls_u);
+            if lp.is_finite() {
+                Ok(lp)
+            } else {
+                Err(SoError::NumericalInstability(
+                    "interval-censored log-probability degenerated".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// Evaluate single-observation `(ll, d_ll/d_mu, d_ll/d_log_sigma)` for a location-scale AFT family.
+fn obs_loc_scale_eval(
+    kind: LocScaleKind,
+    obs: CensorObs,
+    mu: f64,
+    sigma: f64,
+    q: f64,
+) -> SoResult<(f64, f64, f64)> {
+    let inv_sig = 1.0 / sigma;
+    match obs {
+        CensorObs::Exact(t) => {
+            let y = t.ln();
+            let z = (y - mu) * inv_sig;
+            let (lf, gf) = std_log_pdf_and_deriv(kind, z, q)?;
+            let ll = lf - y - sigma.ln();
+            let d_mu = -inv_sig * gf;
+            let d_psi = -1.0 - z * gf;
+            Ok((ll, d_mu, d_psi))
+        }
+        CensorObs::Right(t) => {
+            let z = (t.ln() - mu) * inv_sig;
+            let (ls, gs) = std_log_sf_and_deriv(kind, z, q)?;
+            Ok((ls, -inv_sig * gs, -z * gs))
+        }
+        CensorObs::Left(t) => {
+            let z = (t.ln() - mu) * inv_sig;
+            let (lc, gc) = std_log_cdf_and_deriv(kind, z, q)?;
+            Ok((lc, -inv_sig * gc, -z * gc))
+        }
+        CensorObs::Interval(lo, hi) => {
+            let zl = (lo.ln() - mu) * inv_sig;
+            let zu = (hi.ln() - mu) * inv_sig;
+            let lp = std_interval_log_prob(kind, zl, zu, q)?;
+            let (lfl, _) = std_log_pdf_and_deriv(kind, zl, q)?;
+            let (lfu, _) = std_log_pdf_and_deriv(kind, zu, q)?;
+            let rl = (lfl - lp).exp();
+            let ru = (lfu - lp).exp();
+            let d_mu = inv_sig * (rl - ru);
+            let d_psi = zl * rl - zu * ru;
+            Ok((lp, d_mu, d_psi))
+        }
+    }
+}
+
+/// Negative log-likelihood objective for location-scale AFT families.
+struct LocScaleAftObj<'a> {
+    kind: LocScaleKind,
+    x: MatRef<'a, f64>,
+    obs: &'a [CensorObs],
+    weights: &'a [f64],
+    fit_intercept: bool,
+    ridge: f64,
+}
+
+impl LocScaleAftObj<'_> {
+    fn has_scale_param(&self) -> bool {
+        !matches!(self.kind, LocScaleKind::Exponential)
+    }
+
+    fn has_shape_param(&self) -> bool {
+        matches!(self.kind, LocScaleKind::GeneralizedGamma)
+    }
+
+    fn unpack<'a>(&self, theta: &'a [f64]) -> SoResult<(f64, &'a [f64], f64, f64)> {
+        let p = self.x.ncols();
+        let beta_offset = usize::from(self.fit_intercept);
+        let intercept = if self.fit_intercept { theta[0] } else { 0.0 };
+        let beta = &theta[beta_offset..(beta_offset + p)];
+        let mut cursor = beta_offset + p;
+        let sigma = if self.has_scale_param() {
+            let psi = theta[cursor];
+            if !psi.is_finite() || psi.abs() > 20.0 {
+                return Err(SoError::NumericalInstability(
+                    "AFT log(sigma) exceeded safe bounds".to_owned(),
+                ));
+            }
+            cursor += 1;
+            psi.exp()
+        } else {
+            1.0
+        };
+        let q = if self.has_shape_param() {
+            theta[cursor]
+        } else {
+            1.0
+        };
+        Ok((intercept, beta, sigma, q))
+    }
+
+    fn eval_unpenalized_ll(&self, theta: &[f64]) -> SoResult<f64> {
+        let (intercept, beta, sigma, q) = self.unpack(theta)?;
+        let n = self.x.nrows();
+        let p = self.x.ncols();
+        let mut ll = 0.0_f64;
+        for i in 0..n {
+            let wi = self.weights[i];
+            if wi == 0.0 {
+                continue;
+            }
+            let mut mu = intercept;
+            for (j, &bj) in beta.iter().enumerate().take(p) {
+                mu += self.x[(i, j)] * bj;
+            }
+            let (lli, _, _) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+            ll += wi * lli;
+        }
+        if !ll.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "AFT log-likelihood became non-finite".to_owned(),
+            ));
+        }
+        Ok(ll)
+    }
+}
+
+impl ScalarObjective for LocScaleAftObj<'_> {
+    fn value(&self, theta: &[f64]) -> SoResult<f64> {
+        let (_, beta, _, _) = self.unpack(theta)?;
+        let ll = self.eval_unpenalized_ll(theta)?;
+        let pen = 0.5 * self.ridge * beta.iter().map(|&b| b * b).sum::<f64>();
+        Ok(-ll + pen)
+    }
+}
+
+impl DiffObjective for LocScaleAftObj<'_> {
+    fn value_and_grad(&self, theta: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        grad.fill(0.0);
+        let (intercept, beta, sigma, q) = self.unpack(theta)?;
+        let n = self.x.nrows();
+        let p = self.x.ncols();
+        let beta_offset = usize::from(self.fit_intercept);
+        let has_scale = self.has_scale_param();
+        let has_shape = self.has_shape_param();
+        let scale_idx = beta_offset + p;
+        let shape_idx = scale_idx + usize::from(has_scale);
+
+        let mut ll = 0.0_f64;
+        for i in 0..n {
+            let wi = self.weights[i];
+            if wi == 0.0 {
+                continue;
+            }
+            let mut mu = intercept;
+            for (j, &bj) in beta.iter().enumerate().take(p) {
+                mu += self.x[(i, j)] * bj;
+            }
+            let (lli, d_mu, d_psi) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+            ll += wi * lli;
+            if self.fit_intercept {
+                grad[0] -= wi * d_mu;
+            }
+            for j in 0..p {
+                grad[beta_offset + j] -= wi * d_mu * self.x[(i, j)];
+            }
+            if has_scale {
+                grad[scale_idx] -= wi * d_psi;
+            }
+        }
+
+        // Central difference in the single scalar Prentice shape parameter q for 11-digit accuracy
+        // across both uncensored and censored observations and smoothly across q = 0.
+        if has_shape {
+            let h = 1e-5 * q.abs().max(1.0);
+            let mut tp = theta.to_vec();
+            let mut tm = theta.to_vec();
+            tp[shape_idx] = q + h;
+            tm[shape_idx] = q - h;
+            let ll_p = self.eval_unpenalized_ll(&tp)?;
+            let ll_m = self.eval_unpenalized_ll(&tm)?;
+            grad[shape_idx] = -(ll_p - ll_m) / (2.0 * h);
+        }
+
+        let mut pen = 0.0_f64;
+        if self.ridge > 0.0 {
+            for (j, &bj) in beta.iter().enumerate() {
+                pen += 0.5 * self.ridge * bj * bj;
+                grad[beta_offset + j] += self.ridge * bj;
+            }
+        }
+
+        let val = -ll + pen;
+        if !val.is_finite() || !grad.iter().all(|g| g.is_finite()) {
+            return Err(SoError::NumericalInstability(
+                "AFT objective or gradient became non-finite".to_owned(),
+            ));
+        }
+        Ok(val)
+    }
+}
+
+// ============================================================================
+// Piecewise-Exponential Objective
+// ============================================================================
+
+struct PiecewiseExpObj<'a> {
+    knots: &'a [f64],
+    x: MatRef<'a, f64>,
+    obs: &'a [CensorObs],
+    weights: &'a [f64],
+    ridge: f64,
+}
+
+impl PiecewiseExpObj<'_> {
+    fn n_intervals(&self) -> usize {
+        self.knots.len() + 1
+    }
+
+    /// Interval index `m` containing `t > 0`, and exposure vector `e_m` spent in each bin up to `t`.
+    fn bin_and_exposures(&self, t: f64) -> (usize, Vec<f64>) {
+        let m_bins = self.n_intervals();
+        let mut exp_vec = vec![0.0_f64; m_bins];
+        let mut prev = 0.0_f64;
+        let mut hit_bin = m_bins - 1;
+        let mut found = false;
+        for (idx, &k) in self.knots.iter().enumerate() {
+            if t <= k {
+                exp_vec[idx] = (t - prev).max(0.0);
+                hit_bin = idx;
+                found = true;
+                break;
+            }
+            exp_vec[idx] = k - prev;
+            prev = k;
+        }
+        if !found {
+            exp_vec[m_bins - 1] = (t - prev).max(0.0);
+        }
+        (hit_bin, exp_vec)
+    }
+
+    fn eval_core(&self, theta: &[f64], mut grad_opt: Option<&mut [f64]>) -> SoResult<f64> {
+        let m_bins = self.n_intervals();
+        let p = self.x.ncols();
+        let alpha = &theta[..m_bins];
+        let beta = &theta[m_bins..(m_bins + p)];
+
+        if let Some(ref mut g) = grad_opt {
+            g.fill(0.0);
+        }
+
+        let mut lam = Vec::with_capacity(m_bins);
+        for &a in alpha {
+            if !a.is_finite() || a.abs() > 50.0 {
+                return Err(SoError::NumericalInstability(
+                    "PiecewiseExponential log-hazard out of safe range".to_owned(),
+                ));
+            }
+            lam.push(a.exp());
+        }
+
+        let n = self.x.nrows();
+        let mut ll = 0.0_f64;
+        for i in 0..n {
+            let wi = self.weights[i];
+            if wi == 0.0 {
+                continue;
+            }
+            let mut lin = 0.0_f64;
+            for (j, &bj) in beta.iter().enumerate() {
+                lin += self.x[(i, j)] * bj;
+            }
+            if !lin.is_finite() || lin.abs() > 50.0 {
+                return Err(SoError::NumericalInstability(
+                    "PiecewiseExponential linear predictor out of safe range".to_owned(),
+                ));
+            }
+            let mult = (-lin).exp();
+
+            match self.obs[i] {
+                CensorObs::Exact(t) => {
+                    let (bin, exps) = self.bin_and_exposures(t);
+                    let mut h_cum = 0.0_f64;
+                    for m in 0..m_bins {
+                        h_cum += lam[m] * exps[m] * mult;
+                    }
+                    ll += wi * (alpha[bin] - lin - h_cum);
+                    if let Some(ref mut g) = grad_opt {
+                        g[bin] -= wi;
+                        for m in 0..m_bins {
+                            g[m] += wi * lam[m] * exps[m] * mult;
+                        }
+                        let d_lin = -1.0 + h_cum;
+                        for j in 0..p {
+                            g[m_bins + j] -= wi * d_lin * self.x[(i, j)];
+                        }
+                    }
+                }
+                CensorObs::Right(t) => {
+                    let (_, exps) = self.bin_and_exposures(t);
+                    let mut h_cum = 0.0_f64;
+                    for m in 0..m_bins {
+                        h_cum += lam[m] * exps[m] * mult;
+                    }
+                    ll += wi * (-h_cum);
+                    if let Some(ref mut g) = grad_opt {
+                        for m in 0..m_bins {
+                            g[m] += wi * lam[m] * exps[m] * mult;
+                        }
+                        for j in 0..p {
+                            g[m_bins + j] -= wi * h_cum * self.x[(i, j)];
+                        }
+                    }
+                }
+                CensorObs::Left(t) => {
+                    let (_, exps) = self.bin_and_exposures(t);
+                    let mut h_cum = 0.0_f64;
+                    for m in 0..m_bins {
+                        h_cum += lam[m] * exps[m] * mult;
+                    }
+                    if h_cum <= 0.0 {
+                        return Err(SoError::NumericalInstability(
+                            "PiecewiseExponential zero cumulative hazard for left-censored obs"
+                                .to_owned(),
+                        ));
+                    }
+                    let lcdf = if h_cum > 50.0 {
+                        0.0
+                    } else {
+                        (-(-h_cum).exp_m1()).ln()
+                    };
+                    ll += wi * lcdf;
+                    if let Some(ref mut g) = grad_opt {
+                        let ratio = if h_cum > 50.0 {
+                            0.0
+                        } else if h_cum < 1e-7 {
+                            1.0 / h_cum - 0.5
+                        } else {
+                            1.0 / h_cum.exp_m1()
+                        };
+                        for m in 0..m_bins {
+                            g[m] -= wi * ratio * lam[m] * exps[m] * mult;
+                        }
+                        for j in 0..p {
+                            g[m_bins + j] += wi * ratio * h_cum * self.x[(i, j)];
+                        }
+                    }
+                }
+                CensorObs::Interval(lo, hi) => {
+                    let (_, exps_l) = self.bin_and_exposures(lo);
+                    let (_, exps_u) = self.bin_and_exposures(hi);
+                    let mut h_l = 0.0_f64;
+                    let mut h_u = 0.0_f64;
+                    for m in 0..m_bins {
+                        h_l += lam[m] * exps_l[m] * mult;
+                        h_u += lam[m] * exps_u[m] * mult;
+                    }
+                    let dh = (h_u - h_l).max(1e-300);
+                    let log_one_minus = if dh > 50.0 {
+                        0.0
+                    } else {
+                        (-(-dh).exp_m1()).ln()
+                    };
+                    ll += wi * (-h_l + log_one_minus);
+                    if let Some(ref mut g) = grad_opt {
+                        let ratio = if dh > 50.0 {
+                            0.0
+                        } else if dh < 1e-7 {
+                            1.0 / dh - 0.5
+                        } else {
+                            1.0 / dh.exp_m1()
+                        };
+                        for m in 0..m_bins {
+                            let d_hl = lam[m] * exps_l[m] * mult;
+                            let d_dh = lam[m] * (exps_u[m] - exps_l[m]) * mult;
+                            g[m] -= wi * (-d_hl + ratio * d_dh);
+                        }
+                        let d_lin = h_l - ratio * dh;
+                        for j in 0..p {
+                            g[m_bins + j] -= wi * d_lin * self.x[(i, j)];
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pen = 0.0_f64;
+        if self.ridge > 0.0 {
+            for (j, &bj) in beta.iter().enumerate() {
+                pen += 0.5 * self.ridge * bj * bj;
+                if let Some(ref mut g) = grad_opt {
+                    g[m_bins + j] += self.ridge * bj;
+                }
+            }
+        }
+        let val = -ll + pen;
+        if !val.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "PiecewiseExponential objective became non-finite".to_owned(),
+            ));
+        }
+        Ok(val)
+    }
+}
+
+impl ScalarObjective for PiecewiseExpObj<'_> {
+    fn value(&self, theta: &[f64]) -> SoResult<f64> {
+        self.eval_core(theta, None)
+    }
+}
+
+impl DiffObjective for PiecewiseExpObj<'_> {
+    fn value_and_grad(&self, theta: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        self.eval_core(theta, Some(grad))
+    }
+}
+
+/// Compute the symmetric observed Hessian of a differentiable negative log-likelihood via
+/// central finite differences of its exact analytic gradient ($O(d)$ gradient evaluations, $O(\varepsilon^{2/3})$ accuracy).
+fn hessian_from_grad<F: DiffObjective>(obj: &F, theta: &[f64]) -> SoResult<Mat<f64>> {
+    let d = theta.len();
+    let mut h_mat = Mat::<f64>::zeros(d, d);
+    let mut work = theta.to_vec();
+    let mut g_plus = vec![0.0_f64; d];
+    let mut g_minus = vec![0.0_f64; d];
+    let eps = f64::EPSILON.cbrt();
+
+    for j in 0..d {
+        let xj = theta[j];
+        let step = eps * xj.abs().max(1.0);
+        work[j] = xj + step;
+        obj.value_and_grad(&work, &mut g_plus)?;
+        work[j] = xj - step;
+        obj.value_and_grad(&work, &mut g_minus)?;
+        work[j] = xj;
+
+        let span = 2.0 * step;
+        for i in 0..d {
+            h_mat[(i, j)] = (g_plus[i] - g_minus[i]) / span;
+        }
+    }
+    symmetrize(&mut h_mat);
+    Ok(h_mat)
+}
+
+/// Run L-BFGS with automatic BFGS fallback if L-BFGS terminates early or fails line search.
+fn solve_mle<F: DiffObjective>(
+    obj: &F,
+    x0: &[f64],
+    optim: &OptimConfig,
+) -> SoResult<so_optim::OptimResult> {
+    let lbfgs_cfg = LbfgsConfig {
+        optim: optim.clone(),
+        ..LbfgsConfig::default()
+    };
+    let res = minimize_lbfgs(obj, x0, &lbfgs_cfg)?;
+    if res.converged {
+        return Ok(res);
+    }
+    if let Ok(bfgs_res) = minimize_bfgs(obj, &res.x, optim)
+        && bfgs_res.value <= res.value
+    {
+        return Ok(bfgs_res);
+    }
+    Ok(res)
+}
+
+/// QR-OLS warm-start on $\ln(T)$ for location-scale AFT initialization.
+fn init_loc_scale_theta(
+    x: MatRef<'_, f64>,
+    obs: &[CensorObs],
+    fit_intercept: bool,
+    has_scale: bool,
+    has_shape: bool,
+) -> Vec<f64> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut log_t = Vec::with_capacity(n);
+    let mut exact_rows = Vec::new();
+    for (i, &o) in obs.iter().enumerate() {
+        let t_rep = match o {
+            CensorObs::Exact(t) => {
+                exact_rows.push(i);
+                t
+            }
+            CensorObs::Right(t) | CensorObs::Left(t) => t,
+            CensorObs::Interval(lo, hi) => (lo * hi).sqrt(),
+        };
+        log_t.push(t_rep.ln());
+    }
+
+    let use_rows: Vec<usize> = if exact_rows.len() >= p + 2 {
+        exact_rows
+    } else {
+        (0..n).collect()
+    };
+    let m = use_rows.len();
+    let d_lin = p + usize::from(fit_intercept);
+
+    let mut coef = vec![0.0_f64; d_lin];
+    let mut resid_sd = 1.0_f64;
+
+    if d_lin > 0 && m > 0 {
+        let mut x_sub = Mat::<f64>::zeros(m, d_lin);
+        let mut y_sub = Col::<f64>::zeros(m);
+        for (r_idx, &row) in use_rows.iter().enumerate() {
+            y_sub[r_idx] = log_t[row];
+            let offset = usize::from(fit_intercept);
+            if fit_intercept {
+                x_sub[(r_idx, 0)] = 1.0;
+            }
+            for j in 0..p {
+                x_sub[(r_idx, offset + j)] = x[(row, j)];
+            }
+        }
+        if let Ok(qr) = ColPivQrSolver::factor(x_sub.as_ref(), None)
+            && let Ok(sol) = qr.solve_ls(y_sub.as_ref())
+        {
+            for j in 0..d_lin {
+                if sol[j].is_finite() {
+                    coef[j] = sol[j];
+                }
+            }
+            let mut rss = 0.0_f64;
+            for r_idx in 0..m {
+                let mut pred = 0.0_f64;
+                for (j, &cj) in coef.iter().enumerate() {
+                    pred += x_sub[(r_idx, j)] * cj;
+                }
+                let e = y_sub[r_idx] - pred;
+                rss += e * e;
+            }
+            let df = (m.saturating_sub(d_lin)).max(1) as f64;
+            let sd = (rss / df).sqrt();
+            if sd.is_finite() && sd > 0.05 {
+                resid_sd = sd.clamp(0.1, 5.0);
+            }
+        }
+    }
+
+    let mut theta = coef;
+    if has_scale {
+        theta.push(resid_sd.ln());
+    }
+    if has_shape {
+        // Start at q = 0.5 (smooth interior between LogNormal q=0 and Weibull q=1).
+        theta.push(0.5);
+    }
+    theta
+}
+
+impl AftModel {
+    /// Fit a parametric Accelerated Failure Time model to right-censored survival data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on non-positive/non-finite durations, mismatched dimensions,
+    /// invalid configuration, or optimization / Hessian failure.
+    pub fn fit(
+        x: MatRef<'_, f64>,
+        durations: &[f64],
+        events: &[bool],
+        family: AftFamily,
+        config: &AftConfig,
+    ) -> SoResult<AftFit> {
+        let allow_zero =
+            config.fit_intercept || matches!(family, AftFamily::PiecewiseExponential { .. });
+        validate_design_survival(x, durations, events, true, allow_zero)?;
+        let obs: Vec<CensorObs> = durations
+            .iter()
+            .zip(events.iter())
+            .map(|(&t, &e)| {
+                if e {
+                    CensorObs::Exact(t)
+                } else {
+                    CensorObs::Right(t)
+                }
+            })
+            .collect();
+        Self::fit_obs(x, &obs, family, config)
+    }
+
+    /// Fit a parametric AFT model to arbitrary exact, right-, left-, or interval-censored lifetimes.
+    ///
+    /// Observation `i` is interpreted via `(lower[i], upper[i])`:
+    /// - `lower == upper` (finite, $> 0$): exact event at `lower`.
+    /// - `lower > 0`, `upper == +inf`: right-censored at `lower`.
+    /// - `lower == 0`, `0 < upper < +inf`: left-censored at `upper`.
+    /// - `0 < lower < upper < +inf`: interval-censored on $[l_i, u_i]$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid bounds, mismatched dimensions, or optimization failure.
+    pub fn fit_interval(
+        x: MatRef<'_, f64>,
+        lower: &[f64],
+        upper: &[f64],
+        family: AftFamily,
+        config: &AftConfig,
+    ) -> SoResult<AftFit> {
+        let n = lower.len();
+        if n == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "AftModel::fit_interval".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if upper.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "upper".to_owned(),
+                expected: n,
+                actual: upper.len(),
+            });
+        }
+        if x.nrows() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "design matrix rows".to_owned(),
+                expected: n,
+                actual: x.nrows(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+
+        let mut obs = Vec::with_capacity(n);
+        for i in 0..n {
+            let lo = lower[i];
+            let hi = upper[i];
+            if lo.is_nan() || hi.is_nan() || lo.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "lower/upper".to_owned(),
+                    index: i,
+                });
+            }
+            if lo < 0.0 || hi <= 0.0 || lo > hi {
+                return Err(SoError::InvalidInput(format!(
+                    "invalid censoring interval [{lo}, {hi}] at index {i}"
+                )));
+            }
+            if hi.is_infinite() {
+                if lo <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "uninformative interval [0, +inf) at index {i}"
+                    )));
+                }
+                obs.push(CensorObs::Right(lo));
+            } else if lo == 0.0 {
+                obs.push(CensorObs::Left(hi));
+            } else if lo == hi {
+                obs.push(CensorObs::Exact(lo));
+            } else {
+                obs.push(CensorObs::Interval(lo, hi));
+            }
+        }
+
+        Self::fit_obs(x, &obs, family, config)
+    }
+
+    fn fit_obs(
+        x: MatRef<'_, f64>,
+        obs: &[CensorObs],
+        family: AftFamily,
+        config: &AftConfig,
+    ) -> SoResult<AftFit> {
+        family.validate()?;
+        config.validate()?;
+        let n = x.nrows();
+        let p = x.ncols();
+        let weights = validate_weights_opt(n, config.weights.as_deref())?;
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+        let n_events = obs
+            .iter()
+            .filter(|o| matches!(o, CensorObs::Exact(_)))
+            .count();
+
+        if let AftFamily::PiecewiseExponential { ref knots } = family {
+            return Self::fit_piecewise_exp(x, obs, knots, &weights, &col_names, config, n_events);
+        }
+
+        let kind = match family {
+            AftFamily::Weibull => LocScaleKind::Weibull,
+            AftFamily::Exponential => LocScaleKind::Exponential,
+            AftFamily::LogNormal => LocScaleKind::LogNormal,
+            AftFamily::LogLogistic => LocScaleKind::LogLogistic,
+            AftFamily::GeneralizedGamma => LocScaleKind::GeneralizedGamma,
+            AftFamily::PiecewiseExponential { .. } => {
+                return Err(SoError::UnsupportedOperation(
+                    "unreachable PiecewiseExponential branch".to_owned(),
+                ));
+            }
+        };
+
+        let obj = LocScaleAftObj {
+            kind,
+            x,
+            obs,
+            weights: &weights,
+            fit_intercept: config.fit_intercept,
+            ridge: config.ridge,
+        };
+
+        let x0 = init_loc_scale_theta(
+            x,
+            obs,
+            config.fit_intercept,
+            obj.has_scale_param(),
+            obj.has_shape_param(),
+        );
+        let opt = solve_mle(&obj, &x0, &config.optim)?;
+        let theta = opt.x;
+        let ll = obj.eval_unpenalized_ll(&theta)?;
+
+        let hess = hessian_from_grad(&obj, &theta)?;
+        let (vcov, _) = invert_info_matrix(hess.as_ref())?;
+
+        let mut param_names = Vec::with_capacity(theta.len());
+        if config.fit_intercept {
+            param_names.push("(Intercept)".to_owned());
+        }
+        param_names.extend(col_names.iter().cloned());
+        if obj.has_scale_param() {
+            param_names.push("log(sigma)".to_owned());
+        }
+        if obj.has_shape_param() {
+            param_names.push("q".to_owned());
+        }
+
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            build_wald_inference(&theta, &std_errors, config.alpha)?;
+
+        let (intercept_val, beta_slice, sigma, q_val) = obj.unpack(&theta)?;
+        let k_params = theta.len() as f64;
+        let aic = -2.0 * ll + 2.0 * k_params;
+        let bic = -2.0 * ll + k_params * (n as f64).ln();
+
+        Ok(AftFit {
+            family,
+            coefficients: beta_slice.to_vec(),
+            intercept: if config.fit_intercept {
+                Some(intercept_val)
+            } else {
+                None
+            },
+            scale: sigma,
+            log_scale: sigma.ln(),
+            shape: if obj.has_shape_param() {
+                Some(q_val)
+            } else {
+                None
+            },
+            piecewise_log_hazards: None,
+            vcov,
+            param_names,
+            params: theta,
+            std_errors,
+            z_values,
+            p_values,
+            conf_int,
+            log_likelihood: ll,
+            aic,
+            bic,
+            n_obs: n,
+            n_events,
+            converged: opt.converged,
+            iterations: opt.iterations,
+            col_names,
+            alpha: config.alpha,
+        })
+    }
+
+    fn fit_piecewise_exp(
+        x: MatRef<'_, f64>,
+        obs: &[CensorObs],
+        knots: &[f64],
+        weights: &[f64],
+        col_names: &[String],
+        config: &AftConfig,
+        n_events: usize,
+    ) -> SoResult<AftFit> {
+        let n = x.nrows();
+        let p = x.ncols();
+        let m_bins = knots.len() + 1;
+        let obj = PiecewiseExpObj {
+            knots,
+            x,
+            obs,
+            weights,
+            ridge: config.ridge,
+        };
+
+        // Nelson-Aalen per-bin warm start for baseline log-hazards alpha_m.
+        let mut bin_events = vec![0.0_f64; m_bins];
+        let mut bin_exposure = vec![0.0_f64; m_bins];
+        for (i, &o) in obs.iter().enumerate() {
+            let wi = weights[i];
+            match o {
+                CensorObs::Exact(t) => {
+                    let (b, exps) = obj.bin_and_exposures(t);
+                    bin_events[b] += wi;
+                    for m in 0..m_bins {
+                        bin_exposure[m] += wi * exps[m];
+                    }
+                }
+                CensorObs::Right(t) | CensorObs::Left(t) => {
+                    let (_, exps) = obj.bin_and_exposures(t);
+                    for m in 0..m_bins {
+                        bin_exposure[m] += wi * exps[m];
+                    }
+                }
+                CensorObs::Interval(lo, hi) => {
+                    let mid = 0.5 * (lo + hi);
+                    let (b, exps) = obj.bin_and_exposures(mid);
+                    bin_events[b] += wi;
+                    for m in 0..m_bins {
+                        bin_exposure[m] += wi * exps[m];
+                    }
+                }
+            }
+        }
+
+        let mut x0 = Vec::with_capacity(m_bins + p);
+        for m in 0..m_bins {
+            let rate = (bin_events[m] + 0.5) / (bin_exposure[m] + 1e-3);
+            x0.push(rate.ln().clamp(-15.0, 15.0));
+        }
+        x0.resize(m_bins + p, 0.0);
+
+        let opt = solve_mle(&obj, &x0, &config.optim)?;
+        let theta = opt.x;
+        let alpha_hat = theta[..m_bins].to_vec();
+        let beta_hat = theta[m_bins..].to_vec();
+
+        // Unpenalized log-likelihood
+        let obj_unpen = PiecewiseExpObj {
+            knots,
+            x,
+            obs,
+            weights,
+            ridge: 0.0,
+        };
+        let ll = -obj_unpen.value(&theta)?;
+
+        let hess = hessian_from_grad(&obj, &theta)?;
+        let (vcov, _) = invert_info_matrix(hess.as_ref())?;
+
+        let mut param_names = Vec::with_capacity(m_bins + p);
+        for m in 0..m_bins {
+            param_names.push(format!("log_hazard[{m}]"));
+        }
+        param_names.extend(col_names.iter().cloned());
+
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            build_wald_inference(&theta, &std_errors, config.alpha)?;
+
+        let k_params = theta.len() as f64;
+        let aic = -2.0 * ll + 2.0 * k_params;
+        let bic = -2.0 * ll + k_params * (n as f64).ln();
+
+        Ok(AftFit {
+            family: AftFamily::PiecewiseExponential {
+                knots: knots.to_vec(),
+            },
+            coefficients: beta_hat,
+            intercept: None,
+            scale: 1.0,
+            log_scale: 0.0,
+            shape: None,
+            piecewise_log_hazards: Some(alpha_hat),
+            vcov,
+            param_names,
+            params: theta,
+            std_errors,
+            z_values,
+            p_values,
+            conf_int,
+            log_likelihood: ll,
+            aic,
+            bic,
+            n_obs: n,
+            n_events,
+            converged: opt.converged,
+            iterations: opt.iterations,
+            col_names: col_names.to_vec(),
+            alpha: config.alpha,
+        })
+    }
+}
+
+impl AftFit {
+    fn compute_mu(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let p = self.coefficients.len();
+        if x.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "AftFit covariate columns".to_owned(),
+                expected: p,
+                actual: x.ncols(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        let base = self.intercept.unwrap_or(0.0);
+        let n = x.nrows();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut lin = base;
+            for j in 0..p {
+                lin += x[(i, j)] * self.coefficients[j];
+            }
+            out.push(lin);
+        }
+        Ok(out)
+    }
+
+    /// Predict the conditional median survival time $\operatorname{Median}(T \mid x_i)$ for each row of `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid `x` or numerical failure.
+    pub fn predict_median(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let mus = self.compute_mu(x)?;
+        let mut out = Vec::with_capacity(mus.len());
+        match &self.family {
+            AftFamily::Weibull => {
+                let shape = 1.0 / self.scale;
+                for mu in mus {
+                    let dist = Weibull::new(shape, mu.exp())?;
+                    out.push(dist.ppf(0.5));
+                }
+            }
+            AftFamily::Exponential => {
+                for mu in mus {
+                    let dist = Exponential::new((-mu).exp())?;
+                    out.push(dist.ppf(0.5));
+                }
+            }
+            AftFamily::LogNormal => {
+                for mu in mus {
+                    let dist = LogNormal::new(mu, self.scale)?;
+                    out.push(dist.ppf(0.5));
+                }
+            }
+            AftFamily::LogLogistic => {
+                let shape = 1.0 / self.scale;
+                for mu in mus {
+                    let dist = LogLogistic::new(shape, mu.exp())?;
+                    out.push(dist.ppf(0.5));
+                }
+            }
+            AftFamily::GeneralizedGamma => {
+                let q = self.shape.unwrap_or(1.0);
+                let z_med = if q.abs() < 1e-4 {
+                    -(q / 3.0)
+                } else {
+                    let k = 1.0 / (q * q);
+                    let w_med = gammaincinv(k, 0.5);
+                    (w_med / k).ln() / q
+                };
+                for mu in mus {
+                    out.push((mu + self.scale * z_med).exp());
+                }
+            }
+            AftFamily::PiecewiseExponential { knots } => {
+                let log_haz = self.piecewise_log_hazards.as_deref().ok_or_else(|| {
+                    SoError::InvalidInput("missing piecewise log-hazards".to_owned())
+                })?;
+                let target_h = LN_2;
+                for lin in mus {
+                    let mult = (-lin).exp();
+                    let mut rem = target_h;
+                    let mut prev = 0.0_f64;
+                    let mut med = None;
+                    for (m, &k) in knots.iter().enumerate() {
+                        let h_m = log_haz[m].exp() * mult;
+                        let cap = h_m * (k - prev);
+                        if rem <= cap {
+                            med = Some(prev + rem / h_m);
+                            break;
+                        }
+                        rem -= cap;
+                        prev = k;
+                    }
+                    let val = med.unwrap_or_else(|| {
+                        let h_last = log_haz[knots.len()].exp() * mult;
+                        prev + rem / h_last
+                    });
+                    out.push(val);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Predict the conditional expected lifetime $\mathbb{E}[T \mid x_i]$ for each row of `x`.
+    ///
+    /// Returns `None` entries when the theoretical expectation diverges (e.g., `LogLogistic` with
+    /// $\hat{\sigma} \ge 1$, or `GeneralizedGamma` with $\hat{q} < 0$ and $\hat{\sigma} \ge -1/\hat{q}$).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid `x`.
+    pub fn predict_expectation(&self, x: MatRef<'_, f64>) -> SoResult<Vec<Option<f64>>> {
+        let mus = self.compute_mu(x)?;
+        let mut out = Vec::with_capacity(mus.len());
+        match &self.family {
+            AftFamily::Weibull => {
+                let shape = 1.0 / self.scale;
+                for mu in mus {
+                    let dist = Weibull::new(shape, mu.exp())?;
+                    out.push(dist.mean());
+                }
+            }
+            AftFamily::Exponential => {
+                for mu in mus {
+                    let dist = Exponential::new((-mu).exp())?;
+                    out.push(dist.mean());
+                }
+            }
+            AftFamily::LogNormal => {
+                for mu in mus {
+                    let dist = LogNormal::new(mu, self.scale)?;
+                    out.push(dist.mean());
+                }
+            }
+            AftFamily::LogLogistic => {
+                for mu in mus {
+                    if self.scale >= 1.0 {
+                        out.push(None);
+                    } else {
+                        let factor = (PI * self.scale) / (PI * self.scale).sin();
+                        out.push(Some(mu.exp() * factor));
+                    }
+                }
+            }
+            AftFamily::GeneralizedGamma => {
+                let q = self.shape.unwrap_or(1.0);
+                if q.abs() < 1e-4 {
+                    for mu in mus {
+                        out.push(Some((mu + 0.5 * self.scale * self.scale).exp()));
+                    }
+                } else {
+                    let k = 1.0 / (q * q);
+                    let shift = self.scale / q;
+                    if k + shift <= 0.0 {
+                        out.resize(mus.len(), None);
+                    } else {
+                        let log_factor = -shift * k.ln() + lgamma(k + shift) - lgamma(k);
+                        for mu in mus {
+                            out.push(Some((mu + log_factor).exp()));
+                        }
+                    }
+                }
+            }
+            AftFamily::PiecewiseExponential { knots } => {
+                let log_haz = self.piecewise_log_hazards.as_deref().ok_or_else(|| {
+                    SoError::InvalidInput("missing piecewise log-hazards".to_owned())
+                })?;
+                for lin in mus {
+                    let mult = (-lin).exp();
+                    let mut mean_acc = 0.0_f64;
+                    let mut cum_h = 0.0_f64;
+                    let mut prev = 0.0_f64;
+                    for (m, &k) in knots.iter().enumerate() {
+                        let h_m = log_haz[m].exp() * mult;
+                        let dt = k - prev;
+                        let s_prev = (-cum_h).exp();
+                        let area = if h_m * dt < 1e-7 {
+                            s_prev * dt * (1.0 - 0.5 * h_m * dt)
+                        } else {
+                            s_prev * (-(-h_m * dt).exp_m1()) / h_m
+                        };
+                        mean_acc += area;
+                        cum_h += h_m * dt;
+                        prev = k;
+                    }
+                    let h_last = log_haz[knots.len()].exp() * mult;
+                    mean_acc += (-cum_h).exp() / h_last;
+                    out.push(Some(mean_acc));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Predict the conditional survival probability matrix $\hat{S}(t_m \mid x_i)$ of shape
+    /// `(x.nrows(), times.len())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid `x` or negative/non-finite `times`.
+    pub fn predict_survival_function(
+        &self,
+        x: MatRef<'_, f64>,
+        times: &[f64],
+    ) -> SoResult<Mat<f64>> {
+        validate_finite_slice("times", times)?;
+        for (idx, &t) in times.iter().enumerate() {
+            if t < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "times[{idx}] must be non-negative, got {t}"
+                )));
+            }
+        }
+        let mus = self.compute_mu(x)?;
+        let n = x.nrows();
+        let m_t = times.len();
+        let mut surv = Mat::<f64>::zeros(n, m_t);
+
+        match &self.family {
+            AftFamily::Weibull => {
+                let shape = 1.0 / self.scale;
+                for (i, &mu) in mus.iter().enumerate() {
+                    let dist = Weibull::new(shape, mu.exp())?;
+                    for (k, &t) in times.iter().enumerate() {
+                        surv[(i, k)] = dist.sf(t).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            AftFamily::Exponential => {
+                for (i, &mu) in mus.iter().enumerate() {
+                    let dist = Exponential::new((-mu).exp())?;
+                    for (k, &t) in times.iter().enumerate() {
+                        surv[(i, k)] = dist.sf(t).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            AftFamily::LogNormal => {
+                for (i, &mu) in mus.iter().enumerate() {
+                    let dist = LogNormal::new(mu, self.scale)?;
+                    for (k, &t) in times.iter().enumerate() {
+                        surv[(i, k)] = dist.sf(t).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            AftFamily::LogLogistic => {
+                let shape = 1.0 / self.scale;
+                for (i, &mu) in mus.iter().enumerate() {
+                    let dist = LogLogistic::new(shape, mu.exp())?;
+                    for (k, &t) in times.iter().enumerate() {
+                        surv[(i, k)] = dist.sf(t).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            AftFamily::GeneralizedGamma => {
+                let q = self.shape.unwrap_or(1.0);
+                for (i, &mu) in mus.iter().enumerate() {
+                    for (k, &t) in times.iter().enumerate() {
+                        surv[(i, k)] = if t <= 0.0 {
+                            1.0
+                        } else {
+                            let z = (t.ln() - mu) / self.scale;
+                            gengamma_log_sf(z, q).map_or(0.0, |ls| ls.exp().clamp(0.0, 1.0))
+                        };
+                    }
+                }
+            }
+            AftFamily::PiecewiseExponential { knots } => {
+                let log_haz = self.piecewise_log_hazards.as_deref().ok_or_else(|| {
+                    SoError::InvalidInput("missing piecewise log-hazards".to_owned())
+                })?;
+                let lam: Vec<f64> = log_haz.iter().map(|&a| a.exp()).collect();
+                for (i, &lin) in mus.iter().enumerate() {
+                    let mult = (-lin).exp();
+                    for (k_idx, &t) in times.iter().enumerate() {
+                        if t <= 0.0 {
+                            surv[(i, k_idx)] = 1.0;
+                            continue;
+                        }
+                        let mut h_cum = 0.0_f64;
+                        let mut prev = 0.0_f64;
+                        let mut done = false;
+                        for (m, &kn) in knots.iter().enumerate() {
+                            if t <= kn {
+                                h_cum += lam[m] * (t - prev) * mult;
+                                done = true;
+                                break;
+                            }
+                            h_cum += lam[m] * (kn - prev) * mult;
+                            prev = kn;
+                        }
+                        if !done {
+                            h_cum += lam[knots.len()] * (t - prev) * mult;
+                        }
+                        surv[(i, k_idx)] = (-h_cum).exp().clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+        Ok(surv)
+    }
+
+    /// Build a formatted [`SummaryTable`] of fitted AFT parameters and diagnostics.
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let mut metadata = vec![
+            ("Family".to_owned(), self.family.display_name().to_owned()),
+            ("Observations".to_owned(), format!("{}", self.n_obs)),
+            ("Events".to_owned(), format!("{}", self.n_events)),
+            (
+                "Log-likelihood".to_owned(),
+                format!("{:.4}", self.log_likelihood),
+            ),
+            ("AIC".to_owned(), format!("{:.4}", self.aic)),
+            ("BIC".to_owned(), format!("{:.4}", self.bic)),
+            ("Scale (sigma)".to_owned(), format!("{:.4}", self.scale)),
+        ];
+        if let Some(q) = self.shape {
+            metadata.push(("Shape (q)".to_owned(), format!("{q:.4}")));
+        }
+        build_summary_table(&SummarySpec {
+            title: "Parametric AFT Survival Results",
+            metadata,
+            col_names: &self.param_names,
+            estimates: &self.params,
+            std_errors: &self.std_errors,
+            z_values: &self.z_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+            notes: vec![format!(
+                "Converged: {} ({} iterations)",
+                self.converged, self.iterations
+            )],
+        })
+    }
+}
+
+// ============================================================================
+// Royston–Parmar (2002) Flexible Parametric Natural-Cubic-Spline Survival Model
+// ============================================================================
+
+/// Link scale $g(S(t \mid x)) = s(\ln t; \gamma) + x^\top \beta$ for [`RoystonParmarModel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoystonParmarScale {
+    /// Proportional Hazards scale: $\ln(-\ln S(t \mid x)) = \ln H(t \mid x) = s(\ln t; \gamma) + x^\top \beta$.
+    #[default]
+    Hazard,
+    /// Proportional Odds scale: $\ln\bigl((1 - S(t \mid x)) / S(t \mid x)\bigr) = s(\ln t; \gamma) + x^\top \beta$.
+    Odds,
+    /// Generalized Probit / Normal scale: $\Phi^{-1}(1 - S(t \mid x)) = s(\ln t; \gamma) + x^\top \beta$.
+    Normal,
+}
+
+/// Configuration for [`RoystonParmarModel`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoystonParmarConfig {
+    /// Continuous optimizer configuration.
+    pub optim: OptimConfig,
+    /// Significance level $\alpha \in (0, 1)$ (default `0.05`).
+    pub alpha: f64,
+    /// Optional covariate column names.
+    pub col_names: Option<Vec<String>>,
+}
+
+impl Default for RoystonParmarConfig {
+    fn default() -> Self {
+        Self {
+            optim: OptimConfig {
+                max_iter: 500,
+                grad_tol: 1e-8,
+                f_tol: 1e-13,
+                x_tol: 1e-13,
+            },
+            alpha: 0.05,
+            col_names: None,
+        }
+    }
+}
+
+/// Fitted Royston–Parmar flexible parametric spline survival model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoystonParmarFit {
+    /// Link scale used (`Hazard`, `Odds`, or `Normal`).
+    pub scale: RoystonParmarScale,
+    /// Spline degrees of freedom `df >= 1`.
+    pub df: usize,
+    /// Fitted natural cubic spline basis on $\ln t$ (without intercept column).
+    pub spline_basis: NaturalSplineBasis,
+    /// Baseline spline intercept $\hat{\gamma}_0$.
+    pub gamma_intercept: f64,
+    /// Spline basis coefficients $\hat{\gamma}_1, \dots, \hat{\gamma}_{\mathrm{df}}$.
+    pub gamma: Vec<f64>,
+    /// Covariate regression coefficients $\hat{\beta} \in \mathbb{R}^p$ (positive = higher hazard/odds/probit).
+    pub coefficients: Vec<f64>,
+    /// Full parameter covariance matrix over `[\gamma_0, \gamma_1..\gamma_df, \beta_0..\beta_{p-1}]`.
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// Parameter names matching `vcov`.
+    pub param_names: Vec<String>,
+    /// Full parameter vector matching `param_names`.
+    pub params: Vec<f64>,
+    /// Parameter standard errors.
+    pub std_errors: Vec<f64>,
+    /// Wald $z$-statistics.
+    pub z_values: Vec<f64>,
+    /// Two-sided Wald p-values.
+    pub p_values: Vec<f64>,
+    /// Parameter confidence intervals.
+    pub conf_int: Vec<ConfInt>,
+    /// Maximized log-likelihood $\ell(\hat{\gamma}, \hat{\beta})$.
+    pub log_likelihood: f64,
+    /// Akaike Information Criterion.
+    pub aic: f64,
+    /// Bayesian Information Criterion.
+    pub bic: f64,
+    /// Number of observations.
+    pub n_obs: usize,
+    /// Number of uncensored events.
+    pub n_events: usize,
+    /// Whether the optimizer converged cleanly.
+    pub converged: bool,
+    /// Number of optimizer iterations completed.
+    pub iterations: usize,
+    /// Covariate column names.
+    pub col_names: Vec<String>,
+    /// Significance level $\alpha$.
+    pub alpha: f64,
+}
+
+/// Royston–Parmar (2002) flexible parametric spline survival model namespace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RoystonParmarModel;
+
+/// Evaluate a [`NaturalSplineBasis`] and its exact machine-precision analytic first derivative
+/// $B'(u)$ using the exact cubic-polynomial Taylor identity on each knot span:
+/// - Right-sided inside $[k_r, k_{r+1}]$: $B'(u) = \frac{B(u+h) - B(u)}{h} - \frac{h}{6}(2 B''(u) + B''(u+h))$
+/// - Left-sided inside $[k_r, k_{r+1}]$:  $B'(u) = \frac{B(u) - B(u-h)}{h} + \frac{h}{6}(2 B''(u) + B''(u-h))$
+fn eval_natural_spline_and_deriv(
+    basis: &NaturalSplineBasis,
+    u: &[f64],
+) -> SoResult<(Mat<f64>, Mat<f64>)> {
+    let [b0, b1] = basis.boundary_knots();
+    let mut knots = Vec::with_capacity(basis.interior_knots().len() + 2);
+    knots.push(b0);
+    knots.extend_from_slice(basis.interior_knots());
+    knots.push(b1);
+    knots.sort_by(f64::total_cmp);
+    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-14 * a.abs().max(1.0));
+
+    let n = u.len();
+    let df = basis.df();
+    let mut probe = Vec::with_capacity(n);
+    let mut steps = Vec::with_capacity(n);
+    let mut is_left = Vec::with_capacity(n);
+
+    let last_idx = knots.len() - 1;
+    for &ui in u {
+        if ui <= knots[0] {
+            let h = 1.0;
+            probe.push(ui - h);
+            steps.push(h);
+            is_left.push(true);
+        } else if ui >= knots[last_idx] {
+            let h = 1.0;
+            probe.push(ui + h);
+            steps.push(h);
+            is_left.push(false);
+        } else {
+            // Find span [knots[r], knots[r + 1]] containing ui.
+            let pos = knots.partition_point(|&k| k <= ui).saturating_sub(1);
+            let r = pos.min(last_idx - 1);
+            let left_dist = ui - knots[r];
+            let right_dist = knots[r + 1] - ui;
+            if left_dist >= right_dist {
+                let h = 0.5 * left_dist;
+                probe.push(ui - h);
+                steps.push(h);
+                is_left.push(true);
+            } else {
+                let h = 0.5 * right_dist;
+                probe.push(ui + h);
+                steps.push(h);
+                is_left.push(false);
+            }
+        }
+    }
+
+    let b_u = basis.eval(u)?;
+    let b_p = basis.eval(&probe)?;
+    let d2_u = basis.eval_second_deriv(u)?;
+    let d2_p = basis.eval_second_deriv(&probe)?;
+
+    let mut b_prime = Mat::<f64>::zeros(n, df);
+    for i in 0..n {
+        let h = steps[i];
+        let left = is_left[i];
+        for j in 0..df {
+            let deriv = if left {
+                (b_u[(i, j)] - b_p[(i, j)]) / h + (h / 6.0) * (2.0 * d2_u[(i, j)] + d2_p[(i, j)])
+            } else {
+                (b_p[(i, j)] - b_u[(i, j)]) / h - (h / 6.0) * (2.0 * d2_u[(i, j)] + d2_p[(i, j)])
+            };
+            b_prime[(i, j)] = deriv;
+        }
+    }
+
+    Ok((b_u, b_prime))
+}
+
+struct RoystonParmarObj<'a> {
+    scale: RoystonParmarScale,
+    b_mat: MatRef<'a, f64>,
+    b_prime: MatRef<'a, f64>,
+    x: MatRef<'a, f64>,
+    log_t: &'a [f64],
+    events: &'a [bool],
+}
+
+impl RoystonParmarObj<'_> {
+    fn eval_core(&self, theta: &[f64], mut grad_opt: Option<&mut [f64]>) -> SoResult<f64> {
+        let n = self.log_t.len();
+        let df = self.b_mat.ncols();
+        let p = self.x.ncols();
+        let g0 = theta[0];
+        let gamma = &theta[1..(1 + df)];
+        let beta = &theta[(1 + df)..(1 + df + p)];
+
+        if let Some(ref mut g) = grad_opt {
+            g.fill(0.0);
+        }
+
+        let mut ll = 0.0_f64;
+        for i in 0..n {
+            let mut eta = g0;
+            let mut eta_p = 0.0_f64;
+            for (k, &gk) in gamma.iter().enumerate() {
+                eta += self.b_mat[(i, k)] * gk;
+                eta_p += self.b_prime[(i, k)] * gk;
+            }
+            for (j, &bj) in beta.iter().enumerate() {
+                eta += self.x[(i, j)] * bj;
+            }
+            if !eta.is_finite() || eta.abs() > 500.0 {
+                return Err(SoError::NumericalInstability(
+                    "Royston-Parmar linear predictor out of safe range".to_owned(),
+                ));
+            }
+
+            let is_ev = self.events[i];
+            if is_ev && (!eta_p.is_finite() || eta_p <= 1e-12) {
+                return Err(SoError::NumericalInstability(
+                    "Royston-Parmar spline derivative became non-positive at an event time"
+                        .to_owned(),
+                ));
+            }
+
+            let (lli, d_eta, d_etap) = match self.scale {
+                RoystonParmarScale::Hazard => {
+                    let e_eta = eta.exp();
+                    if is_ev {
+                        (
+                            -self.log_t[i] + eta_p.ln() + eta - e_eta,
+                            1.0 - e_eta,
+                            1.0 / eta_p,
+                        )
+                    } else {
+                        (-e_eta, -e_eta, 0.0)
+                    }
+                }
+                RoystonParmarScale::Odds => {
+                    let p_sig = expit(eta);
+                    if is_ev {
+                        (
+                            -self.log_t[i] + eta_p.ln() - softplus(eta) - softplus(-eta),
+                            1.0 - 2.0 * p_sig,
+                            1.0 / eta_p,
+                        )
+                    } else {
+                        (-softplus(eta), -p_sig, 0.0)
+                    }
+                }
+                RoystonParmarScale::Normal => {
+                    if is_ev {
+                        (
+                            -self.log_t[i] + eta_p.ln() - HALF_LN_2PI - 0.5 * eta * eta,
+                            -eta,
+                            1.0 / eta_p,
+                        )
+                    } else {
+                        (log_norm_sf(eta), log_norm_sf_deriv(eta), 0.0)
+                    }
+                }
+            };
+
+            ll += lli;
+            if let Some(ref mut g) = grad_opt {
+                g[0] -= d_eta;
+                for k in 0..df {
+                    g[1 + k] -= d_eta * self.b_mat[(i, k)] + d_etap * self.b_prime[(i, k)];
+                }
+                for j in 0..p {
+                    g[1 + df + j] -= d_eta * self.x[(i, j)];
+                }
+            }
+        }
+
+        if !ll.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "Royston-Parmar log-likelihood became non-finite".to_owned(),
+            ));
+        }
+        Ok(-ll)
+    }
+}
+
+impl ScalarObjective for RoystonParmarObj<'_> {
+    fn value(&self, theta: &[f64]) -> SoResult<f64> {
+        self.eval_core(theta, None)
+    }
+}
+
+impl DiffObjective for RoystonParmarObj<'_> {
+    fn value_and_grad(&self, theta: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        self.eval_core(theta, Some(grad))
+    }
+}
+
+/// Project a linear increasing function $a + b u$ ($b > 0$) onto `[1, B(u)]` to obtain a
+/// guaranteed strictly monotonic initial spline vector $\gamma^{(0)}$ with $B'(u)^\top \gamma^{(0)} > 0$.
+fn init_royston_parmar_theta(
+    scale: RoystonParmarScale,
+    b_mat: MatRef<'_, f64>,
+    b_prime: MatRef<'_, f64>,
+    durations: &[f64],
+    log_t: &[f64],
+    events: &[bool],
+    p: usize,
+) -> SoResult<Vec<f64>> {
+    let n = durations.len();
+    let df = b_mat.ncols();
+    let km = KaplanMeier::fit(durations, events, None, 0.05)?;
+    let eps = 0.5 / ((n as f64) + 1.0);
+
+    let ev_indices: Vec<usize> = (0..n).filter(|&i| events[i]).collect();
+    let m = ev_indices.len();
+
+    let mut y_ev = Col::<f64>::zeros(m);
+    let mut u_ev = Vec::with_capacity(m);
+    for (idx, &i) in ev_indices.iter().enumerate() {
+        let s = km.survival_at(durations[i]).clamp(eps, 1.0 - eps);
+        let g_s = match scale {
+            RoystonParmarScale::Hazard => (-s.ln()).ln(),
+            RoystonParmarScale::Odds => ((1.0 - s) / s).ln(),
+            RoystonParmarScale::Normal => norm_ppf(1.0 - s),
+        };
+        y_ev[idx] = g_s;
+        u_ev.push(log_t[i]);
+    }
+
+    // Attempt direct spline regression on empirical g(S_KM(t_i)); if non-monotone, fall back to
+    // exact projection of a positive-slope linear fit a + b * log(t) onto the spline space.
+    let mut design = Mat::<f64>::zeros(m, 1 + df);
+    for (idx, &i) in ev_indices.iter().enumerate() {
+        design[(idx, 0)] = 1.0;
+        for k in 0..df {
+            design[(idx, 1 + k)] = b_mat[(i, k)];
+        }
+    }
+
+    let mut gamma_full = vec![0.0_f64; 1 + df];
+    let mut direct_ok = false;
+    if m > 1 + df
+        && let Ok(qr) = ColPivQrSolver::factor(design.as_ref(), None)
+        && let Ok(sol) = qr.solve_ls(y_ev.as_ref())
+    {
+        let mut min_deriv = f64::INFINITY;
+        for &i in &ev_indices {
+            let mut ep = 0.0_f64;
+            for k in 0..df {
+                ep += b_prime[(i, k)] * sol[1 + k];
+            }
+            min_deriv = min_deriv.min(ep);
+        }
+        if min_deriv > 1e-4 && sol.iter().all(|v| v.is_finite()) {
+            for j in 0..(1 + df) {
+                gamma_full[j] = sol[j];
+            }
+            direct_ok = true;
+        }
+    }
+
+    if !direct_ok {
+        // Fit simple linear regression y_ev ~ a + b * u_ev with b clamped >= 0.25, then project
+        // onto [1, B(u)] (exact because natural cubic splines span all affine functions!).
+        let u_mean = u_ev.iter().sum::<f64>() / (m as f64);
+        let y_mean = y_ev.iter().sum::<f64>() / (m as f64);
+        let mut sxx = 0.0_f64;
+        let mut sxy = 0.0_f64;
+        for (idx, &ui) in u_ev.iter().enumerate() {
+            let du = ui - u_mean;
+            sxx += du * du;
+            sxy += du * (y_ev[idx] - y_mean);
+        }
+        let slope = if sxx > 0.0 {
+            (sxy / sxx).clamp(0.25, 10.0)
+        } else {
+            1.0
+        };
+        let intercept = y_mean - slope * u_mean;
+
+        // Project onto full sample [1, B(u)] to avoid rank deficiency when m == 1 + df.
+        let mut full_design = Mat::<f64>::zeros(n, 1 + df);
+        let full_y = Col::from_fn(n, |i| intercept + slope * log_t[i]);
+        for i in 0..n {
+            full_design[(i, 0)] = 1.0;
+            for k in 0..df {
+                full_design[(i, 1 + k)] = b_mat[(i, k)];
+            }
+        }
+        let qr = ColPivQrSolver::factor(full_design.as_ref(), None)?;
+        let sol = qr.solve_ls(full_y.as_ref())?;
+        for j in 0..(1 + df) {
+            gamma_full[j] = sol[j];
+        }
+    }
+
+    let mut theta = gamma_full;
+    theta.resize(1 + df + p, 0.0);
+    Ok(theta)
+}
+
+impl RoystonParmarModel {
+    /// Fit a Royston–Parmar (2002) flexible parametric spline survival model with `df >= 1`
+    /// natural cubic spline degrees of freedom on $\ln t$ and link `scale`.
+    ///
+    /// Knots are placed at boundary and interior quantiles of uncensored event log-times
+    /// (matching R `flexsurv::flexsurvspline` and Stata `stpm2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs, `df == 0`, too few distinct event times,
+    /// or optimization failure.
+    pub fn fit(
+        x: MatRef<'_, f64>,
+        durations: &[f64],
+        events: &[bool],
+        df: usize,
+        scale: RoystonParmarScale,
+        config: &RoystonParmarConfig,
+    ) -> SoResult<RoystonParmarFit> {
+        validate_design_survival(x, durations, events, true, true)?;
+        validate_alpha(config.alpha)?;
+        config.optim.validate()?;
+        if df == 0 {
+            return Err(SoError::InvalidInput(
+                "RoystonParmarModel requires spline df >= 1".to_owned(),
+            ));
+        }
+
+        let n = durations.len();
+        let p = x.ncols();
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+        let log_t: Vec<f64> = durations.iter().map(|&t| t.ln()).collect();
+        let ev_log_t: Vec<f64> = log_t
+            .iter()
+            .zip(events.iter())
+            .filter_map(|(&u, &e)| if e { Some(u) } else { None })
+            .collect();
+        let n_events = ev_log_t.len();
+        if n_events < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "RoystonParmarModel::fit (uncensored events)".to_owned(),
+                required: 2,
+                actual: n_events,
+            });
+        }
+
+        let spline_basis = NaturalSplineBasis::fit(&ev_log_t, df, false)?;
+        let (b_mat, b_prime) = eval_natural_spline_and_deriv(&spline_basis, &log_t)?;
+
+        let x0 = init_royston_parmar_theta(
+            scale,
+            b_mat.as_ref(),
+            b_prime.as_ref(),
+            durations,
+            &log_t,
+            events,
+            p,
+        )?;
+        let obj = RoystonParmarObj {
+            scale,
+            b_mat: b_mat.as_ref(),
+            b_prime: b_prime.as_ref(),
+            x,
+            log_t: &log_t,
+            events,
+        };
+
+        let opt = solve_mle(&obj, &x0, &config.optim)?;
+        let theta = opt.x;
+        let ll = -opt.value;
+
+        let hess = hessian_from_grad(&obj, &theta)?;
+        let (vcov, _) = invert_info_matrix(hess.as_ref())?;
+
+        let mut param_names = Vec::with_capacity(1 + df + p);
+        param_names.push("gamma0".to_owned());
+        for k in 1..=df {
+            param_names.push(format!("gamma{k}"));
+        }
+        param_names.extend(col_names.iter().cloned());
+
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            build_wald_inference(&theta, &std_errors, config.alpha)?;
+
+        let k_params = theta.len() as f64;
+        let aic = -2.0 * ll + 2.0 * k_params;
+        let bic = -2.0 * ll + k_params * (n as f64).ln();
+
+        Ok(RoystonParmarFit {
+            scale,
+            df,
+            spline_basis,
+            gamma_intercept: theta[0],
+            gamma: theta[1..(1 + df)].to_vec(),
+            coefficients: theta[(1 + df)..].to_vec(),
+            vcov,
+            param_names,
+            params: theta,
+            std_errors,
+            z_values,
+            p_values,
+            conf_int,
+            log_likelihood: ll,
+            aic,
+            bic,
+            n_obs: n,
+            n_events,
+            converged: opt.converged,
+            iterations: opt.iterations,
+            col_names,
+            alpha: config.alpha,
+        })
+    }
+}
+
+impl RoystonParmarFit {
+    /// Predict the conditional survival probability matrix $\hat{S}(t_m \mid x_i)$ of shape
+    /// `(x.nrows(), times.len())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on mismatched dimensions or non-positive/non-finite `times`.
+    pub fn predict_survival_function(
+        &self,
+        x: MatRef<'_, f64>,
+        times: &[f64],
+    ) -> SoResult<Mat<f64>> {
+        let p = self.coefficients.len();
+        if x.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "RoystonParmarFit::predict_survival_function columns".to_owned(),
+                expected: p,
+                actual: x.ncols(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        validate_finite_slice("times", times)?;
+        for (idx, &t) in times.iter().enumerate() {
+            validate_positive(&format!("times[{idx}]"), t)?;
+        }
+
+        let log_times: Vec<f64> = times.iter().map(|&t| t.ln()).collect();
+        let b_t = self.spline_basis.eval(&log_times)?;
+        let m_t = times.len();
+        let mut s_u = Vec::with_capacity(m_t);
+        for k in 0..m_t {
+            let mut val = self.gamma_intercept;
+            for (j, &gj) in self.gamma.iter().enumerate() {
+                val += b_t[(k, j)] * gj;
+            }
+            s_u.push(val);
+        }
+
+        let n = x.nrows();
+        let mut surv = Mat::<f64>::zeros(n, m_t);
+        for i in 0..n {
+            let mut xb = 0.0_f64;
+            for j in 0..p {
+                xb += x[(i, j)] * self.coefficients[j];
+            }
+            for (k, &su_k) in s_u.iter().enumerate() {
+                let eta = su_k + xb;
+                let s = match self.scale {
+                    RoystonParmarScale::Hazard => (-eta.exp()).exp(),
+                    RoystonParmarScale::Odds => expit(-eta),
+                    RoystonParmarScale::Normal => norm_sf(eta),
+                };
+                surv[(i, k)] = s.clamp(0.0, 1.0);
+            }
+        }
+        Ok(surv)
+    }
+
+    /// Predict the conditional hazard rate $\hat{h}(t_m \mid x_i)$ of shape `(x.nrows(), times.len())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on mismatched dimensions or non-positive/non-finite `times`.
+    pub fn predict_hazard_function(&self, x: MatRef<'_, f64>, times: &[f64]) -> SoResult<Mat<f64>> {
+        let p = self.coefficients.len();
+        if x.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "RoystonParmarFit::predict_hazard_function columns".to_owned(),
+                expected: p,
+                actual: x.ncols(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        validate_finite_slice("times", times)?;
+        for (idx, &t) in times.iter().enumerate() {
+            validate_positive(&format!("times[{idx}]"), t)?;
+        }
+
+        let log_times: Vec<f64> = times.iter().map(|&t| t.ln()).collect();
+        let (b_t, b_tp) = eval_natural_spline_and_deriv(&self.spline_basis, &log_times)?;
+        let m_t = times.len();
+        let mut s_u = Vec::with_capacity(m_t);
+        let mut sp_u = Vec::with_capacity(m_t);
+        for k in 0..m_t {
+            let mut v = self.gamma_intercept;
+            let mut vp = 0.0_f64;
+            for (j, &gj) in self.gamma.iter().enumerate() {
+                v += b_t[(k, j)] * gj;
+                vp += b_tp[(k, j)] * gj;
+            }
+            s_u.push(v);
+            sp_u.push(vp);
+        }
+
+        let n = x.nrows();
+        let mut haz = Mat::<f64>::zeros(n, m_t);
+        for i in 0..n {
+            let mut xb = 0.0_f64;
+            for j in 0..p {
+                xb += x[(i, j)] * self.coefficients[j];
+            }
+            for k in 0..m_t {
+                let eta = s_u[k] + xb;
+                let eta_p = sp_u[k].max(0.0);
+                let h = match self.scale {
+                    RoystonParmarScale::Hazard => (eta_p / times[k]) * eta.exp(),
+                    RoystonParmarScale::Odds => (eta_p / times[k]) * expit(eta),
+                    RoystonParmarScale::Normal => {
+                        let mills = -log_norm_sf_deriv(eta);
+                        (eta_p / times[k]) * mills
+                    }
+                };
+                haz[(i, k)] = h.max(0.0);
+            }
+        }
+        Ok(haz)
+    }
+
+    /// Build a formatted [`SummaryTable`] of fitted Royston–Parmar spline and covariate parameters.
+    #[must_use]
+    pub fn summary(&self) -> SummaryTable {
+        let metadata = vec![
+            ("Scale".to_owned(), format!("{:?}", self.scale)),
+            ("Spline df".to_owned(), format!("{}", self.df)),
+            ("Observations".to_owned(), format!("{}", self.n_obs)),
+            ("Events".to_owned(), format!("{}", self.n_events)),
+            (
+                "Log-likelihood".to_owned(),
+                format!("{:.4}", self.log_likelihood),
+            ),
+            ("AIC".to_owned(), format!("{:.4}", self.aic)),
+            ("BIC".to_owned(), format!("{:.4}", self.bic)),
+        ];
+        build_summary_table(&SummarySpec {
+            title: "Royston-Parmar Flexible Parametric Survival Results",
+            metadata,
+            col_names: &self.param_names,
+            estimates: &self.params,
+            std_errors: &self.std_errors,
+            z_values: &self.z_values,
+            p_values: &self.p_values,
+            conf_int: &self.conf_int,
+            notes: vec![format!(
+                "Converged: {} ({} iterations)",
+                self.converged, self.iterations
+            )],
+        })
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "so-multivar"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles multivariate analysis, PCA/PPCA/SparsePCA, exploratory factor analysis, regularized CCA, lavaan-style RAM structural equation modeling (SEM), multivariate inference, discriminant analysis, Gaussian mixture models, shrinkage/sparse precision estimation, elliptical/Archimedean/vine copulas, and extreme value theory (GEV/GPD/Hill/Pickands) for StatOxide."
+
+[dependencies]
+indexmap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-special.workspace = true
+so-stats.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

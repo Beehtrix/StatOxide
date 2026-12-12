@@ -1,0 +1,20 @@
+[package]
+name = "so-survival"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles survival and reliability analysis (Kaplan-Meier, Nelson-Aalen, Fleming-Harrington, RMST, stratified weighted log-rank, Cox PH & Andersen-Gill time-varying, parametric AFT, Royston-Parmar splines, Aalen-Johansen CIF, Fine-Gray competing risks, and survival evaluation metrics) for StatOxide."
+
+[dependencies]
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-special.workspace = true
+
+[lints]
+workspace = true

@@ -20,6 +20,7 @@ independent_siblings = [
     ["statoxide", "so-py"],
     ["so-stats", "so-reg"],
     ["so-panel", "so-tsa"],
+    ["so-causal", "so-survival", "so-multivar"],
 ]
 
 [architecture.tiers]
@@ -35,6 +36,9 @@ so-reg = "domain"
 so-panel = "domain"
 so-tsa = "domain"
 so-learners = "domain"
+so-causal = "domain"
+so-survival = "domain"
+so-multivar = "domain"
 statoxide = "surface"
 so-py = "surface"
 
@@ -58,6 +62,9 @@ forbid_crates = [
     "crates/so-panel/src/lib.rs",
     "crates/so-tsa/src/lib.rs",
     "crates/so-learners/src/lib.rs",
+    "crates/so-causal/src/lib.rs",
+    "crates/so-survival/src/lib.rs",
+    "crates/so-multivar/src/lib.rs",
     "crates/statoxide/src/lib.rs",
 ]
 
@@ -89,6 +96,9 @@ crates = [
     "crates/so-panel/src/lib.rs",
     "crates/so-tsa/src/lib.rs",
     "crates/so-learners/src/lib.rs",
+    "crates/so-causal/src/lib.rs",
+    "crates/so-survival/src/lib.rs",
+    "crates/so-multivar/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
 ]

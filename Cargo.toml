@@ -13,6 +13,9 @@ members = [
     "crates/so-panel",
     "crates/so-tsa",
     "crates/so-learners",
+    "crates/so-causal",
+    "crates/so-survival",
+    "crates/so-multivar",
     "crates/statoxide",
     "crates/so-py",
 ]
@@ -37,6 +40,7 @@ so-stats = { path = "crates/so-stats", version = "0.3.0-alpha.1" }
 so-reg = { path = "crates/so-reg", version = "0.3.0-alpha.1" }
 so-panel = { path = "crates/so-panel", version = "0.3.0-alpha.1" }
 so-tsa = { path = "crates/so-tsa", version = "0.3.0-alpha.1" }
+so-learners = { path = "crates/so-learners", version = "0.3.0-alpha.1" }
 
 # Core / error / serialization / collections / RNG / parallelism
 thiserror = "2.0"
