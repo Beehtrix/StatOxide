@@ -1267,10 +1267,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "so-reg"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "rayon",
+ "serde",
+ "so-core",
+ "so-dist",
+ "so-formula",
+ "so-linalg",
+ "so-optim",
+ "so-special",
+]
+
+[[package]]
 name = "so-special"
 version = "0.3.0-alpha.1"
 dependencies = [
  "libm",
+]
+
+[[package]]
+name = "so-stats"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "so-core",
+ "so-dist",
+ "so-linalg",
+ "so-optim",
+ "so-special",
 ]
 
 [[package]]

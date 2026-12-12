@@ -1,0 +1,115 @@
+//! First-principles descriptive statistics, correlation, parametric and nonparametric
+//! hypothesis testing, multiple-testing corrections, FFT-accelerated KDE, deterministic
+//! resampling, online A/B experimentation, and distribution-free conformal prediction
+//! for StatOxide.
+//!
+//! `so-stats` sits in the `domain` tier and builds strictly on kernel crates
+//! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) plus `rayon` and `serde`,
+//! with zero direct `libm` or `faer` dependencies and `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::expect_used,
+        clippy::unwrap_used,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
+
+pub mod conformal;
+pub mod correlation;
+pub mod descriptive;
+pub mod experiments;
+pub mod kde;
+pub mod multiple_testing;
+pub mod nonparametric;
+pub mod parametric;
+pub mod resampling;
+
+pub use conformal::{
+    ApsResult, ConformalIntervals, adaptive_prediction_sets, cqr_intervals,
+    jackknife_plus_intervals, split_conformal_regression,
+};
+pub use correlation::{
+    KendallVariant, corr_matrix, cov_matrix, distance_correlation, distance_correlation_u, hsic,
+    kendall_tau, partial_correlation, pearson_r, spearman_r,
+};
+pub use descriptive::{
+    DescribeSummary, QuantileMethod, TieMethod, describe, ecdf, huber_location, iqr, kurtosis, mad,
+    mean, median, qn_scale, quantile, quantiles, rank_data, skewness, sn_scale, std_dev,
+    trimmed_mean, variance, weighted_mean, weighted_variance, winsorize,
+};
+pub use experiments::{
+    AlphaSpending, CupedResult, GroupSequentialBound, LogRankSampleSize, MsprtResult,
+    RatioMetricResult, cupac_lin_ab_test, cuped_ab_test, group_sequential_bounds, msprt_normal,
+    msprt_stream, power_two_proportions, power_two_sample_mean, ratio_metric_ab_test,
+    sample_size_log_rank, sample_size_two_proportions, sample_size_two_sample_mean,
+};
+pub use kde::{BandwidthRule, Kde1d, KdeNd, KernelKind};
+pub use multiple_testing::{
+    MultipleTestingMethod, MultipleTestingResult, adjust_pvalues, romano_wolf_stepdown,
+};
+pub use nonparametric::{
+    ContingencyResult, WilcoxonZeroMethod, binomial_test, brunner_munzel, chi2_contingency,
+    chi2_gof, cochran_q, fisher_exact_2x2, friedman_test, kruskal_wallis, mann_whitney_u,
+    mcnemar_test, mood_median_test, runs_test, sign_test, wilcoxon_signed_rank,
+};
+pub use parametric::{
+    LeveneCenter, PostHocComparison, anderson_darling_normal, anova_oneway, bartlett_test,
+    cramer_von_mises_1samp, cramer_von_mises_2samp, dagostino_pearson, f_test_var,
+    fligner_killeen_test, games_howell, jarque_bera, ks_1samp, ks_2samp, levene_test, shapiro_wilk,
+    studentized_range_sf, t_test_1samp, t_test_ind, t_test_rel, tukey_hsd, welch_anova,
+    z_test_1samp, z_test_2samp,
+};
+pub use resampling::{
+    BootstrapMethod, BootstrapResult, JackknifeResult, PermutationKind, bootstrap_ci, jackknife,
+    permutation_test,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_json_roundtrips_for_public_contracts() {
+        let desc = describe(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+        let json = serde_json::to_string(&desc).unwrap();
+        let back: DescribeSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(desc, back);
+
+        let mt = adjust_pvalues(
+            &[0.01, 0.04, 0.2],
+            0.05,
+            MultipleTestingMethod::BenjaminiHochberg,
+        )
+        .unwrap();
+        let mt_json = serde_json::to_string(&mt).unwrap();
+        let mt_back: MultipleTestingResult = serde_json::from_str(&mt_json).unwrap();
+        assert_eq!(mt, mt_back);
+
+        let ms = msprt_normal(0.1, 1.0, 100, 0.2, 0.05).unwrap();
+        let ms_json = serde_json::to_string(&ms).unwrap();
+        let ms_back: MsprtResult = serde_json::from_str(&ms_json).unwrap();
+        assert_eq!(ms, ms_back);
+
+        let gs = group_sequential_bounds(&[0.5, 1.0], 0.05, AlphaSpending::OBrienFleming).unwrap();
+        let gs_json = serde_json::to_string(&gs).unwrap();
+        let gs_back: Vec<GroupSequentialBound> = serde_json::from_str(&gs_json).unwrap();
+        assert_eq!(gs, gs_back);
+
+        let sc = split_conformal_regression(&[1.0, 2.0, 3.0], &[1.25, 1.75, 3.25], &[2.5], 0.25)
+            .unwrap();
+        let sc_json = serde_json::to_string(&sc).unwrap();
+        let sc_back: ConformalIntervals = serde_json::from_str(&sc_json).unwrap();
+        assert_eq!(sc.alpha, sc_back.alpha);
+        assert!((sc.quantile.unwrap() - sc_back.quantile.unwrap()).abs() < 1e-14);
+        assert!((sc.lower[0] - sc_back.lower[0]).abs() < 1e-14);
+        assert!((sc.upper[0] - sc_back.upper[0]).abs() < 1e-14);
+    }
+}

@@ -1,0 +1,1196 @@
+//! Unified sandwich, heteroskedasticity-consistent (HC0–HC4), HAC (Newey–West / Andrews),
+//! one-way and multi-way cluster-robust (Cameron–Gelbach–Miller), Driscoll–Kraay,
+//! Bell–McCaffrey CR2 with Satterthwaite degrees of freedom, and fast wild cluster bootstrap
+//! covariance and inference engine.
+
+use std::collections::BTreeMap;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use so_core::{
+    HacKernel, SoError, SoResult, SoRng, VcovKind, validate_finite_slice, validate_non_empty,
+};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
+    validate_finite_mat,
+};
+
+use crate::utils::{
+    mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form, serde_mat, std_errors_from_vcov,
+    symmetrize, validate_xy,
+};
+
+/// Grouping and dependence structure for cluster-robust and Driscoll–Kraay covariance estimation.
+#[derive(Debug, Clone)]
+pub enum ClusterSpec<'a> {
+    /// One-way cluster identifiers of length `n`.
+    OneWay(&'a [usize]),
+    /// Multi-way (2-way or $D$-way) non-nested cluster identifiers, each slice of length `n`.
+    MultiWay(Vec<&'a [usize]>),
+    /// Driscoll–Kraay panel time identifiers with optional lag truncation.
+    DriscollKraay {
+        /// Time period identifiers of length `n`.
+        time_ids: &'a [usize],
+        /// Optional explicit lag truncation bandwidth (`None` selects automatically).
+        lags: Option<usize>,
+    },
+}
+
+/// Unified covariance estimation request passed to [`compute_sandwich_vcov`].
+#[derive(Debug, Clone)]
+pub struct VcovRequest<'a> {
+    /// Covariance estimator kind (`Homoskedastic`, `HC0`–`HC4`, `HAC`, `Clustered`, `DriscollKraay`, `Bootstrap`).
+    pub kind: VcovKind,
+    /// Optional clustering or panel-time dependence specification.
+    pub cluster: Option<ClusterSpec<'a>>,
+    /// Optional leverage diagonal $h_{ii}$ (required for `HC2`, `HC3`, `HC4`).
+    pub hat_diag: Option<&'a [f64]>,
+    /// Optional observation weights (informational / forwarded when needed).
+    pub weights: Option<&'a [f64]>,
+    /// Residual degrees of freedom (`n - k`), used by `HC1` and cluster finite-sample adjustments.
+    pub df_resid: f64,
+    /// Optional residual variance / dispersion scale $\hat{\sigma}^2$ (used by `Homoskedastic`).
+    pub sigma2: Option<f64>,
+    /// Project multi-way cluster covariance onto the positive-semidefinite cone (default `true`).
+    pub clip_psd: bool,
+}
+
+impl<'a> VcovRequest<'a> {
+    /// Construct a [`VcovRequest`] for `kind` and residual degrees of freedom `df_resid`.
+    #[must_use]
+    pub fn new(kind: VcovKind, df_resid: f64) -> Self {
+        Self {
+            kind,
+            cluster: None,
+            hat_diag: None,
+            weights: None,
+            df_resid,
+            sigma2: None,
+            clip_psd: true,
+        }
+    }
+
+    /// Attach a [`ClusterSpec`] for one-way/multi-way clustering or Driscoll–Kraay estimation.
+    #[must_use]
+    pub fn with_cluster(mut self, cluster: ClusterSpec<'a>) -> Self {
+        self.cluster = Some(cluster);
+        self
+    }
+
+    /// Attach leverage diagonal entries $h_{ii}$ for `HC2`/`HC3`/`HC4`.
+    #[must_use]
+    pub fn with_hat_diag(mut self, hat_diag: &'a [f64]) -> Self {
+        self.hat_diag = Some(hat_diag);
+        self
+    }
+
+    /// Attach observation weights.
+    #[must_use]
+    pub fn with_weights(mut self, weights: &'a [f64]) -> Self {
+        self.weights = Some(weights);
+        self
+    }
+
+    /// Attach residual variance / dispersion scale $\hat{\sigma}^2$ for homoskedastic scaling.
+    #[must_use]
+    pub fn with_sigma2(mut self, sigma2: f64) -> Self {
+        self.sigma2 = Some(sigma2);
+        self
+    }
+
+    /// Configure PSD eigenvalue clipping for multi-way cluster covariance.
+    #[must_use]
+    pub fn with_clip_psd(mut self, clip_psd: bool) -> Self {
+        self.clip_psd = clip_psd;
+        self
+    }
+}
+
+/// Evaluate HAC lag kernel weight $k(z)$ at normalized lag ratio $z = \ell / b \ge 0$.
+fn hac_kernel_weight(kernel: HacKernel, z: f64) -> f64 {
+    let az = z.abs();
+    match kernel {
+        HacKernel::Bartlett => {
+            if az < 1.0 {
+                1.0 - az
+            } else {
+                0.0
+            }
+        }
+        HacKernel::Parzen => {
+            if az <= 0.5 {
+                1.0 - 6.0 * az * az + 6.0 * az * az * az
+            } else if az <= 1.0 {
+                let om = 1.0 - az;
+                2.0 * om * om * om
+            } else {
+                0.0
+            }
+        }
+        HacKernel::QuadraticSpectral => {
+            if az <= 1e-12 {
+                1.0
+            } else {
+                let x = 1.2 * PI * az;
+                let term = x.sin() / x - x.cos();
+                3.0 * term / (x * x)
+            }
+        }
+    }
+}
+
+/// Andrews (1991) AR(1) plug-in automatic bandwidth $b^*$ for Bartlett, Parzen, and QS kernels.
+fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
+    let n = scores.nrows();
+    let p = scores.ncols();
+    if n <= 2 || p == 0 {
+        return 0.0;
+    }
+
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+
+    for j in 0..p {
+        let mut s_xy = 0.0_f64;
+        let mut s_xx = 0.0_f64;
+        for t in 1..n {
+            let prev = scores[(t - 1, j)];
+            let curr = scores[(t, j)];
+            s_xy += prev * curr;
+            s_xx += prev * prev;
+        }
+        if s_xx <= 1e-24 {
+            continue;
+        }
+        let rho = (s_xy / s_xx).clamp(-0.97, 0.97);
+        let mut rss = 0.0_f64;
+        for t in 1..n {
+            let err = scores[(t, j)] - rho * scores[(t - 1, j)];
+            rss += err * err;
+        }
+        let sigma2 = rss / ((n - 1) as f64);
+        let sigma4 = sigma2 * sigma2;
+        let om_rho = 1.0 - rho;
+        let op_rho = 1.0 + rho;
+        let om_rho4 = om_rho.powi(4);
+
+        den += sigma4 / om_rho4;
+        match kernel {
+            HacKernel::Bartlett => {
+                num += 4.0 * rho * rho * sigma4 / (om_rho.powi(6) * op_rho * op_rho);
+            }
+            HacKernel::Parzen | HacKernel::QuadraticSpectral => {
+                num += 4.0 * rho * rho * sigma4 / om_rho.powi(8);
+            }
+        }
+    }
+
+    if den <= 0.0 || num <= 0.0 || !num.is_finite() || !den.is_finite() {
+        return 0.0;
+    }
+
+    let alpha = num / den;
+    let nf = n as f64;
+    let bw = match kernel {
+        HacKernel::Bartlett => 1.1447 * (alpha * nf).cbrt(),
+        HacKernel::Parzen => 2.6614 * (alpha * nf).powf(0.2),
+        HacKernel::QuadraticSpectral => 1.3221 * (alpha * nf).powf(0.2),
+    };
+    if bw.is_finite() {
+        bw.clamp(0.0, (n - 1) as f64)
+    } else {
+        0.0
+    }
+}
+
+/// Compute HAC meat matrix $M = \Gamma_0 + \sum_{\ell \ge 1} k(\ell/b)(\Gamma_\ell + \Gamma_\ell^\top)$.
+fn compute_hac_meat(scores: MatRef<'_, f64>, kernel: HacKernel, lags: Option<usize>) -> Mat<f64> {
+    let n = scores.nrows();
+    let p = scores.ncols();
+    let mut meat = gram_xtx(scores);
+
+    let (bw, max_lag) = match lags {
+        Some(0) => return meat,
+        Some(l) => {
+            let l_eff = l.min(n.saturating_sub(1));
+            let b = match kernel {
+                HacKernel::QuadraticSpectral => l_eff as f64,
+                HacKernel::Bartlett | HacKernel::Parzen => (l_eff + 1) as f64,
+            };
+            (b, l_eff)
+        }
+        None => {
+            let b = andrews_ar1_bandwidth(scores, kernel);
+            if b <= 0.0 {
+                return meat;
+            }
+            let max_l = match kernel {
+                HacKernel::QuadraticSpectral => n.saturating_sub(1),
+                HacKernel::Bartlett | HacKernel::Parzen => (b.floor() as usize).min(n - 1),
+            };
+            let b_eff = match kernel {
+                HacKernel::QuadraticSpectral => b,
+                HacKernel::Bartlett | HacKernel::Parzen => (max_l + 1) as f64,
+            };
+            (b_eff, max_l)
+        }
+    };
+
+    for lag in 1..=max_lag {
+        let w = hac_kernel_weight(kernel, (lag as f64) / bw);
+        if w.abs() <= 1e-15 {
+            continue;
+        }
+        for i in 0..p {
+            for j in i..p {
+                let mut g_ij = 0.0_f64;
+                let mut g_ji = 0.0_f64;
+                for t in lag..n {
+                    g_ij += scores[(t, i)] * scores[(t - lag, j)];
+                    g_ji += scores[(t, j)] * scores[(t - lag, i)];
+                }
+                let contrib = w * (g_ij + g_ji);
+                meat[(i, j)] += contrib;
+                if i != j {
+                    meat[(j, i)] += contrib;
+                }
+            }
+        }
+    }
+
+    symmetrize(&mut meat);
+    meat
+}
+
+/// Compute one-way cluster meat $\sum_{g=1}^G S_g S_g^\top$ and return `(meat, n_clusters)`.
+fn one_way_cluster_meat(
+    scores: MatRef<'_, f64>,
+    clusters: &[usize],
+) -> SoResult<(Mat<f64>, usize)> {
+    let n = scores.nrows();
+    let p = scores.ncols();
+    if clusters.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "cluster identifiers".to_owned(),
+            expected: n,
+            actual: clusters.len(),
+        });
+    }
+
+    let mut sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    for (i, &cid) in clusters.iter().enumerate() {
+        let entry = sums.entry(cid).or_insert_with(|| vec![0.0_f64; p]);
+        for (j, slot) in entry.iter_mut().enumerate() {
+            *slot += scores[(i, j)];
+        }
+    }
+
+    let g_count = sums.len();
+    if g_count < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "cluster-robust covariance requires at least 2 clusters".to_owned(),
+            required: 2,
+            actual: g_count,
+        });
+    }
+
+    let mut meat = Mat::<f64>::zeros(p, p);
+    for sg in sums.values() {
+        for j in 0..p {
+            let sgj = sg[j];
+            for i in j..p {
+                let prod = sg[i] * sgj;
+                meat[(i, j)] += prod;
+                if i != j {
+                    meat[(j, i)] += prod;
+                }
+            }
+        }
+    }
+    Ok((meat, g_count))
+}
+
+/// Compute multi-way cluster meat via Cameron–Gelbach–Miller (2011) exact inclusion-exclusion.
+fn multi_way_cluster_meat(
+    scores: MatRef<'_, f64>,
+    ways: &[&[usize]],
+    df_resid: f64,
+    small_sample_correction: bool,
+) -> SoResult<Mat<f64>> {
+    let n = scores.nrows();
+    let p = scores.ncols();
+    let d = ways.len();
+    if d == 0 {
+        return Err(SoError::InvalidInput(
+            "MultiWay cluster specification must contain at least one clustering dimension"
+                .to_owned(),
+        ));
+    }
+    if d > 10 {
+        return Err(SoError::InvalidInput(format!(
+            "MultiWay clustering supports at most 10 dimensions, got {d}"
+        )));
+    }
+    for (dim_idx, way) in ways.iter().enumerate() {
+        if way.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: format!("MultiWay cluster dimension {dim_idx}"),
+                expected: n,
+                actual: way.len(),
+            });
+        }
+    }
+
+    let n_subsets = (1usize << d) - 1;
+    let mut total_meat = Mat::<f64>::zeros(p, p);
+
+    for mask in 1..=n_subsets {
+        let k_bits = mask.count_ones() as usize;
+        let sign = if (k_bits - 1).is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+
+        let mut sums: BTreeMap<Vec<usize>, Vec<f64>> = BTreeMap::new();
+        for i in 0..n {
+            let mut key = Vec::with_capacity(k_bits);
+            for (bit, way) in ways.iter().enumerate() {
+                if (mask & (1usize << bit)) != 0 {
+                    key.push(way[i]);
+                }
+            }
+            let entry = sums.entry(key).or_insert_with(|| vec![0.0_f64; p]);
+            for (j, slot) in entry.iter_mut().enumerate() {
+                *slot += scores[(i, j)];
+            }
+        }
+
+        let g_count = sums.len();
+        if g_count < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "multi-way cluster intersection requires at least 2 clusters".to_owned(),
+                required: 2,
+                actual: g_count,
+            });
+        }
+
+        let ssc = if small_sample_correction {
+            if !df_resid.is_finite() || df_resid <= 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "small-sample cluster adjustment requires positive df_resid, got {df_resid}"
+                )));
+            }
+            let gf = g_count as f64;
+            let nf = n as f64;
+            (gf / (gf - 1.0)) * ((nf - 1.0) / df_resid)
+        } else {
+            1.0
+        };
+
+        let factor = sign * ssc;
+        for sg in sums.values() {
+            for j in 0..p {
+                let sgj = factor * sg[j];
+                for i in j..p {
+                    let prod = sg[i] * sgj;
+                    total_meat[(i, j)] += prod;
+                    if i != j {
+                        total_meat[(j, i)] += prod;
+                    }
+                }
+            }
+        }
+    }
+
+    symmetrize(&mut total_meat);
+    Ok(total_meat)
+}
+
+/// Sandwich contraction $B M B^\top$ with explicit symmetrization.
+fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> Mat<f64> {
+    let bm = mat_mul(bread, meat);
+    let mut vcov = mat_mul_t(bm.as_ref(), bread);
+    symmetrize(&mut vcov);
+    vcov
+}
+
+/// Generalized sandwich covariance estimator $V = B M B^\top$ shared across OLS, WLS, GLM,
+/// GEE, Discrete MLE, RLM, and downstream econometric estimators.
+///
+/// # Conventions
+///
+/// - `bread` ($B \in \mathbb{R}^{p \times p}$) is the inverse information / inverse Gram
+///   matrix (e.g., $(X^\top X)^{-1}$ for OLS, $(X^\top W X)^{-1}$ for WLS/GLM, or $H^{-1}$ for MLE).
+/// - `scores` ($S \in \mathbb{R}^{n \times p}$) stores observation-level score vectors $s_i^\top$
+///   in row $i$ (e.g., $x_i e_i$ for OLS, $w_i x_i e_i$ for WLS, $\nabla_\theta \ell_i$ for MLE).
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`], [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`],
+/// [`SoError::InsufficientObservations`], or [`SoError::NumericalInstability`] if dimensions,
+/// leverages, degrees of freedom, or cluster specifications are invalid.
+pub fn compute_sandwich_vcov(
+    bread: MatRef<'_, f64>,
+    scores: MatRef<'_, f64>,
+    req: &VcovRequest<'_>,
+) -> SoResult<Mat<f64>> {
+    let p = bread.nrows();
+    if p == 0 || bread.ncols() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "compute_sandwich_vcov bread (must be square non-empty)".to_owned(),
+            expected: p,
+            actual: bread.ncols(),
+        });
+    }
+    let n = scores.nrows();
+    if n == 0 || scores.ncols() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "compute_sandwich_vcov scores columns".to_owned(),
+            expected: p,
+            actual: scores.ncols(),
+        });
+    }
+    validate_finite_mat("bread", bread)?;
+    validate_finite_mat("scores", scores)?;
+
+    if let Some(w) = req.weights {
+        if w.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "compute_sandwich_vcov weights".to_owned(),
+                expected: n,
+                actual: w.len(),
+            });
+        }
+        validate_finite_slice("weights", w)?;
+    }
+
+    match req.kind {
+        VcovKind::Homoskedastic => {
+            let scale = req.sigma2.unwrap_or(1.0);
+            if !scale.is_finite() || scale < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "Homoskedastic sigma2 must be finite and non-negative, got {scale}"
+                )));
+            }
+            let mut out = Mat::from_fn(p, p, |i, j| scale * bread[(i, j)]);
+            symmetrize(&mut out);
+            Ok(out)
+        }
+        VcovKind::HC0 => {
+            let meat = gram_xtx(scores);
+            Ok(sandwich_contract(bread, meat.as_ref()))
+        }
+        VcovKind::HC1 => {
+            if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "HC1 requires positive df_resid, got {}",
+                    req.df_resid
+                )));
+            }
+            let factor = (n as f64) / req.df_resid;
+            let meat = gram_xtx(scores);
+            let mut vcov = sandwich_contract(bread, meat.as_ref());
+            for j in 0..p {
+                for i in 0..p {
+                    vcov[(i, j)] *= factor;
+                }
+            }
+            Ok(vcov)
+        }
+        VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4 => {
+            let hat = req.hat_diag.ok_or_else(|| {
+                SoError::InvalidInput(format!(
+                    "{} requires leverage diagonal `hat_diag` in VcovRequest",
+                    req.kind
+                ))
+            })?;
+            if hat.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "VcovRequest::hat_diag".to_owned(),
+                    expected: n,
+                    actual: hat.len(),
+                });
+            }
+            validate_finite_slice("hat_diag", hat)?;
+            let p_eff: f64 = hat.iter().sum::<f64>().max(1.0);
+            let nf = n as f64;
+
+            let mut scaled = Mat::<f64>::zeros(n, p);
+            for (i, &hi) in hat.iter().enumerate() {
+                let om_h = 1.0 - hi;
+                if om_h <= 1e-12 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{}: observation {i} has leverage h_ii = {hi:.6} >= 1; variance adjustment is undefined",
+                        req.kind
+                    )));
+                }
+                let mult = match req.kind {
+                    VcovKind::HC2 => om_h.powf(-0.5),
+                    VcovKind::HC3 => 1.0 / om_h,
+                    VcovKind::HC4 => {
+                        let delta = (nf * hi / p_eff).min(4.0);
+                        om_h.powf(-0.5 * delta)
+                    }
+                    _ => 1.0,
+                };
+                for j in 0..p {
+                    scaled[(i, j)] = mult * scores[(i, j)];
+                }
+            }
+            let meat = gram_xtx(scaled.as_ref());
+            Ok(sandwich_contract(bread, meat.as_ref()))
+        }
+        VcovKind::HAC { kernel, lags } => {
+            let meat = compute_hac_meat(scores, kernel, lags);
+            Ok(sandwich_contract(bread, meat.as_ref()))
+        }
+        VcovKind::Clustered {
+            small_sample_correction,
+            ..
+        } => {
+            let spec = req.cluster.as_ref().ok_or_else(|| {
+                SoError::InvalidInput(
+                    "Clustered covariance requires `ClusterSpec::OneWay` or `ClusterSpec::MultiWay`"
+                        .to_owned(),
+                )
+            })?;
+            match spec {
+                ClusterSpec::OneWay(clusters) => {
+                    let (mut meat, g_count) = one_way_cluster_meat(scores, clusters)?;
+                    if small_sample_correction {
+                        if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
+                            return Err(SoError::InvalidInput(format!(
+                                "Clustered SSC requires positive df_resid, got {}",
+                                req.df_resid
+                            )));
+                        }
+                        let gf = g_count as f64;
+                        let nf = n as f64;
+                        let factor = (gf / (gf - 1.0)) * ((nf - 1.0) / req.df_resid);
+                        for j in 0..p {
+                            for i in 0..p {
+                                meat[(i, j)] *= factor;
+                            }
+                        }
+                    }
+                    Ok(sandwich_contract(bread, meat.as_ref()))
+                }
+                ClusterSpec::MultiWay(ways) => {
+                    let meat = multi_way_cluster_meat(
+                        scores,
+                        ways,
+                        req.df_resid,
+                        small_sample_correction,
+                    )?;
+                    let vcov = sandwich_contract(bread, meat.as_ref());
+                    if req.clip_psd && ways.len() >= 2 {
+                        let eig = SymEigSolver::factor(vcov.as_ref())?;
+                        Ok(eig.nearest_psd(0.0))
+                    } else {
+                        Ok(vcov)
+                    }
+                }
+                ClusterSpec::DriscollKraay { .. } => Err(SoError::InvalidInput(
+                    "VcovKind::Clustered requires ClusterSpec::OneWay or MultiWay, not DriscollKraay"
+                        .to_owned(),
+                )),
+            }
+        }
+        VcovKind::DriscollKraay { lags } => {
+            let spec = req.cluster.as_ref().ok_or_else(|| {
+                SoError::InvalidInput(
+                    "DriscollKraay covariance requires `ClusterSpec::DriscollKraay`".to_owned(),
+                )
+            })?;
+            let (time_ids, eff_lags) = match spec {
+                ClusterSpec::DriscollKraay {
+                    time_ids,
+                    lags: spec_lags,
+                } => (*time_ids, lags.or(*spec_lags)),
+                _ => {
+                    return Err(SoError::InvalidInput(
+                        "VcovKind::DriscollKraay requires ClusterSpec::DriscollKraay".to_owned(),
+                    ));
+                }
+            };
+            if time_ids.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "DriscollKraay time_ids".to_owned(),
+                    expected: n,
+                    actual: time_ids.len(),
+                });
+            }
+            let mut time_sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+            for (i, &tid) in time_ids.iter().enumerate() {
+                let entry = time_sums.entry(tid).or_insert_with(|| vec![0.0_f64; p]);
+                for (j, slot) in entry.iter_mut().enumerate() {
+                    *slot += scores[(i, j)];
+                }
+            }
+            let t_count = time_sums.len();
+            if t_count < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "Driscoll-Kraay covariance requires at least 2 time periods"
+                        .to_owned(),
+                    required: 2,
+                    actual: t_count,
+                });
+            }
+            let mut time_scores = Mat::<f64>::zeros(t_count, p);
+            for (t_idx, vec_t) in time_sums.values().enumerate() {
+                for (j, &val) in vec_t.iter().enumerate() {
+                    time_scores[(t_idx, j)] = val;
+                }
+            }
+            let meat = compute_hac_meat(time_scores.as_ref(), HacKernel::Bartlett, eff_lags);
+            Ok(sandwich_contract(bread, meat.as_ref()))
+        }
+        VcovKind::Bootstrap { n_boot, seed } => {
+            if n_boot < 2 {
+                return Err(SoError::InvalidInput(format!(
+                    "Bootstrap covariance requires n_boot >= 2, got {n_boot}"
+                )));
+            }
+            let streams = SoRng::seed(seed).split_streams(n_boot);
+            let boot_vecs: Vec<Vec<f64>> = streams
+                .into_par_iter()
+                .map(|mut rng| {
+                    let mut s_sum = vec![0.0_f64; p];
+                    for i in 0..n {
+                        let w = if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 };
+                        for (j, slot) in s_sum.iter_mut().enumerate() {
+                            *slot += w * scores[(i, j)];
+                        }
+                    }
+                    mat_vec_mul(bread, &s_sum)
+                })
+                .collect();
+
+            let mut mean = vec![0.0_f64; p];
+            for v in &boot_vecs {
+                for (m, &val) in mean.iter_mut().zip(v.iter()) {
+                    *m += val;
+                }
+            }
+            let inv_b = 1.0 / (n_boot as f64);
+            for m in &mut mean {
+                *m *= inv_b;
+            }
+
+            let mut vcov = Mat::<f64>::zeros(p, p);
+            let inv_bm1 = 1.0 / ((n_boot - 1) as f64);
+            for v in &boot_vecs {
+                for j in 0..p {
+                    let dj = v[j] - mean[j];
+                    for i in j..p {
+                        let prod = (v[i] - mean[i]) * dj * inv_bm1;
+                        vcov[(i, j)] += prod;
+                        if i != j {
+                            vcov[(j, i)] += prod;
+                        }
+                    }
+                }
+            }
+            Ok(vcov)
+        }
+    }
+}
+
+/// Bell–McCaffrey (2002) / Pustejovsky–Tipton (2018) leverage-adjusted cluster-robust (`CR2`)
+/// covariance estimate with exact per-coefficient Satterthwaite degrees of freedom.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cr2Result {
+    /// CR2 cluster-robust covariance matrix ($p \times p$).
+    #[serde(with = "serde_mat")]
+    pub vcov: Mat<f64>,
+    /// CR2 standard errors $\sqrt{\operatorname{diag}(\text{vcov})}$.
+    pub std_errors: Vec<f64>,
+    /// Exact Bell–McCaffrey Satterthwaite degrees of freedom for each coefficient.
+    pub satterthwaite_df: Vec<f64>,
+    /// Number of clusters $G$.
+    pub n_clusters: usize,
+}
+
+/// Compute Bell–McCaffrey (2002) leverage-adjusted cluster-robust covariance (`CR2`)
+/// together with exact Satterthwaite degrees of freedom for every coefficient.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if inputs are non-finite, dimensions mismatch, weights are negative,
+/// fewer than 2 clusters are present, or eigendecomposition fails.
+pub fn compute_cr2_vcov(
+    x: MatRef<'_, f64>,
+    resid: &[f64],
+    clusters: &[usize],
+    weights: Option<&[f64]>,
+) -> SoResult<Cr2Result> {
+    let (n, p) = validate_xy("compute_cr2_vcov", x, resid)?;
+    if clusters.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "compute_cr2_vcov clusters".to_owned(),
+            expected: n,
+            actual: clusters.len(),
+        });
+    }
+    let sqrt_w: Vec<f64> = match weights {
+        Some(w) => {
+            if w.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "compute_cr2_vcov weights".to_owned(),
+                    expected: n,
+                    actual: w.len(),
+                });
+            }
+            validate_finite_slice("weights", w)?;
+            let mut out = Vec::with_capacity(n);
+            for (i, &wi) in w.iter().enumerate() {
+                if wi < 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "compute_cr2_vcov: negative weight {wi} at index {i}"
+                    )));
+                }
+                out.push(wi.sqrt());
+            }
+            out
+        }
+        None => vec![1.0_f64; n],
+    };
+
+    // Whitened design X_tilde = W^{1/2} X and residuals e_tilde = W^{1/2} e.
+    let x_tilde = Mat::from_fn(n, p, |i, j| sqrt_w[i] * x[(i, j)]);
+    let qr = ColPivQrSolver::factor(x_tilde.as_ref(), None)?;
+    let bread = qr.xtx_pinv()?;
+
+    // Group row indices deterministically by cluster id.
+    let mut group_rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, &cid) in clusters.iter().enumerate() {
+        group_rows.entry(cid).or_default().push(i);
+    }
+    let n_clusters = group_rows.len();
+    if n_clusters < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "CR2 covariance requires at least 2 clusters".to_owned(),
+            required: 2,
+            actual: n_clusters,
+        });
+    }
+
+    let mut meat = Mat::<f64>::zeros(p, p);
+    // Store per-cluster A_g and X_tilde_g for exact O(G^2 p) Satterthwaite df calculation.
+    let mut cluster_a_x: Vec<(Mat<f64>, Mat<f64>)> = Vec::with_capacity(n_clusters);
+
+    for rows in group_rows.values() {
+        let ng = rows.len();
+        let xg = Mat::from_fn(ng, p, |r, j| x_tilde[(rows[r], j)]);
+        let eg: Vec<f64> = rows.iter().map(|&idx| sqrt_w[idx] * resid[idx]).collect();
+
+        // H_gg = X_g B X_g^T, I - H_gg symmetric PSD.
+        let xgb = mat_mul(xg.as_ref(), bread.as_ref());
+        let h_gg = mat_mul_t(xgb.as_ref(), xg.as_ref());
+        let mut imh = Mat::from_fn(ng, ng, |r, c| {
+            let eye = if r == c { 1.0 } else { 0.0 };
+            eye - h_gg[(r, c)]
+        });
+        symmetrize(&mut imh);
+
+        // Symmetric generalized inverse square root A_g = (I - H_gg)^{+1/2}.
+        let eig = SymEigSolver::factor(imh.as_ref())?;
+        let u = eig.eigenvectors();
+        let evals = eig.eigenvalues();
+        let mut scaled_u = Mat::<f64>::zeros(ng, ng);
+        for (k, &ev) in evals.iter().enumerate() {
+            if ev > 1e-10 {
+                let inv_sqrt = ev.powf(-0.5);
+                for r in 0..ng {
+                    scaled_u[(r, k)] = u[(r, k)] * inv_sqrt;
+                }
+            }
+        }
+        let mut a_g = mat_mul_t(scaled_u.as_ref(), u);
+        symmetrize(&mut a_g);
+
+        // Adjusted cluster score: s_g = X_g^T A_g e_g.
+        let a_eg = mat_vec_mul(a_g.as_ref(), &eg);
+        let s_g = mat_t_vec_mul(xg.as_ref(), &a_eg);
+
+        for j in 0..p {
+            let sgj = s_g[j];
+            for i in j..p {
+                let prod = s_g[i] * sgj;
+                meat[(i, j)] += prod;
+                if i != j {
+                    meat[(j, i)] += prod;
+                }
+            }
+        }
+
+        let a_xg = mat_mul(a_g.as_ref(), xg.as_ref());
+        cluster_a_x.push((a_xg, xg));
+    }
+
+    let vcov = sandwich_contract(bread.as_ref(), meat.as_ref());
+    let std_errors = std_errors_from_vcov(vcov.as_ref());
+
+    // Exact Bell-McCaffrey Satterthwaite degrees of freedom for each coordinate contrast e_j.
+    let mut satterthwaite_df = Vec::with_capacity(p);
+    for j in 0..p {
+        let mut b_ej = vec![0.0_f64; p];
+        for (i, slot) in b_ej.iter_mut().enumerate() {
+            *slot = bread[(i, j)];
+        }
+        let df_j = satterthwaite_df_for_b_contrast(&cluster_a_x, bread.as_ref(), &b_ej);
+        satterthwaite_df.push(df_j);
+    }
+
+    Ok(Cr2Result {
+        vcov,
+        std_errors,
+        satterthwaite_df,
+        n_clusters,
+    })
+}
+
+/// Exact Bell–McCaffrey Satterthwaite df $\nu = (\operatorname{tr} P)^2 / \operatorname{tr}(P^2)$
+/// where $P_{gh} = \delta_{gh} \|q_g\|_2^2 - r_g^\top B r_h$, $q_g = A_g \tilde{X}_g (B c)$,
+/// and $r_g = \tilde{X}_g^\top q_g$.
+fn satterthwaite_df_for_b_contrast(
+    cluster_a_x: &[(Mat<f64>, Mat<f64>)],
+    bread: MatRef<'_, f64>,
+    b_c: &[f64],
+) -> f64 {
+    let g_count = cluster_a_x.len();
+    let mut q_norm2 = Vec::with_capacity(g_count);
+    let mut r_vecs = Vec::with_capacity(g_count);
+    let mut br_vecs = Vec::with_capacity(g_count);
+
+    for (a_xg, xg) in cluster_a_x {
+        let qg = mat_vec_mul(a_xg.as_ref(), b_c);
+        let n2: f64 = qg.iter().map(|&v| v * v).sum();
+        let rg = mat_t_vec_mul(xg.as_ref(), &qg);
+        let brg = mat_vec_mul(bread, &rg);
+        q_norm2.push(n2);
+        r_vecs.push(rg);
+        br_vecs.push(brg);
+    }
+
+    let mut tr_p = 0.0_f64;
+    let mut tr_p2 = 0.0_f64;
+    for g in 0..g_count {
+        let r_b_r_gg: f64 = r_vecs[g]
+            .iter()
+            .zip(br_vecs[g].iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        let p_gg = q_norm2[g] - r_b_r_gg;
+        tr_p += p_gg;
+        tr_p2 += p_gg * p_gg;
+
+        for br_h in br_vecs.iter().take(g_count).skip(g + 1) {
+            let r_b_r_gh: f64 = r_vecs[g]
+                .iter()
+                .zip(br_h.iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
+            let p_gh = -r_b_r_gh;
+            tr_p2 += 2.0 * p_gh * p_gh;
+        }
+    }
+
+    if tr_p2 > 0.0 && tr_p.is_finite() && tr_p2.is_finite() {
+        (tr_p * tr_p) / tr_p2
+    } else {
+        (g_count.saturating_sub(1)) as f64
+    }
+}
+
+/// Multiplier weight distribution for wild cluster bootstrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WildBootstrapWeight {
+    /// Rademacher two-point distribution $\{-1, +1\}$ with probability $1/2$ each.
+    #[default]
+    Rademacher,
+    /// Webb (2023) 6-point distribution $\{-\sqrt{3/2}, -1, -\sqrt{1/2}, \sqrt{1/2}, 1, \sqrt{3/2}\}$
+    /// recommended when the number of clusters $G < 12$.
+    Webb6,
+}
+
+impl WildBootstrapWeight {
+    #[inline]
+    fn sample(self, rng: &mut SoRng) -> f64 {
+        match self {
+            Self::Rademacher => {
+                if rng.next_u64() & 1 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            Self::Webb6 => {
+                const WEBB_POINTS: [f64; 6] = [
+                    -1.224_744_871_391_589,
+                    -1.0,
+                    -FRAC_1_SQRT_2,
+                    FRAC_1_SQRT_2,
+                    1.0,
+                    1.224_744_871_391_589,
+                ];
+                WEBB_POINTS[(rng.next_u64() % 6) as usize]
+            }
+        }
+    }
+}
+
+/// Configuration for [`wild_cluster_bootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WildBootstrapConfig {
+    /// Number of bootstrap replications $B$ (default `999`).
+    pub n_boot: usize,
+    /// Multiplier weight distribution (default [`WildBootstrapWeight::Rademacher`]).
+    pub weight: WildBootstrapWeight,
+    /// Deterministic 64-bit RNG seed (default `42`).
+    pub seed: u64,
+    /// Apply small-sample cluster correction $\frac{G}{G-1} \frac{n-1}{n-p}$ (default `true`).
+    pub small_sample_correction: bool,
+}
+
+impl Default for WildBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            n_boot: 999,
+            weight: WildBootstrapWeight::Rademacher,
+            seed: 42,
+            small_sample_correction: true,
+        }
+    }
+}
+
+/// Result of a Restricted Wild Cluster Bootstrap (WCR) hypothesis test for $H_0: c^\top \beta = q$.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WildBootstrapResult {
+    /// Point estimate $c^\top \hat{\beta}$.
+    pub estimate: f64,
+    /// Null hypothesized value $q$.
+    pub null_value: f64,
+    /// Observed cluster-robust $t$-statistic $(c^\top \hat{\beta} - q) / \widehat{\operatorname{SE}}_{\text{CL}}$.
+    pub t_observed: f64,
+    /// Symmetric two-sided wild cluster bootstrap p-value.
+    pub p_value: f64,
+    /// Bootstrap distribution of studentized $t^{*(b)}$ statistics (length `n_boot`).
+    pub boot_t_stats: Vec<f64>,
+    /// Number of bootstrap replications $B$.
+    pub n_boot: usize,
+    /// Number of distinct clusters $G$.
+    pub n_clusters: usize,
+}
+
+/// Fast Rayon-parallel deterministic Restricted Wild Cluster Bootstrap (WCR;
+/// Cameron–Gelbach–Miller 2008; Roodman–Nielsen–MacKinnon–Webb 2019) for testing the
+/// linear hypothesis $H_0: c^\top \beta = q$.
+///
+/// Uses exact cluster score and Gram sufficient statistics ($O(G p)$ per bootstrap draw)
+/// and pure [`SoRng::split_streams`] stream derivation for bit-reproducible parallel results.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if inputs are invalid, `n_boot < 1`, fewer than 2 clusters exist,
+/// `contrast` is degenerate ($c^\top (X^\top X)^+ c \le 0$), or `df_resid <= 0`.
+pub fn wild_cluster_bootstrap(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    clusters: &[usize],
+    contrast: &[f64],
+    null_value: f64,
+    config: &WildBootstrapConfig,
+) -> SoResult<WildBootstrapResult> {
+    let (n, p) = validate_xy("wild_cluster_bootstrap", x, y)?;
+    if clusters.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "wild_cluster_bootstrap clusters".to_owned(),
+            expected: n,
+            actual: clusters.len(),
+        });
+    }
+    if contrast.len() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "wild_cluster_bootstrap contrast".to_owned(),
+            expected: p,
+            actual: contrast.len(),
+        });
+    }
+    validate_finite_slice("contrast", contrast)?;
+    if !null_value.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "null_value".to_owned(),
+            index: 0,
+        });
+    }
+    if config.n_boot == 0 {
+        return Err(SoError::InvalidInput(
+            "WildBootstrapConfig::n_boot must be at least 1".to_owned(),
+        ));
+    }
+    validate_non_empty("y", y)?;
+
+    let qr = ColPivQrSolver::factor(x, None)?;
+    let rank = qr.rank();
+    let df_resid = (n as f64) - (rank as f64);
+    if df_resid <= 0.0 {
+        return Err(SoError::InsufficientObservations {
+            context: "wild_cluster_bootstrap".to_owned(),
+            required: rank + 1,
+            actual: n,
+        });
+    }
+
+    let beta_hat = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
+    let bread = qr.xtx_pinv()?;
+
+    let u = mat_vec_mul(bread.as_ref(), contrast);
+    let c_b_c: f64 = contrast
+        .iter()
+        .zip(u.iter())
+        .map(|(&ci, &ui)| ci * ui)
+        .sum();
+    if !c_b_c.is_finite() || c_b_c <= 1e-18 {
+        return Err(SoError::SingularMatrix(
+            "wild_cluster_bootstrap: contrast lies in null space of design matrix".to_owned(),
+        ));
+    }
+
+    let estimate: f64 = contrast
+        .iter()
+        .zip(beta_hat.iter())
+        .map(|(&ci, &bi)| ci * bi)
+        .sum();
+    let gap = estimate - null_value;
+
+    // Observed unrestricted cluster-robust t-statistic.
+    let fitted_u = mat_vec_mul(x, &beta_hat);
+    let scores_u = Mat::from_fn(n, p, |i, j| x[(i, j)] * (y[i] - fitted_u[i]));
+    let req_cl = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 0,
+            small_sample_correction: config.small_sample_correction,
+        },
+        df_resid,
+    )
+    .with_cluster(ClusterSpec::OneWay(clusters));
+    let vcov_obs = compute_sandwich_vcov(bread.as_ref(), scores_u.as_ref(), &req_cl)?;
+    let var_obs = quad_form(contrast, vcov_obs.as_ref());
+    if !var_obs.is_finite() || var_obs <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "wild_cluster_bootstrap: observed cluster-robust variance is non-positive".to_owned(),
+        ));
+    }
+    let t_observed = gap / var_obs.sqrt();
+
+    // Restricted OLS imposing c^T beta_tilde = null_value.
+    let scale = gap / c_b_c;
+    let beta_tilde: Vec<f64> = beta_hat
+        .iter()
+        .zip(u.iter())
+        .map(|(&bh, &ui)| bh - scale * ui)
+        .collect();
+    let fitted_r = mat_vec_mul(x, &beta_tilde);
+    let resid_r: Vec<f64> = y
+        .iter()
+        .zip(fitted_r.iter())
+        .map(|(&yi, &fi)| yi - fi)
+        .collect();
+
+    // Precompute cluster sufficient statistics (d_g, a_g = u^T d_g, f_g = M_g u) once.
+    let mut group_rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, &cid) in clusters.iter().enumerate() {
+        group_rows.entry(cid).or_default().push(i);
+    }
+    let n_clusters = group_rows.len();
+    if n_clusters < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "wild_cluster_bootstrap requires at least 2 clusters".to_owned(),
+            required: 2,
+            actual: n_clusters,
+        });
+    }
+
+    let ssc = if config.small_sample_correction {
+        let gf = n_clusters as f64;
+        let nf = n as f64;
+        (gf / (gf - 1.0)) * ((nf - 1.0) / df_resid)
+    } else {
+        1.0
+    };
+
+    let mut d_vecs: Vec<Vec<f64>> = Vec::with_capacity(n_clusters);
+    let mut a_scalars: Vec<f64> = Vec::with_capacity(n_clusters);
+    let mut f_vecs: Vec<Vec<f64>> = Vec::with_capacity(n_clusters);
+
+    for rows in group_rows.values() {
+        let ng = rows.len();
+        let xg = Mat::from_fn(ng, p, |r, j| x[(rows[r], j)]);
+        let eg: Vec<f64> = rows.iter().map(|&idx| resid_r[idx]).collect();
+        let dg = mat_t_vec_mul(xg.as_ref(), &eg);
+        let ag: f64 = u.iter().zip(dg.iter()).map(|(&ui, &di)| ui * di).sum();
+        let xgu = mat_vec_mul(xg.as_ref(), &u);
+        let fg = mat_t_vec_mul(xg.as_ref(), &xgu);
+        d_vecs.push(dg);
+        a_scalars.push(ag);
+        f_vecs.push(fg);
+    }
+
+    // Parallel deterministic bootstrap using independent split streams.
+    let weight_dist = config.weight;
+    let streams = SoRng::seed(config.seed).split_streams(config.n_boot);
+    let boot_t_stats: Vec<f64> = streams
+        .into_par_iter()
+        .map(|mut rng| {
+            let mut v_weights = Vec::with_capacity(n_clusters);
+            let mut s_star = vec![0.0_f64; p];
+            for dg in &d_vecs {
+                let vg = weight_dist.sample(&mut rng);
+                v_weights.push(vg);
+                for (slot, &dj) in s_star.iter_mut().zip(dg.iter()) {
+                    *slot += vg * dj;
+                }
+            }
+            let delta = mat_vec_mul(bread.as_ref(), &s_star);
+            let num: f64 = contrast
+                .iter()
+                .zip(delta.iter())
+                .map(|(&ci, &di)| ci * di)
+                .sum();
+
+            let mut sum_sq = 0.0_f64;
+            for ((&vg, &ag), fg) in v_weights.iter().zip(a_scalars.iter()).zip(f_vecs.iter()) {
+                let fg_delta: f64 = fg.iter().zip(delta.iter()).map(|(&f, &d)| f * d).sum();
+                let u_sg = vg * ag - fg_delta;
+                sum_sq += u_sg * u_sg;
+            }
+            let var_star = ssc * sum_sq;
+            if var_star > 1e-30 && var_star.is_finite() {
+                num / var_star.sqrt()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let abs_obs = t_observed.abs();
+    let exceed = boot_t_stats
+        .iter()
+        .filter(|&&tb| tb.abs() >= abs_obs)
+        .count();
+    let p_value = ((exceed + 1) as f64) / ((config.n_boot + 1) as f64);
+
+    Ok(WildBootstrapResult {
+        estimate,
+        null_value,
+        t_observed,
+        p_value,
+        boot_t_stats,
+        n_boot: config.n_boot,
+        n_clusters,
+    })
+}

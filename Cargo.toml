@@ -8,6 +8,8 @@ members = [
     "crates/so-optim",
     "crates/so-dist",
     "crates/so-formula",
+    "crates/so-stats",
+    "crates/so-reg",
     "crates/statoxide",
     "crates/so-py",
 ]

@@ -1,0 +1,79 @@
+//! First-principles regression, generalized linear models, discrete choice, robust & quantile
+//! regression, mixed-effects models, penalized & debiased high-dimensional inference, and
+//! nonparametric/GAM smoothers for StatOxide.
+//!
+//! `so-reg` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates
+//! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`) with
+//! `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero panics in
+//! library code.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::expect_used,
+        clippy::unwrap_used,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
+
+pub mod diagnostics;
+pub mod discrete;
+pub mod gee;
+pub mod glm;
+pub mod linear;
+pub mod mixed;
+pub mod nonparametric;
+pub mod penalized;
+pub mod quantile;
+pub mod robust;
+pub(crate) mod utils;
+pub mod vcov;
+
+pub use diagnostics::{
+    DeltaMethodResult, LmFTestResult, breusch_godfrey_test, breusch_pagan_test, chow_test,
+    delta_method, durbin_watson, goldfeld_quandt_test, likelihood_ratio_test, ramsey_reset_test,
+    white_test,
+};
+pub use discrete::{
+    BinaryChoiceFit, DiscreteConfig, HeckmanFit, HeckmanTwoStep, HurdleFit, HurdleKind,
+    HurdleModel, LogitModel, MultinomialLogit, MultinomialLogitFit, NegBinFit, NegBinModel,
+    OrderedFit, OrderedLink, OrderedModel, ProbitModel, TobitFit, TobitModel, ZeroInflatedFit,
+    ZeroInflatedKind, ZeroInflatedModel,
+};
+pub use gee::{GeeConfig, GeeFit, GeeModel, WorkingCorrelation};
+pub use glm::{
+    GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectKind, MarginalEffectsResult,
+    ScaleMethod,
+};
+pub use linear::{
+    GlsModel, GlsarFit, GlsarModel, LinearFit, OlsModel, RecursiveLs, RecursiveLsResult,
+    RestrictedLsFit, RestrictedLsModel, RollingOls, RollingOlsResult, WlsModel,
+};
+pub use mixed::{GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, LmmConfig, LmmFit, LmmModel};
+pub use nonparametric::{
+    GamConfig, GamFit, GamModel, KernelReg, KernelRegFit, KernelRegKind, LowessResult,
+    SmoothKernel, SmoothingSpline, SmoothingSplineFit, lowess,
+};
+pub use penalized::{
+    DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, ElasticNetCvFit, ElasticNetModel,
+    PenalizedLogitConfig, PenalizedLogitFit, PenalizedLogitModel, RidgeCvCriterion, RidgeCvFit,
+    RidgeFit, RidgeModel,
+};
+pub use quantile::{QuantRegConfig, QuantRegFit, QuantRegModel, QuantRegSeMethod};
+pub use robust::{
+    MmEstimator, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, ScaleEstimator,
+    TheilSenResult, theil_sen_1d,
+};
+pub use vcov::{
+    ClusterSpec, Cr2Result, VcovRequest, WildBootstrapConfig, WildBootstrapResult,
+    WildBootstrapWeight, compute_cr2_vcov, compute_sandwich_vcov, wild_cluster_bootstrap,
+};
+
+#[cfg(test)]
+mod tests;

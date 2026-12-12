@@ -18,6 +18,7 @@ zero_workspace_deps = ["so-core", "so-special"]
 # Orthogonal domain crates will be added here as later waves land.
 independent_siblings = [
     ["statoxide", "so-py"],
+    ["so-stats", "so-reg"],
 ]
 
 [architecture.tiers]
@@ -28,6 +29,8 @@ so-autodiff = "kernel"
 so-optim = "kernel"
 so-dist = "kernel"
 so-formula = "kernel"
+so-stats = "domain"
+so-reg = "domain"
 statoxide = "surface"
 so-py = "surface"
 
@@ -46,6 +49,8 @@ forbid_crates = [
     "crates/so-optim/src/lib.rs",
     "crates/so-dist/src/lib.rs",
     "crates/so-formula/src/lib.rs",
+    "crates/so-stats/src/lib.rs",
+    "crates/so-reg/src/lib.rs",
     "crates/statoxide/src/lib.rs",
 ]
 
@@ -72,6 +77,8 @@ crates = [
     "crates/so-optim/src/lib.rs",
     "crates/so-dist/src/lib.rs",
     "crates/so-formula/src/lib.rs",
+    "crates/so-stats/src/lib.rs",
+    "crates/so-reg/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
 ]
