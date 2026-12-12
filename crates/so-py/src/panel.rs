@@ -1,0 +1,2424 @@
+//! Python bindings (`statoxide.panel`) for `so-panel`.
+//!
+//! Exposes zero-copy NumPy and Arrow PyCapsule tabular wrappers with GIL release
+//! (`py.detach`) for multi-way HDFE Panel OLS / WLS, Random Effects GLS,
+//! First Difference / Between / Pooled OLS, Hausman & Pesaran CD tests,
+//! Dynamic Panel GMM (Arellano–Bond / Blundell–Bond + Windmeijer),
+//! Instrumental Variables (2SLS / LIML / Fuller / IV-GMM / IV-CUE + HDFE),
+//! Multi-Equation Systems (SUR / 3SLS / Fama–MacBeth + Shanken / GRS),
+//! Staggered Difference-in-Differences (Callaway–Sant'Anna / Sun–Abraham /
+//! Borusyak–Jaravel–Spiess / Event Study / HonestDiD), Synthetic Control
+//! (SCM / Synthetic DiD / Ridge-Augmented SCM), and Sharp/Fuzzy RDD + CJM density test.
+
+use numpy::PyReadonlyArray1;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+use so_core::{ColumnView, Table};
+use so_panel::{
+    AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
+    BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig, CallawaySantAnnaFit,
+    ControlGroup, DidAggEntry, DidAggregation, DidAggregationResult, DidEstMethod,
+    DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod, EquationFit,
+    EventStudy, EventStudyConfig, EventStudyFit, EventTimeEstimate, FamaMacBeth, FamaMacBethConfig,
+    FamaMacBethFit, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel, FirstDifferenceModel,
+    HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig, IvDiagnostics, IvEstimator,
+    IvFit, IvModel, PanelLinearConfig, PanelLinearFit, PanelVcovSpec, PooledOlsModel,
+    RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel, RddConfig, RddDensityTestResult,
+    RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidFit, SdidSeMethod, SunAbraham,
+    SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel, SynthConfig, SynthFit,
+    SyntheticControl, SyntheticDid, SystemEquation, ThreeSlsFit, ThreeSlsModel,
+};
+
+use crate::arrow_bridge::extract_table;
+use crate::numpy_bridge::{
+    Array1F64, Array2F64, extract_cluster_ways, extract_design_2d, extract_usize_vec,
+    mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+};
+use crate::{
+    conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py,
+};
+
+// ============================================================================
+// Parsing & marshaling helpers
+// ============================================================================
+
+/// Extract optional FE group dimensions (allows `None` or empty sequence for 0-way FE).
+fn extract_fe_groups_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<usize>>> {
+    let Some(val) = obj else {
+        return Ok(Vec::new());
+    };
+    if let Ok(seq_len) = val.len()
+        && seq_len == 0
+    {
+        return Ok(Vec::new());
+    }
+    extract_cluster_ways(val)
+}
+
+/// Extract cluster column(s) from either integer array(s) or column name(s) inside a `Table`.
+fn extract_table_id_col(table: &Table, col_name: &str) -> PyResult<Vec<usize>> {
+    let view = table.as_view();
+    let col = view.column(col_name).map_err(so_err_to_py)?;
+    match col {
+        ColumnView::I64(vals) => vals
+            .iter()
+            .map(|&v| {
+                usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "id column `{col_name}` must contain non-negative integers, got {v}"
+                    ))
+                })
+            })
+            .collect(),
+        ColumnView::Categorical { codes, .. } => codes
+            .iter()
+            .map(|&c| {
+                usize::try_from(c).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "categorical id column `{col_name}` contains missing code {c}"
+                    ))
+                })
+            })
+            .collect(),
+        ColumnView::F64(vals) => vals
+            .iter()
+            .map(|&v| {
+                if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
+                    Err(PyValueError::new_err(format!(
+                        "id column `{col_name}` must contain non-negative integer values, got {v}"
+                    )))
+                } else {
+                    Ok(v as usize)
+                }
+            })
+            .collect(),
+        ColumnView::Bool(vals) => Ok(vals.iter().map(|&b| usize::from(b)).collect()),
+    }
+}
+
+/// Extract clusters either as integer arrays or (when `table` is provided) column name(s).
+fn extract_clusters_with_table(
+    obj: &Bound<'_, PyAny>,
+    table: Option<&Table>,
+) -> PyResult<Vec<Vec<usize>>> {
+    if let Some(tbl) = table {
+        if let Ok(name) = obj.extract::<String>() {
+            return Ok(vec![extract_table_id_col(tbl, &name)?]);
+        }
+        if let Ok(names) = obj.extract::<Vec<String>>() {
+            if names.is_empty() {
+                return Err(PyValueError::new_err(
+                    "clusters column name list must not be empty",
+                ));
+            }
+            let mut ways = Vec::with_capacity(names.len());
+            for name in &names {
+                ways.push(extract_table_id_col(tbl, name)?);
+            }
+            return Ok(ways);
+        }
+    }
+    extract_cluster_ways(obj)
+}
+
+/// Extract time IDs either as a 1D integer array or (when `table` is provided) a column name.
+fn extract_time_ids_with_table(
+    obj: &Bound<'_, PyAny>,
+    table: Option<&Table>,
+) -> PyResult<Vec<usize>> {
+    if let Some(tbl) = table
+        && let Ok(name) = obj.extract::<String>()
+    {
+        return extract_table_id_col(tbl, &name);
+    }
+    extract_usize_vec(obj)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps full PanelVcovSpec options from Python keyword arguments"
+)]
+fn parse_panel_vcov(
+    vcov: &str,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    table: Option<&Table>,
+) -> PyResult<PanelVcovSpec> {
+    match vcov.to_ascii_lowercase().as_str() {
+        "homoskedastic" | "classical" | "iid" | "nonrobust" | "unadjusted" => {
+            Ok(PanelVcovSpec::Homoskedastic)
+        }
+        "hc0" => Ok(PanelVcovSpec::HC0),
+        "hc1" | "robust" | "heteroskedastic" => Ok(PanelVcovSpec::HC1),
+        "hc2" => Ok(PanelVcovSpec::HC2),
+        "hc3" => Ok(PanelVcovSpec::HC3),
+        "hc4" => Ok(PanelVcovSpec::HC4),
+        "hac" | "newey_west" | "newey-west" | "nw" => Ok(PanelVcovSpec::Hac {
+            kernel: parse_hac_kernel(hac_kernel)?,
+            lags: hac_lags,
+        }),
+        "clustered" | "cluster" | "cl" | "one_way_cluster" | "multi_way_cluster"
+        | "twoway_cluster" | "two_way_cluster" => {
+            let cl_obj = clusters.ok_or_else(|| {
+                PyValueError::new_err(
+                    "vcov='clustered' requires `clusters` to be provided (1D array, 2D array, or sequence of 1D arrays)",
+                )
+            })?;
+            let mut ways = extract_clusters_with_table(cl_obj, table)?;
+            if ways.len() == 1 {
+                Ok(PanelVcovSpec::OneWayCluster {
+                    clusters: ways.swap_remove(0),
+                    small_sample_correction,
+                })
+            } else {
+                Ok(PanelVcovSpec::MultiWayCluster {
+                    clusters: ways,
+                    small_sample_correction,
+                    clip_psd,
+                })
+            }
+        }
+        "driscoll_kraay" | "driscoll-kraay" | "dk" | "kernel" => {
+            let tids_obj = time_ids.ok_or_else(|| {
+                PyValueError::new_err("vcov='driscoll_kraay' requires `time_ids` to be provided")
+            })?;
+            let tids = extract_time_ids_with_table(tids_obj, table)?;
+            Ok(PanelVcovSpec::DriscollKraay {
+                time_ids: tids,
+                lags: hac_lags,
+            })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid panel vcov `{other}` (expected 'homoskedastic', 'hc0'..'hc4', 'hac', 'clustered', or 'driscoll_kraay')"
+        ))),
+    }
+}
+
+fn parse_re_method(name: &str) -> PyResult<ReVarianceMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "swamy_arora" | "swamy-arora" | "sa" => Ok(ReVarianceMethod::SwamyArora),
+        "wallace_hussain" | "wallace-hussain" | "wh" => Ok(ReVarianceMethod::WallaceHussain),
+        "nerlove" => Ok(ReVarianceMethod::Nerlove),
+        other => Err(PyValueError::new_err(format!(
+            "invalid random-effects variance method `{other}` (expected 'swamy_arora', 'wallace_hussain', or 'nerlove')"
+        ))),
+    }
+}
+
+fn parse_dynamic_panel_method(name: &str) -> PyResult<DynamicPanelMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "difference" | "diff" | "ab" | "arellano_bond" | "arellano-bond" => {
+            Ok(DynamicPanelMethod::Difference)
+        }
+        "system" | "sys" | "bb" | "blundell_bond" | "blundell-bond" => {
+            Ok(DynamicPanelMethod::System)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid dynamic panel GMM method `{other}` (expected 'difference' or 'system')"
+        ))),
+    }
+}
+
+fn parse_iv_estimator(name: &str, fuller_alpha: f64, gmm_steps: usize) -> PyResult<IvEstimator> {
+    match name.to_ascii_lowercase().as_str() {
+        "2sls" | "tsls" | "iv2sls" | "two_sls" => Ok(IvEstimator::TwoSls),
+        "liml" | "ivliml" => Ok(IvEstimator::Liml),
+        "fuller" => Ok(IvEstimator::Fuller(fuller_alpha)),
+        "gmm" | "ivgmm" | "iv_gmm" => Ok(IvEstimator::Gmm { steps: gmm_steps }),
+        "cue" | "ivcue" | "iv_cue" => Ok(IvEstimator::Cue),
+        other => Err(PyValueError::new_err(format!(
+            "invalid IV estimator `{other}` (expected '2sls', 'liml', 'fuller', 'gmm', or 'cue')"
+        ))),
+    }
+}
+
+fn parse_fm_se_method(name: &str) -> PyResult<FamaMacBethSeMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "fama_macbeth" | "fama-macbeth" | "fm" | "classical" => {
+            Ok(FamaMacBethSeMethod::FamaMacBeth)
+        }
+        "newey_west" | "newey-west" | "nw" | "hac" => Ok(FamaMacBethSeMethod::NeweyWest),
+        "shanken" => Ok(FamaMacBethSeMethod::Shanken),
+        other => Err(PyValueError::new_err(format!(
+            "invalid Fama-MacBeth SE method `{other}` (expected 'fama_macbeth', 'newey_west', or 'shanken')"
+        ))),
+    }
+}
+
+fn parse_control_group(name: &str) -> PyResult<ControlGroup> {
+    match name.to_ascii_lowercase().as_str() {
+        "never_treated" | "never-treated" | "nevertreated" => Ok(ControlGroup::NeverTreated),
+        "not_yet_treated" | "not-yet-treated" | "notyettreated" => Ok(ControlGroup::NotYetTreated),
+        other => Err(PyValueError::new_err(format!(
+            "invalid DiD control_group `{other}` (expected 'never_treated' or 'not_yet_treated')"
+        ))),
+    }
+}
+
+fn parse_did_method(name: &str) -> PyResult<DidEstMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "outcome_regression" | "or" | "reg" => Ok(DidEstMethod::OutcomeRegression),
+        "ipw" | "ip_weighting" | "inverse_probability" => Ok(DidEstMethod::IpWeighting),
+        "doubly_robust" | "dr" => Ok(DidEstMethod::DoublyRobust),
+        other => Err(PyValueError::new_err(format!(
+            "invalid DiD method `{other}` (expected 'outcome_regression', 'ipw', or 'doubly_robust')"
+        ))),
+    }
+}
+
+fn parse_sdid_se_method(name: &str) -> PyResult<SdidSeMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "placebo" => Ok(SdidSeMethod::Placebo),
+        "jackknife" | "jk" => Ok(SdidSeMethod::Jackknife),
+        "bootstrap" | "boot" => Ok(SdidSeMethod::Bootstrap),
+        other => Err(PyValueError::new_err(format!(
+            "invalid SDID se_method `{other}` (expected 'placebo', 'jackknife', or 'bootstrap')"
+        ))),
+    }
+}
+
+fn parse_rdd_kernel(name: &str) -> PyResult<RddKernel> {
+    match name.to_ascii_lowercase().as_str() {
+        "triangular" | "tri" => Ok(RddKernel::Triangular),
+        "epanechnikov" | "epa" => Ok(RddKernel::Epanechnikov),
+        "uniform" | "uni" | "rectangular" => Ok(RddKernel::Uniform),
+        other => Err(PyValueError::new_err(format!(
+            "invalid RDD kernel `{other}` (expected 'triangular', 'epanechnikov', or 'uniform')"
+        ))),
+    }
+}
+
+/// Extract a 1D `Vec<Option<usize>>` for DiD cohort `first_treat`.
+///
+/// Maps Python `None`, negative integers (e.g., `-1`), and `NaN` floats to `None` (never-treated),
+/// and non-negative integers `g >= 0` to `Some(g)`.
+fn extract_opt_usize_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        return Ok(arr
+            .as_array()
+            .iter()
+            .map(|&v| usize::try_from(v).ok())
+            .collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        return Ok(arr
+            .as_array()
+            .iter()
+            .map(|&v| usize::try_from(v).ok())
+            .collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        return arr
+            .as_array()
+            .iter()
+            .map(|&v| {
+                if v.is_nan() || v < 0.0 {
+                    Ok(None)
+                } else if v.is_finite() && v.fract() == 0.0 {
+                    Ok(Some(v as usize))
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "first_treat values must be None, negative/NaN, or non-negative integers, got {v}"
+                    )))
+                }
+            })
+            .collect();
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("first_treat must be a 1D sequence of ints/None or a 1D NumPy array")
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        if elem.is_none() {
+            out.push(None);
+        } else if let Ok(v) = elem.extract::<i64>() {
+            out.push(usize::try_from(v).ok());
+        } else if let Ok(v) = elem.extract::<f64>() {
+            if v.is_nan() || v < 0.0 {
+                out.push(None);
+            } else if v.is_finite() && v.fract() == 0.0 {
+                out.push(Some(v as usize));
+            } else {
+                return Err(PyValueError::new_err(format!(
+                    "first_treat values must be None, negative/NaN, or non-negative integers, got {v}"
+                )));
+            }
+        } else {
+            return Err(PyTypeError::new_err(
+                "first_treat elements must be int, float (NaN for never-treated), or None",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Held zero-copy equation inputs for SUR / 3SLS.
+struct ExtractedEquation<'py> {
+    name: String,
+    y: Array1F64<'py>,
+    x: Array2F64<'py>,
+    col_names: Option<Vec<String>>,
+}
+
+/// Extract a list of system equations from dicts or tuples `(name, y, x[, col_names])`.
+fn extract_system_equations<'py>(
+    equations: &Bound<'py, PyAny>,
+) -> PyResult<Vec<ExtractedEquation<'py>>> {
+    let iter = equations.try_iter().map_err(|_| {
+        PyTypeError::new_err("equations must be a sequence of (name, y, x[, col_names]) or dicts")
+    })?;
+    let mut out = Vec::new();
+    for (idx, item) in iter.enumerate() {
+        let elem = item?;
+        if let Ok(d) = elem.cast::<PyDict>() {
+            let name = match d.get_item("name")? {
+                Some(v) => v.extract::<String>()?,
+                None => format!("eq{}", idx + 1),
+            };
+            let y_obj = d
+                .get_item("y")?
+                .ok_or_else(|| PyValueError::new_err("equation dict missing key 'y'"))?;
+            let x_obj = d
+                .get_item("x")?
+                .ok_or_else(|| PyValueError::new_err("equation dict missing key 'x'"))?;
+            let col_names = match d.get_item("col_names")? {
+                Some(v) if !v.is_none() => Some(v.extract::<Vec<String>>()?),
+                _ => None,
+            };
+            out.push(ExtractedEquation {
+                name,
+                y: Array1F64::extract(&y_obj)?,
+                x: extract_design_2d(&x_obj)?,
+                col_names,
+            });
+        } else {
+            let parts: Vec<Bound<'py, PyAny>> = elem
+                .try_iter()
+                .map_err(|_| {
+                    PyTypeError::new_err(
+                        "each equation must be a dict or a tuple/list (name, y, x[, col_names])",
+                    )
+                })?
+                .collect::<PyResult<_>>()?;
+            if parts.len() != 3 && parts.len() != 4 {
+                return Err(PyValueError::new_err(format!(
+                    "equation tuple must have 3 or 4 items (name, y, x[, col_names]), got {}",
+                    parts.len()
+                )));
+            }
+            let name = parts[0].extract::<String>()?;
+            let y = Array1F64::extract(&parts[1])?;
+            let x = extract_design_2d(&parts[2])?;
+            let col_names = if parts.len() == 4 && !parts[3].is_none() {
+                Some(parts[3].extract::<Vec<String>>()?)
+            } else {
+                None
+            };
+            out.push(ExtractedEquation {
+                name,
+                y,
+                x,
+                col_names,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(PyValueError::new_err(
+            "equations sequence must contain at least one equation",
+        ));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Result struct -> Python dict converters
+// ============================================================================
+
+fn fe_ols_fit_to_dict<'py>(py: Python<'py>, fit: FeOlsFit) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let vcov_label = fit.vcov_kind.to_string();
+    let out = PyDict::new(py);
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_kind", vcov_label)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("rss", fit.rss)?;
+    out.set_item("sigma", fit.sigma)?;
+    out.set_item("within_r2", fit.within_r2)?;
+    out.set_item("adj_within_r2", fit.adj_within_r2)?;
+    out.set_item("overall_r2", fit.overall_r2)?;
+    out.set_item("f_statistic", fit.f_statistic)?;
+    out.set_item("f_p_value", fit.f_p_value)?;
+    out.set_item("n_obs_input", fit.n_obs_input)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_singletons_dropped", fit.n_singletons_dropped)?;
+    out.set_item("active_mask", vec_bool_to_pyarray1(py, fit.active_mask))?;
+    out.set_item("rank", fit.rank)?;
+    out.set_item("absorbed_dof", fit.absorbed_dof)?;
+    out.set_item(
+        "fe_group_counts",
+        vec_usize_to_pyarray1(py, fit.fe_group_counts)?,
+    )?;
+    out.set_item("connected_components", fit.connected_components)?;
+    out.set_item("df_resid", fit.df_resid)?;
+    out.set_item("df_t", fit.df_t)?;
+    out.set_item("col_names", fit.col_names)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn re_fit_to_dict<'py>(py: Python<'py>, fit: RandomEffectsFit) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let vcov_label = fit.vcov_kind.to_string();
+    let method_label = match fit.method {
+        ReVarianceMethod::SwamyArora => "swamy_arora",
+        ReVarianceMethod::WallaceHussain => "wallace_hussain",
+        ReVarianceMethod::Nerlove => "nerlove",
+    };
+    let out = PyDict::new(py);
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_kind", vcov_label)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("sigma_u2", fit.sigma_u2)?;
+    out.set_item("sigma_alpha2", fit.sigma_alpha2)?;
+    out.set_item("rho", fit.rho)?;
+    out.set_item("theta_mean", fit.theta_mean)?;
+    out.set_item("theta_min", fit.theta_min)?;
+    out.set_item("theta_max", fit.theta_max)?;
+    out.set_item("r2_overall", fit.r2_overall)?;
+    out.set_item("r2_within", fit.r2_within)?;
+    out.set_item("r2_between", fit.r2_between)?;
+    out.set_item("r2_gls", fit.r2_gls)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("gls_residuals", vec_f64_to_pyarray1(py, fit.gls_residuals))?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_entities", fit.n_entities)?;
+    out.set_item("df_resid", fit.df_resid)?;
+    out.set_item("rank", fit.rank)?;
+    out.set_item("method", method_label)?;
+    out.set_item("col_names", fit.col_names)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn panel_linear_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: PanelLinearFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let vcov_label = fit.vcov_kind.to_string();
+    let out = PyDict::new(py);
+    out.set_item("estimator_name", fit.estimator_name)?;
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_kind", vcov_label)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("rss", fit.rss)?;
+    out.set_item("sigma", fit.sigma)?;
+    out.set_item("r_squared", fit.r_squared)?;
+    out.set_item("adj_r_squared", fit.adj_r_squared)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("rank", fit.rank)?;
+    out.set_item("df_resid", fit.df_resid)?;
+    out.set_item("col_names", fit.col_names)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn dynamic_panel_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: DynamicPanelGmmFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let method_label = match fit.method {
+        DynamicPanelMethod::Difference => "difference",
+        DynamicPanelMethod::System => "system",
+    };
+    let out = PyDict::new(py);
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item(
+        "step1_coefficients",
+        vec_f64_to_pyarray1(py, fit.step1_coefficients),
+    )?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_naive", mat_to_pyarray2(py, fit.vcov_naive.as_ref())?)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("z_values", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    match fit.hansen_j {
+        Some(ht) => out.set_item("hansen_j", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("hansen_j", py.None())?,
+    }
+    match fit.ar1_test {
+        Some(ht) => out.set_item("ar1_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("ar1_test", py.None())?,
+    }
+    match fit.ar2_test {
+        Some(ht) => out.set_item("ar2_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("ar2_test", py.None())?,
+    }
+    out.set_item("n_entities", fit.n_entities)?;
+    out.set_item("n_diff_obs", fit.n_diff_obs)?;
+    out.set_item("n_total_obs", fit.n_total_obs)?;
+    out.set_item("n_instruments", fit.n_instruments)?;
+    out.set_item("method", method_label)?;
+    out.set_item("two_step", fit.two_step)?;
+    out.set_item("windmeijer_applied", fit.windmeijer_applied)?;
+    out.set_item("col_names", fit.col_names)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn iv_diagnostics_to_dict<'py>(py: Python<'py>, d: IvDiagnostics) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("first_stage_f", vec_f64_to_pyarray1(py, d.first_stage_f))?;
+    out.set_item(
+        "first_stage_p_values",
+        vec_f64_to_pyarray1(py, d.first_stage_p_values),
+    )?;
+    out.set_item("cragg_donald_f", d.cragg_donald_f)?;
+    out.set_item("kleibergen_paap_rk_f", d.kleibergen_paap_rk_f)?;
+    out.set_item(
+        "anderson_rubin_test",
+        hypothesis_test_to_dict(py, d.anderson_rubin_test)?,
+    )?;
+    match d.anderson_rubin_ci {
+        Some(ci) => out.set_item("anderson_rubin_ci", conf_int_to_dict(py, ci)?)?,
+        None => out.set_item("anderson_rubin_ci", py.None())?,
+    }
+    out.set_item("anderson_rubin_ci_unbounded", d.anderson_rubin_ci_unbounded)?;
+    match d.overid_test {
+        Some(ht) => out.set_item("overid_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("overid_test", py.None())?,
+    }
+    out.set_item(
+        "endogeneity_test",
+        hypothesis_test_to_dict(py, d.endogeneity_test)?,
+    )?;
+    Ok(out)
+}
+
+fn iv_fit_to_dict<'py>(py: Python<'py>, fit: IvFit) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let vcov_label = fit.vcov_kind.to_string();
+    let est_label = match fit.estimator {
+        IvEstimator::TwoSls => "2sls".to_owned(),
+        IvEstimator::Liml => "liml".to_owned(),
+        IvEstimator::Fuller(a) => format!("fuller({a})"),
+        IvEstimator::Gmm { steps } => format!("gmm({steps})"),
+        IvEstimator::Cue => "cue".to_owned(),
+    };
+    let out = PyDict::new(py);
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_kind", vcov_label)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("statistics", vec_f64_to_pyarray1(py, fit.statistics))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("rss", fit.rss)?;
+    out.set_item("sigma", fit.sigma)?;
+    out.set_item("r_squared", fit.r_squared)?;
+    out.set_item("kappa", fit.kappa)?;
+    out.set_item("gmm_objective", fit.gmm_objective)?;
+    out.set_item("diagnostics", iv_diagnostics_to_dict(py, fit.diagnostics)?)?;
+    out.set_item("estimator", est_label)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_singletons_dropped", fit.n_singletons_dropped)?;
+    out.set_item("absorbed_dof", fit.absorbed_dof)?;
+    out.set_item("n_exog", fit.n_exog)?;
+    out.set_item("n_endog", fit.n_endog)?;
+    out.set_item("n_excl_instruments", fit.n_excl_instruments)?;
+    out.set_item("df_resid", fit.df_resid)?;
+    out.set_item("col_names", fit.col_names)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn equation_fit_to_dict<'py>(py: Python<'py>, eq: EquationFit) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("name", eq.name)?;
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, eq.coefficients))?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, eq.std_errors))?;
+    out.set_item("t_values", vec_f64_to_pyarray1(py, eq.t_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, eq.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &eq.conf_int)?)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, eq.residuals))?;
+    out.set_item("r_squared", eq.r_squared)?;
+    out.set_item("col_names", eq.col_names)?;
+    Ok(out)
+}
+
+fn sur_fit_to_dict<'py>(py: Python<'py>, fit: SurFit) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let eq_list = PyList::empty(py);
+    for eq in fit.equations {
+        eq_list.append(equation_fit_to_dict(py, eq)?)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("equations", eq_list)?;
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("sigma", mat_to_pyarray2(py, fit.sigma.as_ref())?)?;
+    out.set_item("system_r2", fit.system_r2)?;
+    out.set_item(
+        "breusch_pagan_lm",
+        hypothesis_test_to_dict(py, fit.breusch_pagan_lm)?,
+    )?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn three_sls_fit_to_dict<'py>(py: Python<'py>, fit: ThreeSlsFit) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let eq_list = PyList::empty(py);
+    for eq in fit.equations {
+        eq_list.append(equation_fit_to_dict(py, eq)?)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("equations", eq_list)?;
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("sigma", mat_to_pyarray2(py, fit.sigma.as_ref())?)?;
+    out.set_item("system_r2", fit.system_r2)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_instruments", fit.n_instruments)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn fama_macbeth_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: FamaMacBethFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let se_label = match fit.se_method {
+        FamaMacBethSeMethod::FamaMacBeth => "fama_macbeth",
+        FamaMacBethSeMethod::NeweyWest => "newey_west",
+        FamaMacBethSeMethod::Shanken => "shanken",
+    };
+    let out = PyDict::new(py);
+    out.set_item("risk_premia", vec_f64_to_pyarray1(py, fit.risk_premia))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_fm", mat_to_pyarray2(py, fit.vcov_fm.as_ref())?)?;
+    out.set_item("vcov_hac", mat_to_pyarray2(py, fit.vcov_hac.as_ref())?)?;
+    out.set_item(
+        "vcov_shanken",
+        mat_to_pyarray2(py, fit.vcov_shanken.as_ref())?,
+    )?;
+    out.set_item("shanken_factor", fit.shanken_factor)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("alphas", vec_f64_to_pyarray1(py, fit.alphas))?;
+    out.set_item("betas", mat_to_pyarray2(py, fit.betas.as_ref())?)?;
+    out.set_item(
+        "lambda_series",
+        mat_to_pyarray2(py, fit.lambda_series.as_ref())?,
+    )?;
+    out.set_item("mean_cross_sectional_r2", fit.mean_cross_sectional_r2)?;
+    match fit.grs_test {
+        Some(ht) => out.set_item("grs_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("grs_test", py.None())?,
+    }
+    out.set_item("n_periods", fit.n_periods)?;
+    out.set_item("n_assets", fit.n_assets)?;
+    out.set_item("n_factors", fit.n_factors)?;
+    out.set_item("se_method", se_label)?;
+    out.set_item("param_names", fit.param_names)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+fn att_gt_cell_to_dict<'py>(py: Python<'py>, c: AttGtCell) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("group", c.group)?;
+    out.set_item("time", c.time)?;
+    out.set_item("base_period", c.base_period)?;
+    out.set_item("event_time", c.event_time)?;
+    out.set_item("att", c.att)?;
+    out.set_item("std_error", c.std_error)?;
+    out.set_item("z_value", c.z_value)?;
+    out.set_item("p_value", c.p_value)?;
+    out.set_item("pointwise_ci", conf_int_to_dict(py, c.pointwise_ci)?)?;
+    out.set_item("uniform_ci", conf_int_to_dict(py, c.uniform_ci)?)?;
+    out.set_item("n_treated", c.n_treated)?;
+    out.set_item("n_control", c.n_control)?;
+    Ok(out)
+}
+
+fn did_agg_entry_to_dict<'py>(py: Python<'py>, e: DidAggEntry) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("label", e.label)?;
+    out.set_item("key", e.key)?;
+    out.set_item("att", e.att)?;
+    out.set_item("std_error", e.std_error)?;
+    out.set_item("z_value", e.z_value)?;
+    out.set_item("p_value", e.p_value)?;
+    out.set_item("pointwise_ci", conf_int_to_dict(py, e.pointwise_ci)?)?;
+    out.set_item("uniform_ci", conf_int_to_dict(py, e.uniform_ci)?)?;
+    Ok(out)
+}
+
+fn did_agg_result_to_dict<'py>(
+    py: Python<'py>,
+    agg: DidAggregationResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let kind_str = match agg.kind {
+        DidAggregation::Simple => "simple",
+        DidAggregation::Dynamic => "dynamic",
+        DidAggregation::Group => "group",
+        DidAggregation::Calendar => "calendar",
+    };
+    let entries = PyList::empty(py);
+    for e in agg.entries {
+        entries.append(did_agg_entry_to_dict(py, e)?)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("kind", kind_str)?;
+    out.set_item("overall_att", agg.overall_att)?;
+    out.set_item("overall_se", agg.overall_se)?;
+    out.set_item("overall_p_value", agg.overall_p_value)?;
+    out.set_item("overall_ci", conf_int_to_dict(py, agg.overall_ci)?)?;
+    out.set_item("crit_val", agg.crit_val)?;
+    out.set_item("entries", entries)?;
+    Ok(out)
+}
+
+fn event_time_est_to_dict<'py>(
+    py: Python<'py>,
+    e: EventTimeEstimate,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("event_time", e.event_time)?;
+    out.set_item("estimate", e.estimate)?;
+    out.set_item("std_error", e.std_error)?;
+    out.set_item("statistic", e.statistic)?;
+    out.set_item("p_value", e.p_value)?;
+    out.set_item("conf_int", conf_int_to_dict(py, e.conf_int)?)?;
+    Ok(out)
+}
+
+fn event_time_list<'py>(
+    py: Python<'py>,
+    ests: Vec<EventTimeEstimate>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for e in ests {
+        list.append(event_time_est_to_dict(py, e)?)?;
+    }
+    Ok(list)
+}
+
+fn synth_fit_to_dict<'py>(py: Python<'py>, fit: SynthFit) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("treated_unit", fit.treated_unit)?;
+    out.set_item("treat_time", fit.treat_time)?;
+    out.set_item("donor_units", vec_usize_to_pyarray1(py, fit.donor_units)?)?;
+    out.set_item("weights", vec_f64_to_pyarray1(py, fit.weights))?;
+    out.set_item(
+        "treated_outcome",
+        vec_f64_to_pyarray1(py, fit.treated_outcome),
+    )?;
+    out.set_item(
+        "synthetic_outcome",
+        vec_f64_to_pyarray1(py, fit.synthetic_outcome),
+    )?;
+    out.set_item("att_by_period", vec_f64_to_pyarray1(py, fit.att_by_period))?;
+    out.set_item("att", fit.att)?;
+    out.set_item("pre_rmspe", fit.pre_rmspe)?;
+    out.set_item("post_rmspe", fit.post_rmspe)?;
+    out.set_item("rmspe_ratio", fit.rmspe_ratio)?;
+    out.set_item("placebo_p_value", fit.placebo_p_value)?;
+    match fit.placebo_ratios {
+        Some(v) => out.set_item("placebo_ratios", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("placebo_ratios", py.None())?,
+    }
+    Ok(out)
+}
+
+fn sdid_fit_to_dict<'py>(py: Python<'py>, fit: SdidFit) -> PyResult<Bound<'py, PyDict>> {
+    let se_label = match fit.se_method {
+        SdidSeMethod::Placebo => "placebo",
+        SdidSeMethod::Jackknife => "jackknife",
+        SdidSeMethod::Bootstrap => "bootstrap",
+    };
+    let out = PyDict::new(py);
+    out.set_item("att", fit.att)?;
+    out.set_item("std_error", fit.std_error)?;
+    out.set_item("z_value", fit.z_value)?;
+    out.set_item("p_value", fit.p_value)?;
+    out.set_item("conf_int", conf_int_to_dict(py, fit.conf_int)?)?;
+    out.set_item("unit_weights", vec_f64_to_pyarray1(py, fit.unit_weights))?;
+    out.set_item("time_weights", vec_f64_to_pyarray1(py, fit.time_weights))?;
+    out.set_item(
+        "control_units",
+        vec_usize_to_pyarray1(py, fit.control_units)?,
+    )?;
+    out.set_item(
+        "treated_units",
+        vec_usize_to_pyarray1(py, fit.treated_units)?,
+    )?;
+    out.set_item("treat_time", fit.treat_time)?;
+    out.set_item("zeta_unit", fit.zeta_unit)?;
+    out.set_item("zeta_time", fit.zeta_time)?;
+    out.set_item("sigma_delta", fit.sigma_delta)?;
+    out.set_item("se_method", se_label)?;
+    Ok(out)
+}
+
+fn aug_synth_fit_to_dict<'py>(py: Python<'py>, fit: AugSynthFit) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("treated_unit", fit.treated_unit)?;
+    out.set_item("treat_time", fit.treat_time)?;
+    out.set_item("donor_units", vec_usize_to_pyarray1(py, fit.donor_units)?)?;
+    out.set_item("scm_weights", vec_f64_to_pyarray1(py, fit.scm_weights))?;
+    out.set_item("ascm_weights", vec_f64_to_pyarray1(py, fit.ascm_weights))?;
+    out.set_item("lambda", fit.lambda)?;
+    out.set_item("synthetic_scm", vec_f64_to_pyarray1(py, fit.synthetic_scm))?;
+    out.set_item(
+        "synthetic_ascm",
+        vec_f64_to_pyarray1(py, fit.synthetic_ascm),
+    )?;
+    out.set_item("att_by_period", vec_f64_to_pyarray1(py, fit.att_by_period))?;
+    out.set_item("att", fit.att)?;
+    out.set_item("pre_rmspe_scm", fit.pre_rmspe_scm)?;
+    out.set_item("pre_rmspe_ascm", fit.pre_rmspe_ascm)?;
+    out.set_item("l2_imbalance_scm", fit.l2_imbalance_scm)?;
+    out.set_item("l2_imbalance_ascm", fit.l2_imbalance_ascm)?;
+    Ok(out)
+}
+
+fn rdd_fit_to_dict<'py>(py: Python<'py>, fit: RddFit) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let kernel_label = match fit.kernel {
+        RddKernel::Triangular => "triangular",
+        RddKernel::Epanechnikov => "epanechnikov",
+        RddKernel::Uniform => "uniform",
+    };
+    let out = PyDict::new(py);
+    out.set_item("is_fuzzy", fit.is_fuzzy)?;
+    out.set_item("tau_conventional", fit.tau_conventional)?;
+    out.set_item("se_conventional", fit.se_conventional)?;
+    out.set_item("z_conventional", fit.z_conventional)?;
+    out.set_item("p_conventional", fit.p_conventional)?;
+    out.set_item(
+        "ci_conventional",
+        conf_int_to_dict(py, fit.ci_conventional)?,
+    )?;
+    out.set_item("tau_bias_corrected", fit.tau_bias_corrected)?;
+    out.set_item("bias_estimate", fit.bias_estimate)?;
+    out.set_item("se_robust", fit.se_robust)?;
+    out.set_item("z_robust", fit.z_robust)?;
+    out.set_item("p_robust", fit.p_robust)?;
+    out.set_item("ci_robust", conf_int_to_dict(py, fit.ci_robust)?)?;
+    out.set_item("bandwidth", fit.bandwidth)?;
+    out.set_item("bias_bandwidth", fit.bias_bandwidth)?;
+    out.set_item("cutoff", fit.cutoff)?;
+    out.set_item("poly_order", fit.poly_order)?;
+    out.set_item("bias_poly_order", fit.bias_poly_order)?;
+    out.set_item("kernel", kernel_label)?;
+    out.set_item("n_left", fit.n_left)?;
+    out.set_item("n_right", fit.n_right)?;
+    out.set_item("n_eff_left", fit.n_eff_left)?;
+    out.set_item("n_eff_right", fit.n_eff_right)?;
+    out.set_item("first_stage_jump", fit.first_stage_jump)?;
+    out.set_item("first_stage_se", fit.first_stage_se)?;
+    out.set_item("first_stage_z", fit.first_stage_z)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+// ============================================================================
+// 1. Panel Linear & Dynamic Panel GMM
+// ============================================================================
+
+/// Fit multi-way High-Dimensional Fixed-Effects (HDFE) Panel OLS / WLS.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    fe_groups = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FeOlsConfig + PanelVcovSpec econometric surface"
+)]
+fn fit_fe_ols<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let fe_owned = extract_fe_groups_opt(fe_groups)?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = FeOlsConfig {
+        vcov: vcov_spec,
+        weights: weights_vec,
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names,
+    };
+    let fit = py
+        .detach(|| {
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            FeOlsModel::fit(ys, xref, &fe_refs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    fe_ols_fit_to_dict(py, fit)
+}
+
+/// Fit multi-way HDFE Panel OLS / WLS directly from a Wilkinson–Rogers formula
+/// (e.g. `"y ~ x1 + x2 | firm + year"`) against a Polars/PyArrow/Pandas table or dict.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full formula HDFE Panel OLS + PanelVcovSpec configuration surface"
+)]
+fn fit_fe_ols_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let table = extract_table(py, data)?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        Some(&table),
+    )?;
+    let cfg = FeOlsConfig {
+        vcov: vcov_spec,
+        weights: weights_vec,
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names: None,
+    };
+    let fit = py
+        .detach(|| {
+            let view = table.as_view();
+            FeOlsModel::fit_formula(formula, &view, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    fe_ols_fit_to_dict(py, fit)
+}
+
+/// Fit one-way Random Effects Panel GLS (Swamy–Arora, Wallace–Hussain, or Nerlove).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    entity_ids,
+    method = "swamy_arora",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches RandomEffectsConfig + PanelVcovSpec econometric surface"
+)]
+fn fit_random_effects<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    entity_ids: &Bound<'py, PyAny>,
+    method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let eids = extract_usize_vec(entity_ids)?;
+    let re_method = parse_re_method(method)?;
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = RandomEffectsConfig {
+        method: re_method,
+        vcov: vcov_spec,
+        alpha,
+        col_names,
+    };
+    let fit = py
+        .detach(|| RandomEffectsModel::fit(ys, xref, &eids, &cfg))
+        .map_err(so_err_to_py)?;
+    re_fit_to_dict(py, fit)
+}
+
+/// Fit First-Difference Panel OLS.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    entity_ids,
+    time_ids,
+    vcov = "homoskedastic",
+    clusters = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    require_consecutive = false,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches PanelLinearConfig + PanelVcovSpec econometric surface"
+)]
+fn fit_first_difference<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    entity_ids: &Bound<'py, PyAny>,
+    time_ids: &Bound<'py, PyAny>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    require_consecutive: bool,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let eids = extract_usize_vec(entity_ids)?;
+    let tids = extract_usize_vec(time_ids)?;
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        Some(time_ids),
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = PanelLinearConfig {
+        vcov: vcov_spec,
+        require_consecutive,
+        alpha,
+        col_names,
+    };
+    let fit = py
+        .detach(|| FirstDifferenceModel::fit(ys, xref, &eids, &tids, &cfg))
+        .map_err(so_err_to_py)?;
+    panel_linear_fit_to_dict(py, fit)
+}
+
+/// Fit Between Panel OLS on entity time-averages.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    entity_ids,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches PanelLinearConfig + PanelVcovSpec econometric surface"
+)]
+fn fit_between<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    entity_ids: &Bound<'py, PyAny>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let eids = extract_usize_vec(entity_ids)?;
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = PanelLinearConfig {
+        vcov: vcov_spec,
+        require_consecutive: false,
+        alpha,
+        col_names,
+    };
+    let fit = py
+        .detach(|| BetweenModel::fit(ys, xref, &eids, &cfg))
+        .map_err(so_err_to_py)?;
+    panel_linear_fit_to_dict(py, fit)
+}
+
+/// Fit Pooled Panel OLS with full panel covariance estimators.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches PanelLinearConfig + PanelVcovSpec econometric surface"
+)]
+fn fit_pooled_ols<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = PanelLinearConfig {
+        vcov: vcov_spec,
+        require_consecutive: false,
+        alpha,
+        col_names,
+    };
+    let fit = py
+        .detach(|| PooledOlsModel::fit(ys, xref, &cfg))
+        .map_err(so_err_to_py)?;
+    panel_linear_fit_to_dict(py, fit)
+}
+
+/// Hausman (1978) specification test comparing Fixed Effects vs Random Effects estimates.
+#[pyfunction]
+fn hausman_test<'py>(
+    py: Python<'py>,
+    fe_beta: &Bound<'py, PyAny>,
+    fe_vcov: &Bound<'py, PyAny>,
+    re_beta: &Bound<'py, PyAny>,
+    re_vcov: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fb = Array1F64::extract(fe_beta)?;
+    let fv = Array2F64::extract(fe_vcov)?;
+    let rb = Array1F64::extract(re_beta)?;
+    let rv = Array2F64::extract(re_vcov)?;
+    let fbs = fb.as_slice()?;
+    let fvr = fv.as_mat_ref()?;
+    let rbs = rb.as_slice()?;
+    let rvr = rv.as_mat_ref()?;
+    let ht = py
+        .detach(|| so_panel::hausman_test(fbs, fvr, rbs, rvr))
+        .map_err(so_err_to_py)?;
+    hypothesis_test_to_dict(py, ht)
+}
+
+/// Pesaran (2004, 2015) Cross-Sectional Dependence (CD) test on panel residuals.
+#[pyfunction]
+fn pesaran_cd_test<'py>(
+    py: Python<'py>,
+    residuals: &Bound<'py, PyAny>,
+    entity_ids: &Bound<'py, PyAny>,
+    time_ids: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rh = Array1F64::extract(residuals)?;
+    let rs = rh.as_slice()?;
+    let eids = extract_usize_vec(entity_ids)?;
+    let tids = extract_usize_vec(time_ids)?;
+    let ht = py
+        .detach(|| so_panel::pesaran_cd_test(rs, &eids, &tids))
+        .map_err(so_err_to_py)?;
+    hypothesis_test_to_dict(py, ht)
+}
+
+/// Fit Dynamic Panel GMM (Arellano–Bond Difference GMM or Blundell–Bond System GMM)
+/// with Windmeijer (2005) two-step finite-sample covariance correction.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    entity_ids,
+    time_ids,
+    x_exog = None,
+    method = "difference",
+    lags_y = 1,
+    two_step = true,
+    windmeijer = true,
+    collapse = false,
+    max_iv_lags = None,
+    alpha = 0.05,
+    exog_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DynamicPanelConfig econometric surface"
+)]
+fn fit_dynamic_panel_gmm<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    entity_ids: &Bound<'py, PyAny>,
+    time_ids: &Bound<'py, PyAny>,
+    x_exog: Option<&Bound<'py, PyAny>>,
+    method: &str,
+    lags_y: usize,
+    two_step: bool,
+    windmeijer: bool,
+    collapse: bool,
+    max_iv_lags: Option<usize>,
+    alpha: f64,
+    exog_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let xh = match x_exog {
+        Some(x) => Some(extract_design_2d(x)?),
+        None => None,
+    };
+    let xref = match xh {
+        Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let eids = extract_usize_vec(entity_ids)?;
+    let tids = extract_usize_vec(time_ids)?;
+    let cfg = DynamicPanelConfig {
+        method: parse_dynamic_panel_method(method)?,
+        lags_y,
+        two_step,
+        windmeijer,
+        collapse,
+        max_iv_lags,
+        alpha,
+        exog_names,
+    };
+    let fit = py
+        .detach(|| DynamicPanelGmm::fit(ys, xref, &eids, &tids, &cfg))
+        .map_err(so_err_to_py)?;
+    dynamic_panel_fit_to_dict(py, fit)
+}
+
+// ============================================================================
+// 2. Instrumental Variables (2SLS / LIML / Fuller / GMM / CUE + HDFE)
+// ============================================================================
+
+/// Fit Instrumental Variables (2SLS, LIML, Fuller, IV-GMM, or IV-CUE) with optional multi-way HDFE.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x_endog,
+    z_excl,
+    x_exog = None,
+    estimator = "2sls",
+    fuller_alpha = 1.0,
+    gmm_steps = 2,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    fe_groups = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    small_sample = true,
+    alpha = 0.05,
+    max_iter = 200,
+    tol = 1e-10,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches complete IvConfig + PanelVcovSpec + HDFE surface"
+)]
+fn fit_iv<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x_endog: &Bound<'py, PyAny>,
+    z_excl: &Bound<'py, PyAny>,
+    x_exog: Option<&Bound<'py, PyAny>>,
+    estimator: &str,
+    fuller_alpha: f64,
+    gmm_steps: usize,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    small_sample: bool,
+    alpha: f64,
+    max_iter: usize,
+    tol: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let x_endog_h = extract_design_2d(x_endog)?;
+    let z_excl_h = extract_design_2d(z_excl)?;
+    let x_exog_h = match x_exog {
+        Some(x) => Some(extract_design_2d(x)?),
+        None => None,
+    };
+    let x_endog_ref = x_endog_h.as_mat_ref()?;
+    let z_excl_ref = z_excl_h.as_mat_ref()?;
+    let x_exog_ref = match x_exog_h {
+        Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let est = parse_iv_estimator(estimator, fuller_alpha, gmm_steps)?;
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let fe_vec = extract_fe_groups_opt(fe_groups)?;
+    let cfg = IvConfig {
+        estimator: est,
+        vcov: vcov_spec,
+        weights: weights_vec,
+        fe_groups: if fe_vec.is_empty() {
+            None
+        } else {
+            Some(fe_vec)
+        },
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        small_sample,
+        alpha,
+        max_iter,
+        tol,
+        col_names,
+    };
+    let fit = py
+        .detach(|| IvModel::fit(ys, x_exog_ref, x_endog_ref, z_excl_ref, &cfg))
+        .map_err(so_err_to_py)?;
+    iv_fit_to_dict(py, fit)
+}
+
+/// Fit Instrumental Variables directly from an econometric formula
+/// (e.g. `"y ~ x1 | firm + year | (endog ~ z1 + z2)"`) against a table or dict.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    estimator = "2sls",
+    fuller_alpha = 1.0,
+    gmm_steps = 2,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    small_sample = true,
+    alpha = 0.05,
+    max_iter = 200,
+    tol = 1e-10,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches complete formula IV + HDFE + PanelVcovSpec configuration surface"
+)]
+fn fit_iv_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    estimator: &str,
+    fuller_alpha: f64,
+    gmm_steps: usize,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    small_sample: bool,
+    alpha: f64,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let table = extract_table(py, data)?;
+    let est = parse_iv_estimator(estimator, fuller_alpha, gmm_steps)?;
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        Some(&table),
+    )?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = IvConfig {
+        estimator: est,
+        vcov: vcov_spec,
+        weights: weights_vec,
+        fe_groups: None,
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        small_sample,
+        alpha,
+        max_iter,
+        tol,
+        col_names: None,
+    };
+    let fit = py
+        .detach(|| {
+            let view = table.as_view();
+            IvModel::fit_formula(formula, &view, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    iv_fit_to_dict(py, fit)
+}
+
+// ============================================================================
+// 3. Multi-Equation Systems (SUR / 3SLS / Fama–MacBeth)
+// ============================================================================
+
+/// Fit Seemingly Unrelated Regressions (Zellner SUR / Iterated SUR).
+#[pyfunction]
+#[pyo3(signature = (equations, iterated = false, debiased_sigma = false, max_iter = 100, tol = 1e-10, alpha = 0.05))]
+fn fit_sur<'py>(
+    py: Python<'py>,
+    equations: &Bound<'py, PyAny>,
+    iterated: bool,
+    debiased_sigma: bool,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let extracted = extract_system_equations(equations)?;
+    let mut sys_eqs = Vec::with_capacity(extracted.len());
+    for eq in &extracted {
+        let mut s = SystemEquation::new(eq.name.clone(), eq.y.as_slice()?, eq.x.as_mat_ref()?);
+        if let Some(ref names) = eq.col_names {
+            s = s.with_col_names(names.clone());
+        }
+        sys_eqs.push(s);
+    }
+    let cfg = SurConfig {
+        iterated,
+        debiased_sigma,
+        max_iter,
+        tol,
+        alpha,
+    };
+    let fit = py
+        .detach(|| SurModel::fit(&sys_eqs, &cfg))
+        .map_err(so_err_to_py)?;
+    sur_fit_to_dict(py, fit)
+}
+
+/// Fit Three-Stage Least Squares (Zellner–Theil 3SLS / Iterated 3SLS).
+#[pyfunction]
+#[pyo3(signature = (equations, instruments, iterated = false, debiased_sigma = false, max_iter = 100, tol = 1e-10, alpha = 0.05))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SurConfig + instruments 3SLS surface"
+)]
+fn fit_three_sls<'py>(
+    py: Python<'py>,
+    equations: &Bound<'py, PyAny>,
+    instruments: &Bound<'py, PyAny>,
+    iterated: bool,
+    debiased_sigma: bool,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let extracted = extract_system_equations(equations)?;
+    let mut sys_eqs = Vec::with_capacity(extracted.len());
+    for eq in &extracted {
+        let mut s = SystemEquation::new(eq.name.clone(), eq.y.as_slice()?, eq.x.as_mat_ref()?);
+        if let Some(ref names) = eq.col_names {
+            s = s.with_col_names(names.clone());
+        }
+        sys_eqs.push(s);
+    }
+    let zh = extract_design_2d(instruments)?;
+    let zref = zh.as_mat_ref()?;
+    let cfg = SurConfig {
+        iterated,
+        debiased_sigma,
+        max_iter,
+        tol,
+        alpha,
+    };
+    let fit = py
+        .detach(|| ThreeSlsModel::fit(&sys_eqs, zref, &cfg))
+        .map_err(so_err_to_py)?;
+    three_sls_fit_to_dict(py, fit)
+}
+
+/// Fit Two-Pass Fama–MacBeth (1973) asset pricing regressions with optional Newey–West HAC,
+/// Shanken (1992) EIV correction, and exact Gibbons–Ross–Shanken (1989) F-test.
+#[pyfunction]
+#[pyo3(signature = (
+    returns,
+    factors,
+    time_ids = None,
+    se_method = "fama_macbeth",
+    hac_lags = None,
+    include_intercept = true,
+    alpha = 0.05,
+    factor_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches FamaMacBethConfig asset pricing surface"
+)]
+fn fit_fama_macbeth<'py>(
+    py: Python<'py>,
+    returns: &Bound<'py, PyAny>,
+    factors: &Bound<'py, PyAny>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    se_method: &str,
+    hac_lags: Option<usize>,
+    include_intercept: bool,
+    alpha: f64,
+    factor_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rh = Array2F64::extract(returns)?;
+    let fh = extract_design_2d(factors)?;
+    let rref = rh.as_mat_ref()?;
+    let fref = fh.as_mat_ref()?;
+    let tids = match time_ids {
+        Some(t) => extract_usize_vec(t)?,
+        None => (0..rref.nrows()).collect(),
+    };
+    let cfg = FamaMacBethConfig {
+        se_method: parse_fm_se_method(se_method)?,
+        hac_lags,
+        include_intercept,
+        alpha,
+        factor_names,
+    };
+    let fit = py
+        .detach(|| FamaMacBeth::fit(rref, fref, &tids, &cfg))
+        .map_err(so_err_to_py)?;
+    fama_macbeth_fit_to_dict(py, fit)
+}
+
+// ============================================================================
+// 4. Staggered Difference-in-Differences & HonestDiD
+// ============================================================================
+
+/// Fit Callaway & Sant'Anna (2021) group-time ATT(g, t) with analytical influence functions,
+/// multiplier bootstrap uniform confidence bands, and Simple / Dynamic / Group / Calendar aggregations.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    unit_id,
+    time_id,
+    first_treat,
+    covariates = None,
+    control_group = "never_treated",
+    method = "doubly_robust",
+    base_period_universal = false,
+    n_boot = 999,
+    seed = 42,
+    alpha = 0.05,
+    pscore_trim = 1e-4,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches CallawaySantAnnaConfig staggered DiD surface"
+)]
+fn fit_callaway_santanna<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    unit_id: &Bound<'py, PyAny>,
+    time_id: &Bound<'py, PyAny>,
+    first_treat: &Bound<'py, PyAny>,
+    covariates: Option<&Bound<'py, PyAny>>,
+    control_group: &str,
+    method: &str,
+    base_period_universal: bool,
+    n_boot: usize,
+    seed: u64,
+    alpha: f64,
+    pscore_trim: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let uids = extract_usize_vec(unit_id)?;
+    let tids = extract_usize_vec(time_id)?;
+    let fts = extract_opt_usize_vec(first_treat)?;
+    let cov_h = match covariates {
+        Some(c) => Some(extract_design_2d(c)?),
+        None => None,
+    };
+    let cov_ref = match cov_h {
+        Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let cfg = CallawaySantAnnaConfig {
+        control_group: parse_control_group(control_group)?,
+        method: parse_did_method(method)?,
+        base_period_universal,
+        n_boot,
+        seed,
+        alpha,
+        pscore_trim,
+    };
+    type CsBundle = (
+        CallawaySantAnnaFit,
+        Option<DidAggregationResult>,
+        Option<DidAggregationResult>,
+        Option<DidAggregationResult>,
+        Option<DidAggregationResult>,
+    );
+    let (fit, agg_simple, agg_dynamic, agg_group, agg_calendar): CsBundle = py
+        .detach(|| -> so_core::SoResult<CsBundle> {
+            let f = CallawaySantAnna::fit(ys, &uids, &tids, &fts, cov_ref, &cfg)?;
+            let simple = f.aggregate(DidAggregation::Simple).ok();
+            let dynamic = f.aggregate(DidAggregation::Dynamic).ok();
+            let group = f.aggregate(DidAggregation::Group).ok();
+            let calendar = f.aggregate(DidAggregation::Calendar).ok();
+            Ok((f, simple, dynamic, group, calendar))
+        })
+        .map_err(so_err_to_py)?;
+
+    let summary_md = fit.summary().to_markdown();
+    let method_str = match fit.method {
+        DidEstMethod::OutcomeRegression => "outcome_regression",
+        DidEstMethod::IpWeighting => "ipw",
+        DidEstMethod::DoublyRobust => "doubly_robust",
+    };
+    let cg_str = match fit.control_group {
+        ControlGroup::NeverTreated => "never_treated",
+        ControlGroup::NotYetTreated => "not_yet_treated",
+    };
+    let cells = PyList::empty(py);
+    for c in fit.cells {
+        cells.append(att_gt_cell_to_dict(py, c)?)?;
+    }
+    let aggs = PyDict::new(py);
+    for (k, v) in [
+        ("simple", agg_simple),
+        ("dynamic", agg_dynamic),
+        ("group", agg_group),
+        ("calendar", agg_calendar),
+    ] {
+        match v {
+            Some(a) => aggs.set_item(k, did_agg_result_to_dict(py, a)?)?,
+            None => aggs.set_item(k, py.None())?,
+        }
+    }
+    let out = PyDict::new(py);
+    out.set_item("cells", cells)?;
+    out.set_item("crit_val", fit.crit_val)?;
+    out.set_item(
+        "influence_functions",
+        mat_to_pyarray2(py, fit.influence_functions.as_ref())?,
+    )?;
+    out.set_item("n_units", fit.n_units)?;
+    out.set_item("time_periods", vec_usize_to_pyarray1(py, fit.time_periods)?)?;
+    out.set_item("cohorts", vec_usize_to_pyarray1(py, fit.cohorts)?)?;
+    out.set_item("method", method_str)?;
+    out.set_item("control_group", cg_str)?;
+    out.set_item("aggregations", aggs)?;
+    out.set_item("summary", summary_md)?;
+    Ok(out)
+}
+
+/// Fit Sun & Abraham (2021) interaction-weighted event-study estimator.
+#[pyfunction]
+#[pyo3(signature = (y, unit_id, time_id, first_treat, ref_period = -1, cluster_by_unit = true, alpha = 0.05))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SunAbrahamConfig staggered DiD surface"
+)]
+fn fit_sun_abraham<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    unit_id: &Bound<'py, PyAny>,
+    time_id: &Bound<'py, PyAny>,
+    first_treat: &Bound<'py, PyAny>,
+    ref_period: isize,
+    cluster_by_unit: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let uids = extract_usize_vec(unit_id)?;
+    let tids = extract_usize_vec(time_id)?;
+    let fts = extract_opt_usize_vec(first_treat)?;
+    let cfg = SunAbrahamConfig {
+        ref_period,
+        cluster_by_unit,
+        alpha,
+    };
+    let fit: SunAbrahamFit = py
+        .detach(|| SunAbraham::fit(ys, &uids, &tids, &fts, &cfg))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("estimates", event_time_list(py, fit.estimates)?)?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("overall_att", fit.overall_att)?;
+    out.set_item("overall_se", fit.overall_se)?;
+    out.set_item("overall_p_value", fit.overall_p_value)?;
+    match fit.pretrend_test {
+        Some(ht) => out.set_item("pretrend_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("pretrend_test", py.None())?,
+    }
+    out.set_item("ref_period", fit.ref_period)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    Ok(out)
+}
+
+/// Fit Borusyak, Jaravel & Spiess (2024) two-way fixed-effects imputation DiD estimator.
+#[pyfunction]
+#[pyo3(signature = (y, unit_id, time_id, first_treat, hdfe_tol = 1e-10, hdfe_max_iter = 10000, alpha = 0.05))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches BorusyakConfig staggered DiD imputation surface"
+)]
+fn fit_borusyak_imputation<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    unit_id: &Bound<'py, PyAny>,
+    time_id: &Bound<'py, PyAny>,
+    first_treat: &Bound<'py, PyAny>,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let uids = extract_usize_vec(unit_id)?;
+    let tids = extract_usize_vec(time_id)?;
+    let fts = extract_opt_usize_vec(first_treat)?;
+    let cfg = BorusyakConfig {
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+    };
+    let fit: BorusyakFit = py
+        .detach(|| BorusyakImputation::fit(ys, &uids, &tids, &fts, &cfg))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("overall_att", fit.overall_att)?;
+    out.set_item("overall_se", fit.overall_se)?;
+    out.set_item("overall_z", fit.overall_z)?;
+    out.set_item("overall_p_value", fit.overall_p_value)?;
+    out.set_item("overall_ci", conf_int_to_dict(py, fit.overall_ci)?)?;
+    out.set_item(
+        "dynamic_estimates",
+        event_time_list(py, fit.dynamic_estimates)?,
+    )?;
+    out.set_item("n_untreated", fit.n_untreated)?;
+    out.set_item("n_treated_identified", fit.n_treated_identified)?;
+    out.set_item("n_treated_unidentified", fit.n_treated_unidentified)?;
+    Ok(out)
+}
+
+/// Fit canonical TWFE Event Study with optional binning endpoints and joint pre-trend Wald test.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    unit_id,
+    time_id,
+    first_treat,
+    ref_period = -1,
+    min_event = None,
+    max_event = None,
+    cluster_by_unit = true,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches EventStudyConfig TWFE event study surface"
+)]
+fn fit_event_study<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    unit_id: &Bound<'py, PyAny>,
+    time_id: &Bound<'py, PyAny>,
+    first_treat: &Bound<'py, PyAny>,
+    ref_period: isize,
+    min_event: Option<isize>,
+    max_event: Option<isize>,
+    cluster_by_unit: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let uids = extract_usize_vec(unit_id)?;
+    let tids = extract_usize_vec(time_id)?;
+    let fts = extract_opt_usize_vec(first_treat)?;
+    let cfg = EventStudyConfig {
+        ref_period,
+        min_event,
+        max_event,
+        cluster_by_unit,
+        alpha,
+    };
+    let fit: EventStudyFit = py
+        .detach(|| EventStudy::fit(ys, &uids, &tids, &fts, &cfg))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("estimates", event_time_list(py, fit.estimates)?)?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    match fit.pretrend_test {
+        Some(ht) => out.set_item("pretrend_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("pretrend_test", py.None())?,
+    }
+    out.set_item("ref_period", fit.ref_period)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_pre", fit.n_pre)?;
+    Ok(out)
+}
+
+/// Rambachan & Roth (2023) HonestDiD parallel-trends sensitivity bounds via LP.
+#[pyfunction]
+#[pyo3(signature = (beta_hat, vcov, n_pre, l_vec, method = "relative_magnitudes", m_bar = 1.0, m = 0.0, alpha = 0.05))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches HonestDidSensitivity::compute surface"
+)]
+fn honest_did_sensitivity<'py>(
+    py: Python<'py>,
+    beta_hat: &Bound<'py, PyAny>,
+    vcov: &Bound<'py, PyAny>,
+    n_pre: usize,
+    l_vec: &Bound<'py, PyAny>,
+    method: &str,
+    m_bar: f64,
+    m: f64,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let bh = Array1F64::extract(beta_hat)?;
+    let vh = Array2F64::extract(vcov)?;
+    let lh = Array1F64::extract(l_vec)?;
+    let bs = bh.as_slice()?;
+    let vref = vh.as_mat_ref()?;
+    let ls = lh.as_slice()?;
+    let hd_method = match method.to_ascii_lowercase().as_str() {
+        "relative_magnitudes" | "relative-magnitudes" | "rm" => {
+            HonestDidMethod::RelativeMagnitudes { m_bar }
+        }
+        "smoothness" | "sd" | "second_differences" => HonestDidMethod::Smoothness { m },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid HonestDiD method `{other}` (expected 'relative_magnitudes' or 'smoothness')"
+            )));
+        }
+    };
+    let res: HonestDidResult = py
+        .detach(|| HonestDidSensitivity::compute(bs, vref, n_pre, ls, hd_method, alpha))
+        .map_err(so_err_to_py)?;
+    let method_str = match res.method {
+        HonestDidMethod::RelativeMagnitudes { .. } => "relative_magnitudes",
+        HonestDidMethod::Smoothness { .. } => "smoothness",
+    };
+    let out = PyDict::new(py);
+    out.set_item("point_estimate", res.point_estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("identified_set_lower", res.identified_set_lower)?;
+    out.set_item("identified_set_upper", res.identified_set_upper)?;
+    out.set_item("robust_ci", conf_int_to_dict(py, res.robust_ci)?)?;
+    out.set_item("breakdown_m", res.breakdown_m)?;
+    out.set_item("method", method_str)?;
+    Ok(out)
+}
+
+// ============================================================================
+// 5. Synthetic Control, Synthetic DiD & Ridge-Augmented Synthetic Control
+// ============================================================================
+
+/// Fit Abadie–Diamond–Hainmueller Synthetic Control (with optional covariates and placebo inference).
+#[pyfunction]
+#[pyo3(signature = (
+    y_panel,
+    treated_unit,
+    treat_time,
+    covariates = None,
+    feature_weights = None,
+    ridge = 1e-10,
+    run_placebo = true,
+    ipm_tol = 1e-10,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SyntheticControl::fit_with_covariates + SynthConfig surface"
+)]
+fn fit_synthetic_control<'py>(
+    py: Python<'py>,
+    y_panel: &Bound<'py, PyAny>,
+    treated_unit: usize,
+    treat_time: usize,
+    covariates: Option<&Bound<'py, PyAny>>,
+    feature_weights: Option<&Bound<'py, PyAny>>,
+    ridge: f64,
+    run_placebo: bool,
+    ipm_tol: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array2F64::extract(y_panel)?;
+    let yref = yh.as_mat_ref()?;
+    let cov_h = match covariates {
+        Some(c) => Some(extract_design_2d(c)?),
+        None => None,
+    };
+    let cov_ref = match cov_h {
+        Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let fw_h = match feature_weights {
+        Some(fw) => Some(Array1F64::extract(fw)?),
+        None => None,
+    };
+    let fw_slice = match fw_h {
+        Some(ref v) => Some(v.as_slice()?),
+        None => None,
+    };
+    let cfg = SynthConfig {
+        ridge,
+        run_placebo,
+        ipm_tol,
+    };
+    let fit = py
+        .detach(|| {
+            SyntheticControl::fit_with_covariates(
+                yref,
+                cov_ref,
+                fw_slice,
+                treated_unit,
+                treat_time,
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    synth_fit_to_dict(py, fit)
+}
+
+/// Fit Arkhangelsky et al. (2021) Synthetic Difference-in-Differences (SDID).
+#[pyfunction]
+#[pyo3(signature = (
+    y_panel,
+    treated_units,
+    treat_time,
+    se_method = "placebo",
+    n_reps = 200,
+    seed = 42,
+    alpha = 0.05,
+    zeta_unit = None,
+    zeta_time = None,
+    ipm_tol = 1e-10,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SdidConfig Synthetic DiD surface"
+)]
+fn fit_synthetic_did<'py>(
+    py: Python<'py>,
+    y_panel: &Bound<'py, PyAny>,
+    treated_units: &Bound<'py, PyAny>,
+    treat_time: usize,
+    se_method: &str,
+    n_reps: usize,
+    seed: u64,
+    alpha: f64,
+    zeta_unit: Option<f64>,
+    zeta_time: Option<f64>,
+    ipm_tol: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array2F64::extract(y_panel)?;
+    let yref = yh.as_mat_ref()?;
+    let treated = extract_usize_vec(treated_units)?;
+    let cfg = SdidConfig {
+        se_method: parse_sdid_se_method(se_method)?,
+        n_reps,
+        seed,
+        alpha,
+        zeta_unit,
+        zeta_time,
+        ipm_tol,
+    };
+    let fit = py
+        .detach(|| SyntheticDid::fit(yref, &treated, treat_time, &cfg))
+        .map_err(so_err_to_py)?;
+    sdid_fit_to_dict(py, fit)
+}
+
+/// Fit Ben-Michael, Feller & Rothstein (2021) Ridge-Augmented Synthetic Control (ASCM).
+#[pyfunction]
+#[pyo3(signature = (y_panel, treated_unit, treat_time, lam = None, scm_ridge = 1e-10, ipm_tol = 1e-10))]
+fn fit_augmented_synth<'py>(
+    py: Python<'py>,
+    y_panel: &Bound<'py, PyAny>,
+    treated_unit: usize,
+    treat_time: usize,
+    lam: Option<f64>,
+    scm_ridge: f64,
+    ipm_tol: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array2F64::extract(y_panel)?;
+    let yref = yh.as_mat_ref()?;
+    let cfg = AugSynthConfig {
+        lambda: lam,
+        scm_ridge,
+        ipm_tol,
+    };
+    let fit = py
+        .detach(|| AugmentedSynth::fit(yref, treated_unit, treat_time, &cfg))
+        .map_err(so_err_to_py)?;
+    aug_synth_fit_to_dict(py, fit)
+}
+
+// ============================================================================
+// 6. Regression Discontinuity Design (Sharp / Fuzzy RDD & CJM Density Test)
+// ============================================================================
+
+/// Fit Sharp or Fuzzy Regression Discontinuity Design with MSE-optimal CCT/IK bandwidth
+/// and Calonico–Cattaneo–Titiunik (2014) robust bias-corrected inference.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    running_var,
+    treatment = None,
+    cutoff = 0.0,
+    kernel = "triangular",
+    poly_order = 1,
+    bias_poly_order = None,
+    bandwidth = None,
+    bias_bandwidth = None,
+    nn_matches = 3,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches RddConfig + Sharp/Fuzzy RDD surface"
+)]
+fn fit_rdd<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    running_var: &Bound<'py, PyAny>,
+    treatment: Option<&Bound<'py, PyAny>>,
+    cutoff: f64,
+    kernel: &str,
+    poly_order: usize,
+    bias_poly_order: Option<usize>,
+    bandwidth: Option<f64>,
+    bias_bandwidth: Option<f64>,
+    nn_matches: usize,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let rh = Array1F64::extract(running_var)?;
+    let ys = yh.as_slice()?;
+    let rs = rh.as_slice()?;
+    let th = match treatment {
+        Some(t) => Some(Array1F64::extract(t)?),
+        None => None,
+    };
+    let ts = match th {
+        Some(ref v) => Some(v.as_slice()?),
+        None => None,
+    };
+    let cfg = RddConfig {
+        kernel: parse_rdd_kernel(kernel)?,
+        poly_order,
+        bias_poly_order,
+        bandwidth,
+        bias_bandwidth,
+        nn_matches,
+        alpha,
+    };
+    let fit = py
+        .detach(|| RddModel::fit(ys, rs, ts, cutoff, &cfg))
+        .map_err(so_err_to_py)?;
+    rdd_fit_to_dict(py, fit)
+}
+
+/// Cattaneo–Jansson–Ma (2020) local-polynomial CDF manipulation / density discontinuity test.
+#[pyfunction]
+#[pyo3(signature = (running_var, cutoff = 0.0))]
+fn rdd_density_test<'py>(
+    py: Python<'py>,
+    running_var: &Bound<'py, PyAny>,
+    cutoff: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rh = Array1F64::extract(running_var)?;
+    let rs = rh.as_slice()?;
+    let res: RddDensityTestResult = py
+        .detach(|| so_panel::rdd_density_test(rs, cutoff))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("density_left", res.density_left)?;
+    out.set_item("density_right", res.density_right)?;
+    out.set_item("diff", res.diff)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("t_statistic", res.t_statistic)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("bandwidth_left", res.bandwidth_left)?;
+    out.set_item("bandwidth_right", res.bandwidth_right)?;
+    out.set_item("n_left", res.n_left)?;
+    out.set_item("n_right", res.n_right)?;
+    out.set_item("n_eff_left", res.n_eff_left)?;
+    out.set_item("n_eff_right", res.n_eff_right)?;
+    out.set_item("test", hypothesis_test_to_dict(py, res.test)?)?;
+    Ok(out)
+}
+
+// ============================================================================
+// Submodule registration
+// ============================================================================
+
+/// Register the `panel` submodule on `parent`.
+pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let sub = PyModule::new(py, "panel")?;
+    // Panel linear & dynamic GMM
+    sub.add_function(wrap_pyfunction!(fit_fe_ols, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_ols_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_random_effects, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_first_difference, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_between, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_pooled_ols, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hausman_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pesaran_cd_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dynamic_panel_gmm, &sub)?)?;
+    // Instrumental variables
+    sub.add_function(wrap_pyfunction!(fit_iv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_iv_formula, &sub)?)?;
+    // Multi-equation systems & asset pricing
+    sub.add_function(wrap_pyfunction!(fit_sur, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_three_sls, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fama_macbeth, &sub)?)?;
+    // Staggered DiD & HonestDiD
+    sub.add_function(wrap_pyfunction!(fit_callaway_santanna, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sun_abraham, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_borusyak_imputation, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_event_study, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(honest_did_sensitivity, &sub)?)?;
+    // Synthetic control & SDID
+    sub.add_function(wrap_pyfunction!(fit_synthetic_control, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_synthetic_did, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_augmented_synth, &sub)?)?;
+    // Regression discontinuity design
+    sub.add_function(wrap_pyfunction!(fit_rdd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(rdd_density_test, &sub)?)?;
+
+    parent.add_submodule(&sub)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("statoxide._core.panel", &sub)?;
+    Ok(())
+}

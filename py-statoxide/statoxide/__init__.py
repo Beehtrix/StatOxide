@@ -11,9 +11,11 @@ from ._core import (
     ingest_table_summary,
     linalg,
     optim,
+    panel,
     reg,
     special,
     stats,
+    tsa,
     version,
 )
 from ._core import __version__ as __version__
@@ -26,6 +28,8 @@ for _sub_name, _sub_mod in (
     ("optim", optim),
     ("stats", stats),
     ("reg", reg),
+    ("panel", panel),
+    ("tsa", tsa),
 ):
     _sys.modules.setdefault(f"{__name__}.{_sub_name}", _sub_mod)
 
@@ -36,8 +40,10 @@ __all__ = [
     "ingest_table_summary",
     "linalg",
     "optim",
+    "panel",
     "reg",
     "special",
     "stats",
+    "tsa",
     "version",
 ]

@@ -3,7 +3,7 @@
 //! Contains zero statistical algorithms: only audited Arrow C Data/Stream PyCapsule
 //! ingestion (`arrow_bridge`), zero-copy NumPy <-> `faer` marshaling (`numpy_bridge`),
 //! GIL release around native Rust compute, and submodule registrations for
-//! `special`, `dist`, `linalg`, `formula`, `optim`, `stats`, and `reg`.
+//! `special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, and `tsa`.
 
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -26,14 +26,16 @@ mod formula;
 mod linalg;
 mod numpy_bridge;
 mod optim;
+mod panel;
 mod reg;
 mod special;
 mod stats;
+mod tsa;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
-use so_core::{ColumnView, ConfInt, HypothesisTest, SoError};
+use pyo3::types::{PyDict, PyList};
+use so_core::{ColumnView, ConfInt, HacKernel, HypothesisTest, SoError};
 
 pyo3::create_exception!(
     statoxide,
@@ -54,6 +56,30 @@ pub(crate) fn conf_int_to_dict<'py>(py: Python<'py>, ci: ConfInt) -> PyResult<Bo
     out.set_item("upper", ci.upper)?;
     out.set_item("level", ci.level)?;
     Ok(out)
+}
+
+/// Convert a slice of [`ConfInt`] into a Python list of dicts.
+pub(crate) fn conf_ints_to_pylist<'py>(
+    py: Python<'py>,
+    cis: &[ConfInt],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for &ci in cis {
+        list.append(conf_int_to_dict(py, ci)?)?;
+    }
+    Ok(list)
+}
+
+/// Parse a HAC kernel name string into [`HacKernel`].
+pub(crate) fn parse_hac_kernel(name: &str) -> PyResult<HacKernel> {
+    match name.to_ascii_lowercase().as_str() {
+        "bartlett" | "newey_west" | "newey-west" => Ok(HacKernel::Bartlett),
+        "parzen" => Ok(HacKernel::Parzen),
+        "quadratic_spectral" | "quadratic-spectral" | "qs" => Ok(HacKernel::QuadraticSpectral),
+        other => Err(PyValueError::new_err(format!(
+            "invalid HAC kernel `{other}` (expected 'bartlett', 'parzen', or 'quadratic_spectral')"
+        ))),
+    }
 }
 
 /// Convert a [`HypothesisTest`] into a standardized Python dict.
@@ -136,5 +162,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     optim::register(py, m)?;
     stats::register(py, m)?;
     reg::register(py, m)?;
+    panel::register(py, m)?;
+    tsa::register(py, m)?;
     Ok(())
 }

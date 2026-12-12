@@ -22,6 +22,7 @@ lint:
 	$(UV) ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ tools/
 
 deny:
+	[ -f Cargo.lock ] || cargo generate-lockfile -q
 	cargo update --dry-run -q
 	cargo deny fetch db index
 	cargo deny check advisories bans sources licenses

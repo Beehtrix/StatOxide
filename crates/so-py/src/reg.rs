@@ -10,12 +10,11 @@
 use std::collections::BTreeSet;
 
 use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{ConfInt, HacKernel, MissingPolicy, VcovKind};
+use so_core::{HacKernel, MissingPolicy, VcovKind};
 use so_formula::Formula;
-use so_linalg::Mat;
 use so_optim::{CoordinateDescentConfig, IpmConfig, OptimConfig};
 use so_reg::{
     BinaryChoiceFit, ClusterSpec, DebiasedLasso, DebiasedLassoConfig, DiscreteConfig,
@@ -31,10 +30,12 @@ use so_reg::{
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_bool_vec, extract_usize_vec, mat_to_pyarray2,
-    vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+    Array1F64, Array2F64, extract_bool_vec, extract_cluster_ways, extract_design_2d,
+    extract_usize_vec, mat_to_pyarray2, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
 };
-use crate::{conf_int_to_dict, hypothesis_test_to_dict, so_err_to_py};
+use crate::{
+    conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py,
+};
 
 // ============================================================================
 // Parsing & marshaling helpers
@@ -47,17 +48,6 @@ fn parse_missing_policy(name: &str) -> PyResult<MissingPolicy> {
         "propagate" => Ok(MissingPolicy::Propagate),
         other => Err(PyValueError::new_err(format!(
             "invalid missing policy `{other}` (expected 'omit', 'raise', or 'propagate')"
-        ))),
-    }
-}
-
-fn parse_hac_kernel(name: &str) -> PyResult<HacKernel> {
-    match name.to_ascii_lowercase().as_str() {
-        "bartlett" | "newey_west" | "newey-west" => Ok(HacKernel::Bartlett),
-        "parzen" => Ok(HacKernel::Parzen),
-        "quadratic_spectral" | "quadratic-spectral" | "qs" => Ok(HacKernel::QuadraticSpectral),
-        other => Err(PyValueError::new_err(format!(
-            "invalid HAC kernel `{other}` (expected 'bartlett', 'parzen', or 'quadratic_spectral')"
         ))),
     }
 }
@@ -237,83 +227,6 @@ fn parse_wild_weight(name: &str) -> PyResult<WildBootstrapWeight> {
             "invalid wild bootstrap weight `{other}` (expected 'rademacher' or 'webb6')"
         ))),
     }
-}
-
-/// Extract 1-way or multi-way cluster identifiers from a 1D array, 2D array (columns = ways),
-/// or sequence of 1D arrays.
-fn extract_cluster_ways(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
-    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, i64>>() {
-        let view = arr2.as_array();
-        let shape = arr2.shape();
-        let (n, d) = (shape[0], shape[1]);
-        let mut ways = Vec::with_capacity(d);
-        for j in 0..d {
-            let mut col = Vec::with_capacity(n);
-            for i in 0..n {
-                let v = view[(i, j)];
-                col.push(usize::try_from(v).map_err(|_| {
-                    PyValueError::new_err(format!("cluster id must be non-negative, got {v}"))
-                })?);
-            }
-            ways.push(col);
-        }
-        return Ok(ways);
-    }
-    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
-        let view = arr2.as_array();
-        let shape = arr2.shape();
-        let (n, d) = (shape[0], shape[1]);
-        let mut ways = Vec::with_capacity(d);
-        for j in 0..d {
-            let mut col = Vec::with_capacity(n);
-            for i in 0..n {
-                let v = view[(i, j)];
-                col.push(usize::try_from(v).map_err(|_| {
-                    PyValueError::new_err(format!("cluster id must be non-negative, got {v}"))
-                })?);
-            }
-            ways.push(col);
-        }
-        return Ok(ways);
-    }
-    if let Ok(single) = extract_usize_vec(obj) {
-        return Ok(vec![single]);
-    }
-    let iter = obj.try_iter().map_err(|_| {
-        PyTypeError::new_err(
-            "clusters must be a 1D integer array, 2D integer array, or sequence of 1D integer arrays",
-        )
-    })?;
-    let mut ways = Vec::new();
-    for item in iter {
-        let elem = item?;
-        ways.push(extract_usize_vec(&elem)?);
-    }
-    if ways.is_empty() {
-        return Err(PyValueError::new_err(
-            "clusters sequence must contain at least one clustering dimension",
-        ));
-    }
-    Ok(ways)
-}
-
-/// Extract a 2D design matrix, also accepting a 1D array as an `(n, 1)` column matrix.
-fn extract_design_2d<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Array2F64<'py>> {
-    if let Ok(m) = Array2F64::extract(obj) {
-        return Ok(m);
-    }
-    let v = Array1F64::extract(obj)?;
-    let s = v.as_slice()?;
-    let mat = Mat::from_fn(s.len(), 1, |i, _| s[i]);
-    Ok(Array2F64::Owned(mat))
-}
-
-fn conf_ints_to_pylist<'py>(py: Python<'py>, cis: &[ConfInt]) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
-    for &ci in cis {
-        list.append(conf_int_to_dict(py, ci)?)?;
-    }
-    Ok(list)
 }
 
 fn lm_f_test_to_dict<'py>(py: Python<'py>, res: LmFTestResult) -> PyResult<Bound<'py, PyDict>> {

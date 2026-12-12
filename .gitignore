@@ -1,9 +1,11 @@
-# Rust build artifacts
+# Rust build artifacts & library lockfile
 /target
+/Cargo.lock
 **/*.rs.bk
 
-# Python environments & caches
+# Python environments, lockfile & caches
 py-statoxide/.venv
+py-statoxide/uv.lock
 **/__pycache__
 *.py[cod]
 .pytest_cache

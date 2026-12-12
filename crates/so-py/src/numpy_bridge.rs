@@ -7,7 +7,8 @@
 //! via `py.detach(...)` while pinned buffers stay alive in the calling frame.
 
 use numpy::{
-    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -362,4 +363,115 @@ pub(crate) fn vec_usize_to_pyarray1<'py>(
         })
         .collect::<PyResult<Vec<i64>>>()?;
     Ok(PyArray1::from_vec(py, converted))
+}
+
+/// Convert a slice of equal-shape `so_linalg::Mat<f64>` into a 3D C-contiguous NumPy array
+/// of shape `(len, nrows, ncols)`.
+pub(crate) fn vec_mat_to_pyarray3<'py>(
+    py: Python<'py>,
+    mats: &[Mat<f64>],
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let n = mats.len();
+    let (nrows, ncols) = mats.first().map_or((0, 0), |m| (m.nrows(), m.ncols()));
+    let mut flat = Vec::with_capacity(n * nrows * ncols);
+    for m in mats {
+        if m.nrows() != nrows || m.ncols() != ncols {
+            return Err(PyValueError::new_err(format!(
+                "inconsistent matrix shape in 3D stack: expected ({nrows}, {ncols}), got ({}, {})",
+                m.nrows(),
+                m.ncols()
+            )));
+        }
+        flat.extend(mat_to_row_major(m.as_ref()));
+    }
+    PyArray1::from_vec(py, flat).reshape([n, nrows, ncols])
+}
+
+/// Convert a rectangular `Vec<Vec<f64>>` into a 2D C-contiguous NumPy array of shape `(rows, cols)`.
+pub(crate) fn vec_vec_f64_to_pyarray2<'py>(
+    py: Python<'py>,
+    rows: &[Vec<f64>],
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let nrows = rows.len();
+    let ncols = rows.first().map_or(0, Vec::len);
+    let mut flat = Vec::with_capacity(nrows * ncols);
+    for r in rows {
+        if r.len() != ncols {
+            return Err(PyValueError::new_err(format!(
+                "ragged 2D output: expected row length {ncols}, got {}",
+                r.len()
+            )));
+        }
+        flat.extend_from_slice(r);
+    }
+    PyArray1::from_vec(py, flat).reshape([nrows, ncols])
+}
+
+/// Extract 1-way or multi-way non-negative integer group/cluster identifiers from a 1D array,
+/// 2D array (columns = ways), or sequence of 1D arrays.
+pub(crate) fn extract_cluster_ways(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, i64>>() {
+        let view = arr2.as_array();
+        let shape = arr2.shape();
+        let (n, d) = (shape[0], shape[1]);
+        let mut ways = Vec::with_capacity(d);
+        for j in 0..d {
+            let mut col = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = view[(i, j)];
+                col.push(usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!("group/cluster id must be non-negative, got {v}"))
+                })?);
+            }
+            ways.push(col);
+        }
+        return Ok(ways);
+    }
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
+        let view = arr2.as_array();
+        let shape = arr2.shape();
+        let (n, d) = (shape[0], shape[1]);
+        let mut ways = Vec::with_capacity(d);
+        for j in 0..d {
+            let mut col = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = view[(i, j)];
+                col.push(usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!("group/cluster id must be non-negative, got {v}"))
+                })?);
+            }
+            ways.push(col);
+        }
+        return Ok(ways);
+    }
+    if let Ok(single) = extract_usize_vec(obj) {
+        return Ok(vec![single]);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "expected a 1D integer array, 2D integer array, or sequence of 1D integer arrays",
+        )
+    })?;
+    let mut ways = Vec::new();
+    for item in iter {
+        let elem = item?;
+        ways.push(extract_usize_vec(&elem)?);
+    }
+    if ways.is_empty() {
+        return Err(PyValueError::new_err(
+            "group/cluster sequence must contain at least one dimension",
+        ));
+    }
+    Ok(ways)
+}
+
+/// Extract a 2D design matrix, also accepting a 1D array as an `(n, 1)` column matrix.
+pub(crate) fn extract_design_2d<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Array2F64<'py>> {
+    if let Ok(m) = Array2F64::extract(obj) {
+        return Ok(m);
+    }
+    let v = Array1F64::extract(obj)?;
+    let s = v.as_slice()?;
+    let mat = Mat::from_fn(s.len(), 1, |i, _| s[i]);
+    Ok(Array2F64::Owned(mat))
 }

@@ -19,7 +19,7 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 ## Specification Registry by Tier
 
 > [!NOTE]
-> All 7 **Tier 1 Kernel (`kernel/`)** specifications (**Wave 1**) and the first 2 **Tier 2 Modeling Domain (`domain/`)** specifications (`so-stats` and `so-reg`, **Wave 2**) are authored and implemented. The remaining **Tier 2 Modeling Domain (`domain/`)** crates (`so-panel`, `so-tsa`, and **Waves 3–5**) and standalone **Tier 3 Surface (`surface/`)** specifications remain planned; current surface exposure is specified inside each crate specification. Planned paths use inline code formatting until authored.
+> All 7 **Tier 1 Kernel (`kernel/`)** specifications (**Wave 1**) and the first 4 **Tier 2 Modeling Domain (`domain/`)** specifications (`so-stats` and `so-reg` in **Wave 2**; `so-panel` and `so-tsa` in **Wave 3**) are authored and implemented. The remaining **Tier 2 Modeling Domain (`domain/`)** crates (`so-survival`, `so-multivar`, `so-learners`, `so-causal`, and `so-bayes` in **Waves 4–5**) and standalone **Tier 3 Surface (`surface/`)** specifications remain planned; current surface exposure is specified inside each crate specification. Planned paths use inline code formatting until authored.
 
 ### Kernel (`kernel/`)
 
@@ -39,11 +39,11 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 | :--- | :--- | :---: | :--- |
 | `so-stats` | [domain/so-stats.md](domain/so-stats.md) | W2 | **Implemented (Wave 2)** |
 | `so-reg` | [domain/so-reg.md](domain/so-reg.md) | W2 | **Implemented (Wave 2)** |
-| `so-panel` | `domain/so-panel.md` | W2 | Planned |
-| `so-tsa` | `domain/so-tsa.md` | W2 | Planned |
-| `so-survival` | `domain/so-survival.md` | W3 | Planned |
-| `so-multivar` | `domain/so-multivar.md` | W3 | Planned |
-| `so-learners` | `domain/so-learners.md` | W3 | Planned |
+| `so-panel` | [domain/so-panel.md](domain/so-panel.md) | W3 | **Implemented (Wave 3)** |
+| `so-tsa` | [domain/so-tsa.md](domain/so-tsa.md) | W3 | **Implemented (Wave 3)** |
+| `so-survival` | `domain/so-survival.md` | W4 | Planned |
+| `so-multivar` | `domain/so-multivar.md` | W4 | Planned |
+| `so-learners` | `domain/so-learners.md` | W4 | Planned |
 | `so-causal` | `domain/so-causal.md` | W4 | Planned |
 | `so-bayes` | `domain/so-bayes.md` | W5 | Planned |
 

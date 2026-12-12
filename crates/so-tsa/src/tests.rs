@@ -827,6 +827,16 @@ fn garch_family_dcc_and_realized_volatility() {
             max_iter: 100,
         },
         GarchConfig {
+            mean: MeanSpec::Constant,
+            vol: VolSpec::Figarch {
+                p: 0,
+                d_trunc: 200,
+                q: 1,
+            },
+            dist: InnovationDist::Normal,
+            max_iter: 100,
+        },
+        GarchConfig {
             mean: MeanSpec::harx_daily(),
             vol: VolSpec::Ewma { lambda: 0.94 },
             dist: InnovationDist::Normal,

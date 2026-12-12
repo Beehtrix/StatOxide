@@ -17,7 +17,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PY_ROOT = REPO_ROOT / "py-statoxide"
 SO_PY_SRC = REPO_ROOT / "crates" / "so-py" / "src"
 
-EXPECTED_SUBMODULES = ("special", "dist", "linalg", "formula", "optim", "stats", "reg")
+EXPECTED_SUBMODULES = (
+    "special",
+    "dist",
+    "linalg",
+    "formula",
+    "optim",
+    "stats",
+    "reg",
+    "panel",
+    "tsa",
+)
 
 
 def _registered_pyclasses(path: Path) -> set[str]:
@@ -418,3 +428,68 @@ def test_stats_and_reg_submodules_smoke() -> None:
     qr = so.reg.fit_quantreg(X, y_lin, tau=0.5)
     assert qr["converged"]
     assert np.allclose(qr["coefficients"], [1.0, 2.0, -1.5], atol=0.35)
+
+
+def test_panel_and_tsa_submodules_smoke() -> None:
+    rng = np.random.default_rng(2026)
+
+    # Panel smoke: 2-way FE + formula + IV + RDD
+    n_ent, n_t = 25, 6
+    n = n_ent * n_t
+    ent = np.repeat(np.arange(n_ent), n_t)
+    tim = np.tile(np.arange(n_t), n_ent)
+    z = rng.normal(size=n)
+    u = rng.normal(0.0, 0.2, size=n)
+    x = 0.8 * z + 0.3 * u + rng.normal(0.0, 0.3, size=n)
+    y = 0.5 * ent + 0.3 * tim + 2.0 * x + u
+
+    fe = so.panel.fit_fe_ols(y, x[:, None], [ent, tim], vcov="clustered", clusters=ent)
+    assert abs(fe["coefficients"][0] - 2.0) < 0.25
+    assert "HDFE Panel OLS Results" in fe["summary"]
+
+    fe_f = so.panel.fit_fe_ols_formula(
+        "y ~ x | ent + tim",
+        {"y": y, "x": x, "ent": ent, "tim": tim},
+        vcov="clustered",
+        clusters="ent",
+    )
+    assert np.allclose(fe_f["coefficients"], fe["coefficients"], atol=1e-10)
+
+    iv = so.panel.fit_iv(y, x[:, None], z[:, None], fe_groups=[ent, tim], estimator="2sls")
+    assert abs(iv["coefficients"][0] - 2.0) < 0.25
+
+    r_var = np.linspace(-1.0, 1.0, 200)
+    y_rdd = 1.0 + 0.5 * r_var + 2.0 * (r_var >= 0.0) + rng.normal(0.0, 0.1, size=200)
+    rdd = so.panel.fit_rdd(y_rdd, r_var, cutoff=0.0)
+    assert abs(rdd["tau_conventional"] - 2.0) < 0.25
+
+    # TSA smoke: ACF, ADF, HP filter, ARIMA, VAR, GARCH, stationary bootstrap
+    t_len = 250
+    ar1 = np.zeros(t_len)
+    for t in range(1, t_len):
+        ar1[t] = 0.6 * ar1[t - 1] + 0.5 * rng.normal()
+    ac = so.tsa.acf(ar1, nlags=5)
+    assert abs(ac["values"][0] - 1.0) < 1e-12
+    assert so.tsa.adf_test(ar1, trend="c", lags=1)["statistic"] < -2.5
+    assert so.tsa.hp_filter(ar1, lam=1600.0)["trend"].shape == (t_len,)
+
+    arima = so.tsa.fit_arima(ar1, order=(1, 0, 0), forecast_steps=4)
+    assert abs(arima["ar_coefs"][0] - 0.6) < 0.25
+    assert arima["forecast"]["mean"].shape == (4,)
+
+    y_var = np.zeros((t_len, 2))
+    for t in range(1, t_len):
+        y_var[t, 0] = 0.5 * y_var[t - 1, 0] + 0.3 * rng.normal()
+        y_var[t, 1] = 0.3 * y_var[t - 1, 0] + 0.4 * y_var[t - 1, 1] + 0.3 * rng.normal()
+    vfit = so.tsa.fit_var(y_var, lags=1, irf_steps=4, fevd_steps=4, granger_pairs=[([1], [0])])
+    assert vfit["is_stable"]
+    assert vfit["oirf"]["responses"].shape == (5, 2, 2)
+    assert vfit["fevd"].shape == (4, 2, 2)
+    assert len(vfit["granger"]) == 1
+
+    garch = so.tsa.fit_garch(ar1, vol="garch", p=1, q=1, dist="normal", forecast_steps=5)
+    assert np.isfinite(garch["log_likelihood"])
+    assert garch["forecast"]["variance"].shape == (5,)
+
+    sb = so.tsa.stationary_bootstrap_mean_ci(ar1, avg_block_len=5.0, n_boot=200, seed=42)
+    assert sb["lower"] < sb["estimate"] < sb["upper"]

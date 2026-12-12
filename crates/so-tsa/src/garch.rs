@@ -1008,7 +1008,7 @@ fn init_scaled_garch_params(
             x0.push(0.4); // d
             bounds.push((Some(0.01), Some(0.99)));
             if q == 1 {
-                x0.push(0.45);
+                x0.push(if p == 1 { 0.45 } else { 0.25 });
                 bounds.push((Some(0.0), Some(0.98)));
             }
         }

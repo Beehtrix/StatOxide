@@ -15,9 +15,9 @@
 ---
 
 > [!NOTE]
-> **Wave 1 Kernel & Wave 2 Core Statistics/Regression (`0.3.0-alpha.1`):** StatOxide is undergoing a first-principles architectural reboot with a permanent zero-legacy policy. Legacy `v0.2` is preserved on git tag `archive/v0.2-final`.
+> **Wave 1 Kernel, Wave 2 Stats/Regression & Wave 3 Panel/Time-Series (`0.3.0-alpha.1`):** StatOxide is undergoing a first-principles architectural reboot with a permanent zero-legacy policy. Legacy `v0.2` is preserved on git tag `archive/v0.2-final`.
 >
-> **`0.3.0-alpha.1`** ships the complete **Tier 1 Kernel** (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`), the first two **Tier 2 Modeling Domains** in **Wave 2** (`so-stats`, `so-reg`), the **`statoxide`** pure-Rust umbrella facade, and **`so-py`** zero-copy NumPy & Arrow PyCapsule Python bindings validated against live SciPy, statsmodels, and R oracles. Remaining **Wave 2** econometrics/time-series crates (`so-panel`, `so-tsa`) and **Waves 3–5** domains roll out vertically (see the [Capability Matrix](#capability-matrix--roadmap) below).
+> **`0.3.0-alpha.1`** ships the complete **Tier 1 Kernel** (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`), four **Tier 2 Modeling Domains** across **Wave 2** (`so-stats`, `so-reg`) and **Wave 3** (`so-panel`, `so-tsa`), the **`statoxide`** pure-Rust umbrella facade, and **`so-py`** zero-copy NumPy & Arrow PyCapsule Python bindings validated against live SciPy, statsmodels (`statsmodels.tsa`), `linearmodels`, `arch`, scikit-learn, and R oracles. Remaining **Waves 4–5** domains (`so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes`) roll out vertically (see the [Capability Matrix](#capability-matrix--roadmap) below).
 
 ---
 
@@ -78,11 +78,11 @@ StatOxide ships in **vertical closed-loop waves (W0 → W5)**: each wave deliver
 | :--- | :--- | :--- | :---: | :--- |
 | `so-stats` | Descriptive/robust stats (Hyndman–Fan R1–R9 quantiles, $S_n$/$Q_n$, Huber), correlation/dCor/HSIC, parametric/normality/GoF/ANOVA & Tukey/Games–Howell, exact nonparametric/contingency tests, 9 multiple-testing + Romano–Wolf, FFT-KDE (Sheather–Jones), deterministic BCa bootstrap/permutation, A/B testing (CUPED/Lin CUPAC, ratio Delta, mSPRT, Lan–DeMets), Conformal Prediction (Split/CQR/Jackknife+/APS) | `scipy.stats`, `statsmodels`, R `stats`, NIST StRD | W2 | **Shipped (Wave 2)** |
 | `so-reg` | `ColPivQR` OLS/WLS/GLS/GLSAR/RLS/Rolling/Recursive LS, unified HC0–HC4/HAC/CGM multi-way cluster/CR2/Wild Cluster Bootstrap SEs, diagnostics, GLM (9 families, AME/MEM) & GEE (QIC), Discrete/Count/Tobit/Heckman MLE, RLM/MM & IPM QuantReg, `lme4`-profiled MixedLM & AGQ GLMM, Ridge GCV/ElasticNet CV/Debiased Lasso, LOWESS/KernelReg/Reinsch $O(n)$ Splines/P-Spline GAM | `statsmodels`, NIST StRD, R `stats`/`sandwich`/`lmtest`/`MASS`/`lme4`/`mgcv`, `scikit-learn` | W2 | **Shipped (Wave 2)** |
-| `so-panel` | HDFE (`fixest`-grade), FE/RE/FD, 2SLS/LIML/GMM/CUE, Fama-MacBeth, SUR, Staggered DiD (CS/SA/BJS), Synthetic Control/SDID, Sharp/Fuzzy RDD, Event Study | `linearmodels`, R `fixest`/`did`/`rdrobust`, Stata | W2 | Planned (Wave 2) |
-| `so-tsa` | ARIMA/SARIMAX/Auto-ARIMA, Kalman State-Space, ETS/UCM/DFM/Markov-Switching, VAR/SVAR/VECM/Johansen/Local Projections, STL/MSTL/HP, Unit Root, GARCH family/MIDAS/DCC, Realized Vol, MCS | `statsmodels.tsa`, `arch`, R `rugarch` | W2 | Planned (Wave 2) |
-| `so-survival` | Kaplan-Meier, Nelson-Aalen, Log-Rank, Cox PH (ties/strata/time-varying/penalized), Parametric AFT, Fine-Gray competing risks | `lifelines`, R `survival`, Stata | W3 | Planned (Wave 3) |
-| `so-multivar` | PCA/PPCA/SparsePCA, EFA/CFA, CCA, SEM, GMM/EM, MANOVA, Elliptical/Archimedean/Vine Copulas, EVT (GEV/GPD/POT) | `scipy`, R `lavaan`/`MASS` | W3 | Planned (Wave 3) |
-| `so-learners` | Pure-Rust zero-FFI Penalized/CV, Splines, CART, Honest RF, GRF Causal/Quantile/IV Forests, Histogram GBDT + `NuisanceLearner` trait | R `grf`, `glmnet` | W3 | Planned (Wave 3) |
+| `so-panel` | Multi-way weighted HDFE Panel OLS/WLS (`fixest` formulas & nested-FE cluster DOF), Random Effects (Swamy–Arora/Wallace–Hussain/Nerlove), FD/Between/Pooled OLS, Hausman & Pesaran CD, Dynamic Panel GMM (Arellano–Bond/Blundell–Bond + Windmeijer SEs), IV (2SLS/LIML/Fuller/GMM/CUE + CD/KP $rk$/1D AR CI), SUR/3SLS, Fama–MacBeth (HAC/Shanken/GRS), Staggered DiD (CS/SA/BJS + HonestDiD LP), SCM/SDID/Ridge-ASCM, Sharp/Fuzzy CCT RDD & CJM density test | `linearmodels`, R `fixest`/`did`/`rdrobust`/`plm`/`systemfit`, Stata | W3 | **Shipped (Wave 3)** |
+| `so-tsa` | FFT ACF/CCF & Levinson–Durbin PACF, ADF (MacKinnon response surfaces)/KPSS/PP/DF-GLS/Zivot–Andrews/VR/Engle–Granger, Classical/STL/MSTL, $O(n)$ HP/BK/CF/Hamilton & Welch PSD, Durbin–Koopman Kalman filter/smoother/simulation smoother (`NaN`-native), UC/EM DFM, Harvey–Gardner ARIMA/SARIMAX, Auto-ARIMA/ETS/Theta, VAR/SVAR (Blanchard–Quah)/Johansen VECM/Local Projections, Hamilton–Kim Markov Switching, GARCH family (QML SEs)/DCC-GARCH/RV/BV/BNS/RK, Block/Stationary Bootstraps, Hansen SPA & MCS | `statsmodels.tsa`, `arch`, `scipy.signal`, R `forecast`/`vars`/`urca`/`tseries`/`rugarch` | W3 | **Shipped (Wave 3)** |
+| `so-survival` | Kaplan-Meier, Nelson-Aalen, Log-Rank, Cox PH (ties/strata/time-varying/penalized), Parametric AFT, Fine-Gray competing risks | `lifelines`, R `survival`, Stata | W4 | Planned (Wave 4) |
+| `so-multivar` | PCA/PPCA/SparsePCA, EFA/CFA, CCA, SEM, GMM/EM, MANOVA, Elliptical/Archimedean/Vine Copulas, EVT (GEV/GPD/POT) | `scipy`, R `lavaan`/`MASS` | W4 | Planned (Wave 4) |
+| `so-learners` | Pure-Rust zero-FFI Penalized/CV, Splines, CART, Honest RF, GRF Causal/Quantile/IV Forests, Histogram GBDT + `NuisanceLearner` trait | R `grf`, `glmnet` | W4 | Planned (Wave 4) |
 | `so-causal` | SCM/DAG (`do`-calculus ID, refuters, E-value, Cinelli-Hazlett), Matching/IPW/AIPW/TMLE, DoubleML (PLR/PLIV/IRM/IIVM/DiD/SSM), CATE (DML/DR/OrthoForest/Meta), PolicyTree, BLP/GATES | `dowhy`, `doubleml`, `econml`, R `grf` | W4 | Planned (Wave 4) |
 | `so-bayes` | Pure-Rust PPL DSL, Bijectors, Rayon-parallel NUTS/HMC/Slice/MH/SMC, Mean-Field & Full-Rank ADVI, Pathfinder, Laplace, Rank-$\hat{R}$, Bulk/Tail ESS, PSIS-LOO, WAIC, PPC | `pymc`, `arviz` | W5 | Planned (Wave 5) |
 
@@ -90,14 +90,14 @@ StatOxide ships in **vertical closed-loop waves (W0 → W5)**: each wave deliver
 
 | Crate | Scope | Target Wave | Current Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo feature flags exposing all 7 Wave 1 kernel crates plus Wave 2 `so-stats` and `so-reg` | W1–W5 | **Active (Wave 1 + Wave 2)** |
-| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing Wave 1 kernel and Wave 2 stats/regression bindings with zero-copy NumPy + Arrow PyCapsule interop | W1–W5 | **Active (Wave 1 + Wave 2)** |
+| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo feature flags exposing all 7 Wave 1 kernel crates, Wave 2 (`so-stats`, `so-reg`), and Wave 3 (`so-panel`, `so-tsa`) domain crates | W1–W5 | **Active (Waves 1–3)** |
+| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing Wave 1 kernel, Wave 2 stats/regression, and Wave 3 panel/time-series bindings with zero-copy NumPy + Arrow PyCapsule interop | W1–W5 | **Active (Waves 1–3)** |
 
 ---
 
 ## Quickstart (Build & Verification Setup)
 
-> **`0.3.0-alpha.1`** ships the complete 7-crate Rust numerical/statistical kernel (**Wave 1**) and core statistics & regression domains (`so-stats`, `so-reg`, **Wave 2**) alongside the `statoxide` Rust umbrella crate, `so-py` zero-copy NumPy & Arrow PyCapsule Python bindings, and live SciPy/statsmodels/R oracle verification. Remaining econometrics/time-series domains (`so-panel`, `so-tsa`) and **Waves 3–5** domains are planned next.
+> **`0.3.0-alpha.1`** ships the complete 7-crate Rust numerical/statistical kernel (**Wave 1**), core statistics & regression domains (`so-stats`, `so-reg`, **Wave 2**), and panel econometrics & time-series domains (`so-panel`, `so-tsa`, **Wave 3**) alongside the `statoxide` Rust umbrella crate, `so-py` zero-copy NumPy & Arrow PyCapsule Python bindings, and live SciPy/statsmodels/`linearmodels`/`arch`/R oracle verification. Remaining **Waves 4–5** domains (`so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes`) are planned next.
 
 ### Prerequisites
 

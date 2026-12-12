@@ -1,8 +1,9 @@
 //! Pure-Rust umbrella facade for the StatOxide statistical computing workspace.
 //!
 //! Re-exports the Wave 1 mathematical & statistical kernel crates (`core`, `special`,
-//! `linalg`, `autodiff`, `optim`, `dist`, `formula`) and Wave 2 core modeling domain
-//! crates (`stats`, `reg`) under feature-gated modules along with a curated [`prelude`]
+//! `linalg`, `autodiff`, `optim`, `dist`, `formula`), Wave 2 core modeling domain
+//! crates (`stats`, `reg`), and Wave 3 econometrics & time series domain crates
+//! (`panel`, `tsa`) under feature-gated modules along with a curated [`prelude`]
 //! of high-frequency traits, models, and tests.
 
 #![forbid(unsafe_code)]
@@ -46,6 +47,12 @@ pub use so_stats as stats;
 
 #[cfg(feature = "reg")]
 pub use so_reg as reg;
+
+#[cfg(feature = "panel")]
+pub use so_panel as panel;
+
+#[cfg(feature = "tsa")]
+pub use so_tsa as tsa;
 
 /// Curated prelude re-exporting high-frequency StatOxide kernel and domain types.
 pub mod prelude {
@@ -106,6 +113,50 @@ pub mod prelude {
         TobitModel, VcovRequest, WildBootstrapConfig, WlsModel, WorkingCorrelation,
         ZeroInflatedKind, ZeroInflatedModel, compute_cr2_vcov, compute_sandwich_vcov, lowess,
         theil_sen_1d, wild_cluster_bootstrap,
+    };
+
+    #[cfg(feature = "panel")]
+    pub use so_panel::{
+        AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
+        BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig,
+        CallawaySantAnnaFit, ControlGroup, DidAggEntry, DidAggregation, DidAggregationResult,
+        DidEstMethod, DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod,
+        EquationFit, EventStudy, EventStudyConfig, EventStudyFit, EventTimeEstimate, FamaMacBeth,
+        FamaMacBethConfig, FamaMacBethFit, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel,
+        FirstDifferenceModel, HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig,
+        IvDiagnostics, IvEstimator, IvFit, IvModel, PanelLinearConfig, PanelLinearFit,
+        PanelVcovSpec, PooledOlsModel, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel,
+        RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig,
+        SdidFit, SdidSeMethod, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit,
+        SurModel, SynthConfig, SynthFit, SyntheticControl, SyntheticDid, SystemEquation,
+        ThreeSlsFit, ThreeSlsModel, hausman_test, pesaran_cd_test, rdd_density_test,
+    };
+
+    #[cfg(feature = "tsa")]
+    pub use so_tsa::{
+        AcfResult, AdfResult, AdfTrend, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel,
+        ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BnsJumpTestResult,
+        CriticalValues, DccConfig, DccGarch, DccGarchFit, DecomposeKind, DecomposeResult,
+        DfGlsResult, DfGlsTrend, DfmConfig, DfmFit, DynamicFactorModel, EngleGrangerResult,
+        EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastResult,
+        GarchConfig, GarchFit, GarchForecast, GarchModel, GrangerResult, HamiltonFilterResult,
+        InnovationDist, IrfBootstrapConfig, IrfResult, JohansenDetOrder, JohansenResult,
+        KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues, KpssResult, KpssTrend,
+        LagSelection, LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig,
+        MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec,
+        MstlConfig, MstlResult, PhillipsPerronResult, SeasonalOrder, SpaConfig, SpaResult,
+        SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit,
+        SvarIdent, SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult,
+        UcConfig, UcFit, UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarLagScore,
+        VarModel, VarOrderSelection, VarTrend, VarianceRatioResult, VecmFit, VecmModel,
+        VolForecastMethod, VolSpec, ZaBreak, ZivotAndrewsResult, acf, adf_test, arch_lm_test,
+        bipower_variation, bk_filter, bns_jump_test, box_pierce_test, ccf, cf_filter,
+        circular_block_bootstrap, classical_decompose, df_gls_test, engle_granger_test,
+        hamilton_filter, hp_filter, johansen_test, kalman_filter, kalman_smoother, kpss_test,
+        ljung_box_test, model_confidence_set, moving_block_bootstrap, mstl_decompose, pacf,
+        periodogram, phillips_perron_test, realized_kernel, realized_variance, select_var_order,
+        simulation_smoother, spa_test, stationary_bootstrap, stl_decompose, variance_ratio_test,
+        welch_psd, zivot_andrews_test,
     };
 }
 
@@ -483,5 +534,139 @@ mod tests {
         )
         .expect("en cv");
         assert!(en.lambda_min >= 0.0);
+    }
+
+    #[cfg(all(feature = "panel", feature = "linalg"))]
+    #[test]
+    fn end_to_end_panel_umbrella_fe_iv_did_and_rdd() {
+        use crate::prelude::*;
+
+        let mut rng = SoRng::seed(31415);
+        let n_entities = 20usize;
+        let n_periods = 6usize;
+        let n = n_entities * n_periods;
+        let mut entity = Vec::with_capacity(n);
+        let mut time = Vec::with_capacity(n);
+        let mut x = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+
+        for i in 0..n_entities {
+            let alpha_i = (i as f64) * 0.4;
+            for t in 0..n_periods {
+                let gamma_t = (t as f64) * 0.25;
+                let zi = rng.standard_normal();
+                let u = 0.2 * rng.standard_normal();
+                let xi = 0.8 * zi + 0.3 * u + 0.4 * rng.standard_normal();
+                let yi = alpha_i + gamma_t + 2.5 * xi + u;
+                entity.push(i);
+                time.push(t);
+                x.push(xi);
+                z.push(zi);
+                y.push(yi);
+            }
+        }
+
+        // 1. Two-way FE OLS with entity-clustered SEs
+        let x_mat = Mat::from_fn(n, 1, |i, _| x[i]);
+        let fe_cfg = FeOlsConfig {
+            vcov: PanelVcovSpec::OneWayCluster {
+                clusters: entity.clone(),
+                small_sample_correction: true,
+            },
+            ..FeOlsConfig::default()
+        };
+        let fe_fit =
+            FeOlsModel::fit(&y, x_mat.as_ref(), &[&entity, &time], &fe_cfg).expect("fe fit");
+        assert!((fe_fit.coefficients[0] - 2.5).abs() < 0.25);
+        assert!(!fe_fit.summary().to_markdown().is_empty());
+
+        // 2. Two-way FE 2SLS IV
+        let z_mat = Mat::from_fn(n, 1, |i, _| z[i]);
+        let iv_cfg = IvConfig {
+            estimator: IvEstimator::TwoSls,
+            fe_groups: Some(vec![entity.clone(), time.clone()]),
+            ..IvConfig::default()
+        };
+        let iv_fit =
+            IvModel::fit(&y, None, x_mat.as_ref(), z_mat.as_ref(), &iv_cfg).expect("iv fit");
+        assert!((iv_fit.coefficients[0] - 2.5).abs() < 0.25);
+        assert!(iv_fit.diagnostics.first_stage_f[0] > 20.0);
+
+        // 3. Sharp RDD
+        let n_rdd = 240usize;
+        let r_var: Vec<f64> = (0..n_rdd)
+            .map(|i| -1.0 + 2.0 * (i as f64 + 0.5) / (n_rdd as f64))
+            .collect();
+        let y_rdd: Vec<f64> = r_var
+            .iter()
+            .map(|&r| {
+                1.0 + 0.8 * r + if r >= 0.0 { 2.0 } else { 0.0 } + 0.1 * rng.standard_normal()
+            })
+            .collect();
+        let rdd = RddModel::fit(&y_rdd, &r_var, None, 0.0, &RddConfig::default()).expect("rdd");
+        assert!((rdd.tau_conventional - 2.0).abs() < 0.25);
+        assert!(rdd.se_robust > 0.0);
+    }
+
+    #[cfg(all(feature = "tsa", feature = "linalg"))]
+    #[test]
+    fn end_to_end_tsa_umbrella_arima_var_garch_and_decomp() {
+        use crate::prelude::*;
+
+        let mut rng = SoRng::seed(27182);
+        let t_len = 240usize;
+        let mut ar1 = vec![0.0_f64; t_len];
+        for t in 1..t_len {
+            ar1[t] = 0.65 * ar1[t - 1] + 0.5 * rng.standard_normal();
+        }
+
+        // 1. ACF, ADF & HP filter
+        let ac = acf(&ar1, 5, false).expect("acf");
+        assert!((ac.values[0] - 1.0).abs() < 1e-12);
+        let adf = adf_test(&ar1, AdfTrend::Const, LagSelection::Fixed(1)).expect("adf");
+        assert!(adf.statistic < -2.5);
+        let hp = hp_filter(&ar1, 1600.0).expect("hp");
+        assert_eq!(hp.trend.len(), t_len);
+
+        // 2. ARIMA(1,0,0) Kalman MLE + forecast
+        let arima = ArimaModel::fit(
+            &ar1,
+            ArimaOrder::new(1, 0, 0),
+            SeasonalOrder::none(),
+            None,
+            &ArimaConfig::default(),
+        )
+        .expect("arima");
+        assert!((arima.ar_coefs[0] - 0.65).abs() < 0.2);
+        let fc = arima.forecast(5, None, 0.05).expect("arima forecast");
+        assert_eq!(fc.mean.len(), 5);
+
+        // 3. Bivariate VAR(1) + OIRF
+        let mut y_var = Mat::<f64>::zeros(t_len, 2);
+        for t in 1..t_len {
+            y_var[(t, 0)] = 0.5 * y_var[(t - 1, 0)] + 0.3 * rng.standard_normal();
+            y_var[(t, 1)] =
+                0.35 * y_var[(t - 1, 0)] + 0.4 * y_var[(t - 1, 1)] + 0.3 * rng.standard_normal();
+        }
+        let vfit = VarModel::fit(y_var.as_ref(), 1, VarTrend::Const).expect("var");
+        assert!(vfit.is_stable);
+        let oirf = vfit.oirf(4, None).expect("oirf");
+        assert_eq!(oirf.responses.len(), 5);
+
+        // 4. GARCH(1,1)-Normal + analytic forecast
+        let mut h = 0.05_f64;
+        let mut ret = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let eps = h.sqrt() * rng.standard_normal();
+            ret.push(eps);
+            h = 0.02 + 0.10 * eps * eps + 0.80 * h;
+        }
+        let gfit = GarchModel::fit(&ret, &GarchConfig::default()).expect("garch");
+        assert!(gfit.log_likelihood.is_finite());
+        let gfc = gfit
+            .forecast(5, VolForecastMethod::Analytic)
+            .expect("garch fc");
+        assert_eq!(gfc.variance.len(), 5);
     }
 }

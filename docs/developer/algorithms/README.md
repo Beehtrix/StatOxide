@@ -19,7 +19,7 @@ Every design note follows five core sections:
 ## Algorithm Design Note Registry
 
 > [!NOTE]
-> All 6 **Tier 1 Kernel (`kernel/`)** algorithm design notes (**Wave 1**) and the first 2 **Tier 2 Modeling Domain (`domain/`)** algorithm design notes (`so-stats` and `so-reg`, **Wave 2**) are authored and implemented. The remaining **Tier 2 Modeling Domain (`domain/`)** notes (remaining Wave 2 and **Waves 3–5**) remain planned; planned paths use inline code formatting until authored.
+> All 6 **Tier 1 Kernel (`kernel/`)** algorithm design notes (**Wave 1**) and the first 4 **Tier 2 Modeling Domain (`domain/`)** algorithm design notes (`so-stats` and `so-reg` in **Wave 2**; `so-panel` and `so-tsa` in **Wave 3**) are authored and implemented. The remaining **Tier 2 Modeling Domain (`domain/`)** notes (**Waves 4–5**) remain planned; planned paths use inline code formatting until authored.
 
 ### Kernel (`kernel/`) — Implemented (Wave 1)
 
@@ -32,17 +32,16 @@ Every design note follows five core sections:
 | Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts & QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Implemented (Wave 1)** |
 | Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors & Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Implemented (Wave 1)** |
 
-### Modeling Domains (`domain/`) — Wave 2 Active, Waves 3–5 Planned
+### Modeling Domains (`domain/`) — Waves 2–3 Implemented, Waves 4–5 Planned
 
 | Topic | Crates | Design Note | Target Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
 | Statistical Tests, FFT-KDE, Deterministic Resampling, Online A/B Experimentation & Conformal Prediction | `so-stats` | [domain/stats-and-experiments.md](domain/stats-and-experiments.md) | W2 | **Implemented (Wave 2)** |
 | Regression, Unified Sandwich/Cluster/CR2 & Wild Bootstrap Inference, Mixed-Effects, Debiased Lasso & Smoothing Splines/GAM | `so-reg` | [domain/regression-and-inference.md](domain/regression-and-inference.md) | W2 | **Implemented (Wave 2)** |
-| Panel IV/GMM/CUE, PPMLHDFE & Clustered Inference | `so-panel` | `domain/panel-iv-gmm-and-ppmlhdfe.md` | W2 | Planned |
-| Modern Quasi-Experiments: Staggered DiD (CS/SA/BJS), SDID & MSE-Optimal RDD | `so-panel` | `domain/quasi-experiments-did-sdid-rdd.md` | W2 | Planned |
-| Diffuse Kalman Filtering/Smoothing, State-Space MLE, VAR/SVAR & GARCH/MIDAS/DCC | `so-tsa` | `domain/state-space-and-volatility.md` | W2 | Planned |
-| Cox PH Partial Likelihood (Efron/Breslow), Fine-Gray, SEM & Vine Copulas/EVT | `so-survival`, `so-multivar` | `domain/survival-sem-copulas-evt.md` | W3 | Planned |
-| Honest Trees, GRF Orthogonal Splitting & Pure-Rust Histogram GBDT | `so-learners` | `domain/grf-and-histogram-gbdt.md` | W3 | Planned |
+| Panel HDFE/RE/Dynamic GMM, IV (2SLS/LIML/GMM/CUE), SUR/3SLS/Fama–MacBeth, Staggered DiD (CS/SA/BJS)/HonestDiD, SCM/SDID/ASCM & CCT RDD/CJM Density | `so-panel` | [domain/panel-and-quasi-experiments.md](domain/panel-and-quasi-experiments.md) | W3 | **Implemented (Wave 3)** |
+| Unit-Root/Cointegration Tests, STL/HP/Spectral, Durbin–Koopman State-Space, SARIMAX/ETS, VAR/SVAR/Johansen VECM/LP, Markov Switching, GARCH/DCC/RV & SPA/MCS | `so-tsa` | [domain/tsa-statespace-and-garch.md](domain/tsa-statespace-and-garch.md) | W3 | **Implemented (Wave 3)** |
+| Cox PH Partial Likelihood (Efron/Breslow), Fine-Gray, SEM & Vine Copulas/EVT | `so-survival`, `so-multivar` | `domain/survival-sem-copulas-evt.md` | W4 | Planned |
+| Honest Trees, GRF Orthogonal Splitting & Pure-Rust Histogram GBDT | `so-learners` | `domain/grf-and-histogram-gbdt.md` | W4 | Planned |
 | `do`-Calculus Identification, Cross-Fitted DML, TMLE & Orthogonal CATE/PolicyTree | `so-causal` | `domain/causal-id-dml-and-cate.md` | W4 | Planned |
 | NUTS Dual-Averaging/Mass-Matrix Adaptation, ADVI/Pathfinder & PSIS-LOO | `so-bayes` | `domain/nuts-vi-and-psis-loo.md` | W5 | Planned |
 
