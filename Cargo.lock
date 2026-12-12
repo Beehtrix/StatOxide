@@ -1129,6 +1129,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "so-autodiff"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "so-core",
+ "so-linalg",
+ "so-special",
+]
+
+[[package]]
 name = "so-core"
 version = "0.3.0-alpha.1"
 dependencies = [
@@ -1141,11 +1150,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "so-formula"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "indexmap",
+ "serde",
+ "so-core",
+ "so-linalg",
+]
+
+[[package]]
 name = "so-linalg"
 version = "0.3.0-alpha.1"
 dependencies = [
  "faer",
  "so-core",
+]
+
+[[package]]
+name = "so-optim"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "so-core",
+ "so-linalg",
 ]
 
 [[package]]

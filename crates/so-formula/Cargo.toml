@@ -1,0 +1,17 @@
+[package]
+name = "so-formula"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles Wilkinson-Rogers formula compiler, categorical contrasts, spline bases, and stateful design matrix materializer for StatOxide."
+
+[dependencies]
+indexmap.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-linalg.workspace = true
+
+[lints]
+workspace = true

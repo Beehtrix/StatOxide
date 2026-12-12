@@ -4,6 +4,9 @@ members = [
     "crates/so-core",
     "crates/so-special",
     "crates/so-linalg",
+    "crates/so-autodiff",
+    "crates/so-optim",
+    "crates/so-formula",
     "crates/statoxide",
     "crates/so-py",
 ]
@@ -18,6 +21,8 @@ repository = "https://github.com/EthanNOV56/so-dev"
 [workspace.dependencies]
 # Internal workspace crates
 so-core = { path = "crates/so-core", version = "0.3.0-alpha.1" }
+so-special = { path = "crates/so-special", version = "0.3.0-alpha.1" }
+so-linalg = { path = "crates/so-linalg", version = "0.3.0-alpha.1" }
 
 # Core / error / serialization / collections / RNG
 thiserror = "2.0"

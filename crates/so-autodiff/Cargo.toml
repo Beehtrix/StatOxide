@@ -1,0 +1,16 @@
+[package]
+name = "so-autodiff"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles forward-mode dual/hyper-dual numbers and compiled static reverse-mode autodiff graph for StatOxide."
+
+[dependencies]
+so-core.workspace = true
+so-special.workspace = true
+so-linalg.workspace = true
+
+[lints]
+workspace = true

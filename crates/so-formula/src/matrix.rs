@@ -1,0 +1,2261 @@
+//! Design matrix materialization, orthogonal polynomial bases, and stateful [`FormulaEncoding`]
+//! for identically aligned out-of-sample prediction.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
+use so_core::{
+    ColumnView, MissingPolicy, SoError, SoResult, TableView, validate_finite_slice,
+    validate_non_empty,
+};
+use so_linalg::{Col, Mat};
+
+use crate::ast::{
+    ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, Formula, FormulaExpr, Term, UnaryArithOp,
+};
+use crate::contrasts::{ContrastKind, contrast_column_names, contrast_table_row_major};
+use crate::parser::expand_formula_expr;
+use crate::splines::{BSplineBasis, NaturalSplineBasis};
+
+/// Fitted state for `poly(x, degree, raw=...)` enabling leakage-free out-of-sample evaluation.
+///
+/// For `raw == false`, stores the three-term Lanczos/Forsythe recurrence parameters
+/// `(mean, alpha, norm2)` matching R's `stats::poly` and `predict.poly`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolyState {
+    /// Polynomial degree ($\ge 1$).
+    pub degree: usize,
+    /// If `true`, evaluates raw powers `[x, x^2, ..., x^degree]`.
+    pub raw: bool,
+    /// Training sample mean subtracted prior to orthogonalization (`0.0` when `raw == true`).
+    pub mean: f64,
+    /// Three-term recurrence shift coefficients $\alpha_0, \dots, \alpha_{d-1}$.
+    pub alpha: Vec<f64>,
+    /// Squared $\ell_2$ norms $\|Z_0\|_2^2, \dots, \|Z_d\|_2^2$ on the training sample.
+    pub norm2: Vec<f64>,
+}
+
+impl PolyState {
+    /// Fit a polynomial basis of order `degree` on finite training values `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`], [`SoError::InsufficientObservations`],
+    /// [`SoError::NonFiniteInput`], or [`SoError::SingularMatrix`] if `x` has fewer
+    /// than `degree + 1` distinct values.
+    pub fn fit(x: &[f64], degree: usize, raw: bool) -> SoResult<Self> {
+        if degree == 0 {
+            return Err(SoError::InvalidInput(
+                "polynomial degree must be at least 1".to_owned(),
+            ));
+        }
+        validate_non_empty("PolyState::fit", x)?;
+        validate_finite_slice("PolyState::fit", x)?;
+
+        if raw {
+            return Ok(Self {
+                degree,
+                raw: true,
+                mean: 0.0,
+                alpha: Vec::new(),
+                norm2: Vec::new(),
+            });
+        }
+
+        let n = x.len();
+        if n <= degree {
+            return Err(SoError::InsufficientObservations {
+                context: format!("orthogonal poly(..., {degree})"),
+                required: degree + 1,
+                actual: n,
+            });
+        }
+
+        let mean = welford_mean(x);
+        let xc: Vec<f64> = x.iter().map(|&v| v - mean).collect();
+
+        let mut alpha = Vec::with_capacity(degree);
+        let mut norm2 = Vec::with_capacity(degree + 1);
+        norm2.push(n as f64);
+
+        let mut z_prev = vec![0.0_f64; n];
+        let mut z_curr = vec![1.0_f64; n];
+
+        for k in 0..degree {
+            let num: f64 = xc
+                .iter()
+                .zip(z_curr.iter())
+                .map(|(&xi, &zi)| xi * zi * zi)
+                .sum();
+            let ak = num / norm2[k];
+            alpha.push(ak);
+
+            let mut z_next = vec![0.0_f64; n];
+            if k == 0 {
+                for ((zn, &xi), &zc) in z_next.iter_mut().zip(xc.iter()).zip(z_curr.iter()) {
+                    *zn = (xi - ak) * zc;
+                }
+            } else {
+                let ratio = norm2[k] / norm2[k - 1];
+                for (((zn, &xi), &zc), &zp) in z_next
+                    .iter_mut()
+                    .zip(xc.iter())
+                    .zip(z_curr.iter())
+                    .zip(z_prev.iter())
+                {
+                    *zn = (xi - ak) * zc - ratio * zp;
+                }
+            }
+
+            let n2: f64 = z_next.iter().map(|&v| v * v).sum();
+            let scale_guard = 1e-24 * norm2[k].max(1.0);
+            if !n2.is_finite() || n2 <= scale_guard {
+                return Err(SoError::SingularMatrix(format!(
+                    "orthogonal poly(..., {degree}) became degenerate at degree {} (need at least {} distinct values)",
+                    k + 1,
+                    degree + 1
+                )));
+            }
+            norm2.push(n2);
+            z_prev = z_curr;
+            z_curr = z_next;
+        }
+
+        Ok(Self {
+            degree,
+            raw: false,
+            mean,
+            alpha,
+            norm2,
+        })
+    }
+
+    /// Evaluate this polynomial basis at a single finite scalar `x`.
+    #[must_use]
+    pub fn eval_scalar(&self, x: f64) -> Vec<f64> {
+        if self.raw {
+            return (1..=self.degree).map(|d| x.powi(d as i32)).collect();
+        }
+        let xc = x - self.mean;
+        let mut out = Vec::with_capacity(self.degree);
+        let mut z_prev = 0.0_f64;
+        let mut z_curr = 1.0_f64;
+        for k in 0..self.degree {
+            let z_next = if k == 0 {
+                (xc - self.alpha[0]) * z_curr
+            } else {
+                (xc - self.alpha[k]) * z_curr - (self.norm2[k] / self.norm2[k - 1]) * z_prev
+            };
+            out.push(z_next / self.norm2[k + 1].sqrt());
+            z_prev = z_curr;
+            z_curr = z_next;
+        }
+        out
+    }
+
+    /// Evaluate this polynomial basis on `x_new`, returning a `(x_new.len(), self.degree)` matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `x_new` contains non-finite values.
+    pub fn eval(&self, x_new: &[f64]) -> SoResult<Mat<f64>> {
+        validate_finite_slice("PolyState::eval", x_new)?;
+        let mut out = Mat::<f64>::zeros(x_new.len(), self.degree);
+        for (i, &xi) in x_new.iter().enumerate() {
+            let row = self.eval_scalar(xi);
+            for (j, &val) in row.iter().enumerate() {
+                out[(i, j)] = val;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Fitted level dictionary for a categorical variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoricalState {
+    /// Ordered category level names locked during training.
+    pub levels: Vec<String>,
+}
+
+/// Fitted stateful transform parameters stored inside [`FormulaEncoding`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FittedTransform {
+    /// Fitted sample mean for `center(expr)`.
+    Center {
+        /// Training sample mean.
+        mean: f64,
+    },
+    /// Fitted sample mean and Bessel-corrected standard deviation for `scale(expr)`.
+    Scale {
+        /// Training sample mean.
+        mean: f64,
+        /// Training sample standard deviation.
+        std: f64,
+    },
+    /// Fitted polynomial basis (`poly(expr, degree, raw=...)`).
+    Poly(PolyState),
+    /// Fitted B-spline basis (`bs(expr, df, degree, intercept)`).
+    BSpline(BSplineBasis),
+    /// Fitted natural cubic spline basis (`ns(expr, df, intercept)`).
+    NaturalSpline(NaturalSplineBasis),
+}
+
+/// Resolved categorical coding parameters for one factor occurrence inside a term.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncodedCategorical {
+    /// Underlying variable name in the input table.
+    pub var: String,
+    /// Resolved contrast coding scheme.
+    pub contrast: ContrastKind,
+    /// `true` for full $K \times K$ indicator coding, `false` for $K \times (K - 1)$ contrasts.
+    pub full_rank: bool,
+    /// Column names emitted for this categorical factor.
+    pub col_names: Vec<String>,
+}
+
+/// Resolved factor entry inside an [`EncodedTerm`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodedFactor {
+    /// Original parsed factor.
+    pub factor: Factor,
+    /// Present when this factor is encoded categorically (either implicit categorical column or `C(...)`).
+    pub categorical: Option<EncodedCategorical>,
+}
+
+/// Resolved term entry inside an [`EncodedBlock`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodedTerm {
+    /// Resolved factors forming this main effect or interaction.
+    pub factors: Vec<EncodedFactor>,
+}
+
+/// Fitted encoding plan for one matrix block (`X`, `iv_endog`, `iv_instruments`, or random-effect `Z`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodedBlock {
+    /// Whether this block prepends an `(Intercept)` column of ones.
+    pub has_intercept: bool,
+    /// Resolved terms in canonical column order.
+    pub terms: Vec<EncodedTerm>,
+    /// Exact column names produced by this block.
+    pub col_names: Vec<String>,
+}
+
+/// Fitted encoding plan for a high-dimensional fixed-effect dimension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncodedFixedEffect {
+    /// Display name (`fe1` or `fe1:fe2`).
+    pub name: String,
+    /// Source column names.
+    pub vars: Vec<String>,
+    /// Contiguous `0..G_k` observed level labels from training.
+    pub levels: Vec<String>,
+}
+
+/// Fitted encoding plan for a mixed-effects random-effect block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodedRandomEffect {
+    /// Grouping factor display name (`group` or `g1:g2`).
+    pub group_name: String,
+    /// Source grouping column names.
+    pub group_vars: Vec<String>,
+    /// Contiguous `0..G` observed group labels from training.
+    pub group_levels: Vec<String>,
+    /// Design-column encoding block for this random-effect term.
+    pub block: EncodedBlock,
+    /// Whether random effects in this block have correlated covariance (`|` = `true`, `||` = `false`).
+    pub correlated: bool,
+}
+
+/// Materialized mixed-effects random-effect specification ready for mixed-model solvers.
+#[derive(Debug, Clone)]
+pub struct RandomEffectSpec {
+    /// Grouping factor name (e.g. `"group"` or `"g1:g2"`).
+    pub group_name: String,
+    /// Contiguous `0..group_levels.len()` group indices aligned with `kept_rows`.
+    pub group_codes: Vec<usize>,
+    /// Ordered level labels corresponding to `0..group_levels.len()`.
+    pub group_levels: Vec<String>,
+    /// Random-effect design matrix `Z_block` of shape `(kept_rows.len(), col_names.len())`.
+    pub design: Mat<f64>,
+    /// Names of the random-effect design columns (e.g. `["(Intercept)", "x"]`).
+    pub col_names: Vec<String>,
+    /// Whether the random-effects covariance block is correlated (`|` = `true`, `||` split = `false`).
+    pub correlated: bool,
+}
+
+/// Stateful fitted encoding capturing all training-time formula state so out-of-sample
+/// data transforms into an identically aligned [`DesignMatrix`] with zero data leakage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormulaEncoding {
+    /// Original formula source string.
+    pub raw: String,
+    /// Optional left-hand side response factor.
+    pub lhs: Option<Factor>,
+    /// Columns substituted for `.` wildcard during training (empty if `.` was not used).
+    pub dot_vars: Vec<String>,
+    /// Fitted plan for the main fixed-effects design matrix `X`.
+    pub main: EncodedBlock,
+    /// Fitted plans for absorbed high-dimensional fixed effects.
+    pub fe_specs: Vec<EncodedFixedEffect>,
+    /// Fitted plan for IV endogenous regressors (if present).
+    pub iv_endog: Option<EncodedBlock>,
+    /// Fitted plan for IV excluded instruments (if present).
+    pub iv_instruments: Option<EncodedBlock>,
+    /// Fitted plans for mixed-effects random-effect blocks.
+    pub random_effects: Vec<EncodedRandomEffect>,
+    /// Offset expressions (summed if multiple `offset(...)` terms appear).
+    pub offsets: Vec<ArithExpr>,
+    /// Fitted category level dictionaries keyed by source variable name.
+    pub categorical_levels: IndexMap<String, CategoricalState>,
+    /// Fitted numeric basis/scaling states keyed by factor canonical name.
+    pub transforms: IndexMap<String, FittedTransform>,
+    /// Missing-value policy recorded at training time.
+    pub missing_policy: MissingPolicy,
+}
+
+impl FormulaEncoding {
+    /// Column names of the main design matrix `X`.
+    #[must_use]
+    pub fn col_names(&self) -> &[String] {
+        &self.main.col_names
+    }
+
+    /// Transform a new [`TableView`] using this fitted encoding and its recorded [`MissingPolicy`].
+    ///
+    /// If the response column(s) (`lhs`) are absent from `table` (typical during out-of-sample
+    /// prediction), `DesignMatrix::y` is returned as `None` without error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if required predictor/offset columns are missing, an unseen
+    /// categorical level appears, or missing values violate the policy.
+    pub fn transform(&self, table: &TableView<'_>) -> SoResult<DesignMatrix> {
+        self.transform_with_policy(table, self.missing_policy)
+    }
+
+    /// Transform a new [`TableView`] using this fitted encoding with an explicit [`MissingPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if required predictor/offset columns are missing, an unseen
+    /// categorical level appears, or missing values violate `missing`.
+    pub fn transform_with_policy(
+        &self,
+        table: &TableView<'_>,
+        missing: MissingPolicy,
+    ) -> SoResult<DesignMatrix> {
+        let nrows = table.nrows();
+        if nrows == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "FormulaEncoding::transform".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+
+        // Determine which optional parts (lhs, fe, iv, re) are present in the new table.
+        let has_lhs = self
+            .lhs
+            .as_ref()
+            .is_some_and(|f| factor_columns_present(f, table));
+        let has_fe = !self.fe_specs.is_empty()
+            && self
+                .fe_specs
+                .iter()
+                .all(|fe| fe.vars.iter().all(|v| table.contains_column(v)));
+        let has_iv_endog = self
+            .iv_endog
+            .as_ref()
+            .is_some_and(|blk| block_columns_present(blk, table));
+        let has_iv_instr = self
+            .iv_instruments
+            .as_ref()
+            .is_some_and(|blk| block_columns_present(blk, table));
+        let has_re = !self.random_effects.is_empty()
+            && self.random_effects.iter().all(|re| {
+                re.group_vars.iter().all(|v| table.contains_column(v))
+                    && block_columns_present(&re.block, table)
+            });
+
+        // Pre-evaluate raw inputs & determine row validity mask.
+        let mut valid = vec![true; nrows];
+        let mut raw_cache = RawEvalCache::default();
+
+        if has_lhs && let Some(lhs_factor) = &self.lhs {
+            let vals = raw_cache.eval_numeric_factor(lhs_factor, table, nrows)?;
+            apply_numeric_validity(&lhs_factor.canonical_name(), vals, &mut valid, missing)?;
+        }
+
+        validate_encoded_block_inputs(
+            &self.main,
+            table,
+            nrows,
+            &mut raw_cache,
+            &mut valid,
+            missing,
+        )?;
+
+        for offset_expr in &self.offsets {
+            let vals = eval_arith_expr(offset_expr, table, nrows)?;
+            apply_numeric_validity(&offset_expr.canonical_name(), &vals, &mut valid, missing)?;
+        }
+
+        if has_fe {
+            for fe in &self.fe_specs {
+                let labels = eval_group_labels(&fe.vars, table, nrows)?;
+                apply_label_validity(&fe.name, &labels, &mut valid, missing)?;
+            }
+        }
+        if has_iv_endog && let Some(blk) = &self.iv_endog {
+            validate_encoded_block_inputs(blk, table, nrows, &mut raw_cache, &mut valid, missing)?;
+        }
+        if has_iv_instr && let Some(blk) = &self.iv_instruments {
+            validate_encoded_block_inputs(blk, table, nrows, &mut raw_cache, &mut valid, missing)?;
+        }
+        if has_re {
+            for re in &self.random_effects {
+                let labels = eval_group_labels(&re.group_vars, table, nrows)?;
+                apply_label_validity(&re.group_name, &labels, &mut valid, missing)?;
+                validate_encoded_block_inputs(
+                    &re.block,
+                    table,
+                    nrows,
+                    &mut raw_cache,
+                    &mut valid,
+                    missing,
+                )?;
+            }
+        }
+
+        let kept_rows = finalize_kept_rows(&valid, missing, "FormulaEncoding::transform")?;
+
+        // Materialize response if available.
+        let y = if has_lhs && let Some(lhs_factor) = &self.lhs {
+            let col_vec =
+                eval_fitted_scalar_factor(lhs_factor, &kept_rows, &raw_cache, &self.transforms)?;
+            Some(Col::from_fn(kept_rows.len(), |i| col_vec[i]))
+        } else {
+            None
+        };
+
+        // Materialize main design matrix X.
+        let x = eval_encoded_block(
+            &self.main,
+            &kept_rows,
+            &raw_cache,
+            &self.categorical_levels,
+            &self.transforms,
+        )?;
+
+        // Materialize offsets.
+        let offset = eval_offsets(&self.offsets, table, nrows, &kept_rows)?;
+
+        // Materialize FE groups if present.
+        let mut fe_groups = Vec::new();
+        if has_fe {
+            for fe in &self.fe_specs {
+                let labels = eval_group_labels(&fe.vars, table, nrows)?;
+                let codes = map_labels_to_fitted_codes(
+                    &fe.name,
+                    &labels,
+                    &kept_rows,
+                    &fe.levels,
+                    "fixed-effect",
+                )?;
+                fe_groups.push((fe.name.clone(), codes));
+            }
+        }
+
+        // Materialize IV blocks if present.
+        let iv_endog = if has_iv_endog && let Some(blk) = &self.iv_endog {
+            let mat = eval_encoded_block(
+                blk,
+                &kept_rows,
+                &raw_cache,
+                &self.categorical_levels,
+                &self.transforms,
+            )?;
+            Some((mat, blk.col_names.clone()))
+        } else {
+            None
+        };
+        let iv_instruments = if has_iv_instr && let Some(blk) = &self.iv_instruments {
+            let mat = eval_encoded_block(
+                blk,
+                &kept_rows,
+                &raw_cache,
+                &self.categorical_levels,
+                &self.transforms,
+            )?;
+            Some((mat, blk.col_names.clone()))
+        } else {
+            None
+        };
+
+        // Materialize random effects if present.
+        let mut random_effects = Vec::new();
+        if has_re {
+            for re in &self.random_effects {
+                let labels = eval_group_labels(&re.group_vars, table, nrows)?;
+                let codes = map_labels_to_fitted_codes(
+                    &re.group_name,
+                    &labels,
+                    &kept_rows,
+                    &re.group_levels,
+                    "random-effect group",
+                )?;
+                let design = eval_encoded_block(
+                    &re.block,
+                    &kept_rows,
+                    &raw_cache,
+                    &self.categorical_levels,
+                    &self.transforms,
+                )?;
+                random_effects.push(RandomEffectSpec {
+                    group_name: re.group_name.clone(),
+                    group_codes: codes,
+                    group_levels: re.group_levels.clone(),
+                    design,
+                    col_names: re.block.col_names.clone(),
+                    correlated: re.correlated,
+                });
+            }
+        }
+
+        Ok(DesignMatrix {
+            y,
+            x,
+            col_names: self.main.col_names.clone(),
+            fe_groups,
+            iv_endog,
+            iv_instruments,
+            random_effects,
+            offset,
+            kept_rows,
+            encoding: self.clone(),
+        })
+    }
+}
+
+/// Materialized regression/panel/IV/mixed-effects design matrix returned by [`Formula::materialize`]
+/// and [`FormulaEncoding::transform`].
+#[derive(Debug, Clone)]
+pub struct DesignMatrix {
+    /// Response vector `y` of length `kept_rows.len()`, or `None` for one-sided / prediction-only tables.
+    pub y: Option<Col<f64>>,
+    /// Main design matrix `X` of shape `(kept_rows.len(), col_names.len())`.
+    pub x: Mat<f64>,
+    /// Column names corresponding to columns of `x`.
+    pub col_names: Vec<String>,
+    /// Absorbed fixed-effects group codes (`(name, codes)` with contiguous `0..G_k` codes ready for `so_linalg::HdfeSpec`).
+    pub fe_groups: Vec<(String, Vec<usize>)>,
+    /// Endogenous regressor matrix and column names when an IV block is present.
+    pub iv_endog: Option<(Mat<f64>, Vec<String>)>,
+    /// Excluded instrument matrix and column names when an IV block is present.
+    pub iv_instruments: Option<(Mat<f64>, Vec<String>)>,
+    /// Materialized `lme4`-style mixed-effects random-effect specifications.
+    pub random_effects: Vec<RandomEffectSpec>,
+    /// Optional summed offset vector aligned with `kept_rows`.
+    pub offset: Option<Vec<f64>>,
+    /// Original zero-based row indices retained from the input [`TableView`].
+    pub kept_rows: Vec<usize>,
+    /// Fitted stateful encoding for out-of-sample prediction transforms.
+    pub encoding: FormulaEncoding,
+}
+
+impl DesignMatrix {
+    /// Number of retained observations (`x.nrows()`).
+    #[must_use]
+    pub fn nrows(&self) -> usize {
+        self.x.nrows()
+    }
+
+    /// Number of columns in the main design matrix (`x.ncols()`).
+    #[must_use]
+    pub fn ncols(&self) -> usize {
+        self.x.ncols()
+    }
+}
+
+/// Top-level materialization entry point invoked by [`Formula::materialize`].
+pub(crate) fn materialize_formula(
+    formula: &Formula,
+    table: &TableView<'_>,
+    missing: MissingPolicy,
+) -> SoResult<DesignMatrix> {
+    let nrows = table.nrows();
+    if nrows == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "Formula::materialize".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+
+    // 1. Resolve `.` wildcard if present in the main RHS expression.
+    let (dot_vars, main_has_intercept, main_terms) = if formula.contains_dot() {
+        let excluded = collect_dot_excluded_vars(formula);
+        let dot_vars: Vec<String> = table
+            .column_names()
+            .into_iter()
+            .filter(|name| !excluded.contains(*name))
+            .map(str::to_owned)
+            .collect();
+        if dot_vars.is_empty() {
+            return Err(SoError::FormulaError(
+                "`.` wildcard expanded to zero predictor columns".to_owned(),
+            ));
+        }
+        let dot_ast = build_dot_addition_ast(&dot_vars)?;
+        let substituted = formula.main_rhs_ast.substitute_dot(&dot_ast);
+        let expanded = expand_formula_expr(&substituted, formula.fe_terms.is_empty())?;
+        let has_int = formula.fe_terms.is_empty() && expanded.has_intercept;
+        (dot_vars, has_int, expanded.terms)
+    } else {
+        (Vec::new(), formula.has_intercept, formula.terms.clone())
+    };
+
+    // 2. Pre-evaluate all referenced numeric/categorical raw columns and compute row validity.
+    let mut valid = vec![true; nrows];
+    let mut raw_cache = RawEvalCache::default();
+
+    if let Some(lhs_factor) = &formula.lhs {
+        let vals = raw_cache.eval_numeric_factor(lhs_factor, table, nrows)?;
+        apply_numeric_validity(&lhs_factor.canonical_name(), vals, &mut valid, missing)?;
+    }
+
+    validate_terms_inputs(
+        &main_terms,
+        table,
+        nrows,
+        &mut raw_cache,
+        &mut valid,
+        missing,
+    )?;
+
+    for offset_expr in &formula.offsets {
+        let vals = eval_arith_expr(offset_expr, table, nrows)?;
+        apply_numeric_validity(&offset_expr.canonical_name(), &vals, &mut valid, missing)?;
+    }
+
+    let mut fe_raw_labels: Vec<RawGroupLabels> = Vec::with_capacity(formula.fe_terms.len());
+    for fe in &formula.fe_terms {
+        let (labels, declared) = eval_group_labels_with_declared(&fe.vars, table, nrows)?;
+        let name = fe.name();
+        apply_label_validity(&name, &labels, &mut valid, missing)?;
+        fe_raw_labels.push(RawGroupLabels {
+            name,
+            labels,
+            declared,
+        });
+    }
+
+    if let Some(iv) = &formula.iv {
+        validate_terms_inputs(&iv.endog, table, nrows, &mut raw_cache, &mut valid, missing)?;
+        validate_terms_inputs(
+            &iv.instruments,
+            table,
+            nrows,
+            &mut raw_cache,
+            &mut valid,
+            missing,
+        )?;
+    }
+
+    let mut re_raw_labels: Vec<RawGroupLabels> = Vec::with_capacity(formula.random_effects.len());
+    for re in &formula.random_effects {
+        let (labels, declared) = eval_group_labels_with_declared(&re.group_vars, table, nrows)?;
+        let name = re.group_name();
+        apply_label_validity(&name, &labels, &mut valid, missing)?;
+        validate_terms_inputs(&re.terms, table, nrows, &mut raw_cache, &mut valid, missing)?;
+        re_raw_labels.push(RawGroupLabels {
+            name,
+            labels,
+            declared,
+        });
+    }
+
+    let kept_rows = finalize_kept_rows(&valid, missing, "Formula::materialize")?;
+
+    // 3. Fit stateful transforms & categorical encodings strictly on retained rows.
+    let mut categorical_levels: IndexMap<String, CategoricalState> = IndexMap::new();
+    let mut transforms: IndexMap<String, FittedTransform> = IndexMap::new();
+
+    if let Some(lhs_factor) = &formula.lhs {
+        fit_factor_transform(lhs_factor, &kept_rows, &raw_cache, &mut transforms)?;
+    }
+
+    let main_block = fit_encoded_block(
+        main_has_intercept,
+        &main_terms,
+        table,
+        &kept_rows,
+        &raw_cache,
+        &mut categorical_levels,
+        &mut transforms,
+    )?;
+
+    let (iv_endog_block, iv_instr_block) = if let Some(iv) = &formula.iv {
+        let endog_blk = fit_encoded_block(
+            false,
+            &iv.endog,
+            table,
+            &kept_rows,
+            &raw_cache,
+            &mut categorical_levels,
+            &mut transforms,
+        )?;
+        let instr_blk = fit_encoded_block(
+            false,
+            &iv.instruments,
+            table,
+            &kept_rows,
+            &raw_cache,
+            &mut categorical_levels,
+            &mut transforms,
+        )?;
+        (Some(endog_blk), Some(instr_blk))
+    } else {
+        (None, None)
+    };
+
+    let mut encoded_fe_specs = Vec::with_capacity(formula.fe_terms.len());
+    let mut fe_groups = Vec::with_capacity(formula.fe_terms.len());
+    for (fe, raw) in formula.fe_terms.iter().zip(fe_raw_labels.iter()) {
+        let (levels, codes) = fit_contiguous_group_codes(
+            &raw.name,
+            &raw.labels,
+            raw.declared.as_deref(),
+            &kept_rows,
+        )?;
+        encoded_fe_specs.push(EncodedFixedEffect {
+            name: raw.name.clone(),
+            vars: fe.vars.clone(),
+            levels,
+        });
+        fe_groups.push((raw.name.clone(), codes));
+    }
+
+    let mut encoded_re_specs = Vec::with_capacity(formula.random_effects.len());
+    let mut random_effects = Vec::with_capacity(formula.random_effects.len());
+    for (re, raw) in formula.random_effects.iter().zip(re_raw_labels.iter()) {
+        let (group_levels, group_codes) = fit_contiguous_group_codes(
+            &raw.name,
+            &raw.labels,
+            raw.declared.as_deref(),
+            &kept_rows,
+        )?;
+        let re_block = fit_encoded_block(
+            re.has_intercept,
+            &re.terms,
+            table,
+            &kept_rows,
+            &raw_cache,
+            &mut categorical_levels,
+            &mut transforms,
+        )?;
+        let design = eval_encoded_block(
+            &re_block,
+            &kept_rows,
+            &raw_cache,
+            &categorical_levels,
+            &transforms,
+        )?;
+        random_effects.push(RandomEffectSpec {
+            group_name: raw.name.clone(),
+            group_codes,
+            group_levels: group_levels.clone(),
+            design,
+            col_names: re_block.col_names.clone(),
+            correlated: re.correlated,
+        });
+        encoded_re_specs.push(EncodedRandomEffect {
+            group_name: raw.name.clone(),
+            group_vars: re.group_vars.clone(),
+            group_levels,
+            block: re_block,
+            correlated: re.correlated,
+        });
+    }
+
+    // 4. Materialize response, main X, IV matrices, and offset.
+    let y = if let Some(lhs_factor) = &formula.lhs {
+        let col_vec = eval_fitted_scalar_factor(lhs_factor, &kept_rows, &raw_cache, &transforms)?;
+        Some(Col::from_fn(kept_rows.len(), |i| col_vec[i]))
+    } else {
+        None
+    };
+
+    let x = eval_encoded_block(
+        &main_block,
+        &kept_rows,
+        &raw_cache,
+        &categorical_levels,
+        &transforms,
+    )?;
+
+    let iv_endog = if let Some(blk) = &iv_endog_block {
+        let mat = eval_encoded_block(
+            blk,
+            &kept_rows,
+            &raw_cache,
+            &categorical_levels,
+            &transforms,
+        )?;
+        Some((mat, blk.col_names.clone()))
+    } else {
+        None
+    };
+    let iv_instruments = if let Some(blk) = &iv_instr_block {
+        let mat = eval_encoded_block(
+            blk,
+            &kept_rows,
+            &raw_cache,
+            &categorical_levels,
+            &transforms,
+        )?;
+        Some((mat, blk.col_names.clone()))
+    } else {
+        None
+    };
+
+    let offset = eval_offsets(&formula.offsets, table, nrows, &kept_rows)?;
+    let col_names = main_block.col_names.clone();
+
+    let encoding = FormulaEncoding {
+        raw: formula.raw.clone(),
+        lhs: formula.lhs.clone(),
+        dot_vars,
+        main: main_block,
+        fe_specs: encoded_fe_specs,
+        iv_endog: iv_endog_block,
+        iv_instruments: iv_instr_block,
+        random_effects: encoded_re_specs,
+        offsets: formula.offsets.clone(),
+        categorical_levels,
+        transforms,
+        missing_policy: missing,
+    };
+
+    Ok(DesignMatrix {
+        y,
+        x,
+        col_names,
+        fe_groups,
+        iv_endog,
+        iv_instruments,
+        random_effects,
+        offset,
+        kept_rows,
+        encoding,
+    })
+}
+
+fn collect_dot_excluded_vars(formula: &Formula) -> IndexSet<String> {
+    let mut excluded = IndexSet::new();
+    if let Some(lhs) = &formula.lhs {
+        lhs.referenced_vars(&mut excluded);
+    }
+    for fe in &formula.fe_terms {
+        for v in &fe.vars {
+            excluded.insert(v.clone());
+        }
+    }
+    if let Some(iv) = &formula.iv {
+        for t in &iv.endog {
+            t.referenced_vars(&mut excluded);
+        }
+        for t in &iv.instruments {
+            t.referenced_vars(&mut excluded);
+        }
+    }
+    for re in &formula.random_effects {
+        for v in &re.group_vars {
+            excluded.insert(v.clone());
+        }
+    }
+    for off in &formula.offsets {
+        off.referenced_vars(&mut excluded);
+    }
+    excluded
+}
+
+fn build_dot_addition_ast(dot_vars: &[String]) -> SoResult<FormulaExpr> {
+    dot_vars
+        .iter()
+        .map(|name| FormulaExpr::Atom(Factor::Var(name.clone())))
+        .reduce(|acc, next| FormulaExpr::Add(Box::new(acc), Box::new(next)))
+        .ok_or_else(|| {
+            SoError::FormulaError("`.` wildcard expanded to zero predictor columns".to_owned())
+        })
+}
+
+type LabelData = (Vec<Option<String>>, Option<Vec<String>>);
+
+struct RawGroupLabels {
+    name: String,
+    labels: Vec<Option<String>>,
+    declared: Option<Vec<String>>,
+}
+
+/// Cache of raw pre-transform numeric slices and label vectors per input table.
+#[derive(Default)]
+struct RawEvalCache {
+    numeric: IndexMap<String, Vec<f64>>,
+    labels: IndexMap<String, LabelData>,
+}
+
+impl RawEvalCache {
+    fn eval_numeric_factor(
+        &mut self,
+        factor: &Factor,
+        table: &TableView<'_>,
+        nrows: usize,
+    ) -> SoResult<&[f64]> {
+        let key = raw_numeric_key(factor);
+        if !self.numeric.contains_key(&key) {
+            let values = compute_raw_numeric_factor(factor, table, nrows)?;
+            self.numeric.insert(key.clone(), values);
+        }
+        self.numeric
+            .get(&key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached numeric factor `{key}`")))
+    }
+
+    fn get_numeric_factor(&self, factor: &Factor) -> SoResult<&[f64]> {
+        let key = raw_numeric_key(factor);
+        self.numeric
+            .get(&key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached numeric factor `{key}`")))
+    }
+
+    fn eval_categorical_var(&mut self, var: &str, table: &TableView<'_>) -> SoResult<&LabelData> {
+        if !self.labels.contains_key(var) {
+            let res = column_to_labels(table, var)?;
+            self.labels.insert(var.to_owned(), res);
+        }
+        self.labels
+            .get(var)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached labels for `{var}`")))
+    }
+
+    fn get_categorical_labels(&self, var: &str) -> SoResult<&[Option<String>]> {
+        self.labels
+            .get(var)
+            .map(|(labels, _)| labels.as_slice())
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached labels for `{var}`")))
+    }
+}
+
+fn raw_numeric_key(factor: &Factor) -> String {
+    match factor {
+        Factor::Center(e)
+        | Factor::Scale(e)
+        | Factor::Poly { expr: e, .. }
+        | Factor::BSpline { expr: e, .. }
+        | Factor::NaturalSpline { expr: e, .. } => format!("expr:{}", e.canonical_name()),
+        _ => format!("factor:{}", factor.canonical_name()),
+    }
+}
+
+fn compute_raw_numeric_factor(
+    factor: &Factor,
+    table: &TableView<'_>,
+    nrows: usize,
+) -> SoResult<Vec<f64>> {
+    match factor {
+        Factor::Var(name) => column_to_f64_vec(table, name),
+        Factor::Identity(e)
+        | Factor::Center(e)
+        | Factor::Scale(e)
+        | Factor::Poly { expr: e, .. }
+        | Factor::BSpline { expr: e, .. }
+        | Factor::NaturalSpline { expr: e, .. } => eval_arith_expr(e, table, nrows),
+        Factor::Log(e) => Ok(eval_arith_expr(e, table, nrows)?
+            .into_iter()
+            .map(f64::ln)
+            .collect()),
+        Factor::Exp(e) => Ok(eval_arith_expr(e, table, nrows)?
+            .into_iter()
+            .map(f64::exp)
+            .collect()),
+        Factor::Sqrt(e) => Ok(eval_arith_expr(e, table, nrows)?
+            .into_iter()
+            .map(f64::sqrt)
+            .collect()),
+        Factor::Abs(e) => Ok(eval_arith_expr(e, table, nrows)?
+            .into_iter()
+            .map(f64::abs)
+            .collect()),
+        Factor::Lag { var, k } => {
+            let base = column_to_f64_vec(table, var)?;
+            Ok(eval_lag_vec(&base, *k))
+        }
+        Factor::Diff { var, k } => {
+            let base = column_to_f64_vec(table, var)?;
+            Ok(eval_diff_vec(&base, *k))
+        }
+        Factor::Dot | Factor::Categorical { .. } => Err(SoError::FormulaError(format!(
+            "`{}` cannot be evaluated as a scalar numeric column",
+            factor.canonical_name()
+        ))),
+    }
+}
+
+fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
+    let col = table.column(name)?;
+    match col {
+        ColumnView::F64(s) => Ok(s.to_vec()),
+        ColumnView::I64(s) => Ok(s.iter().map(|&v| v as f64).collect()),
+        ColumnView::Bool(s) => Ok(s.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
+        ColumnView::Categorical { .. } => Err(SoError::InvalidInput(format!(
+            "column `{name}` is categorical and cannot be used in a numeric expression"
+        ))),
+    }
+}
+
+fn eval_arith_expr(expr: &ArithExpr, table: &TableView<'_>, nrows: usize) -> SoResult<Vec<f64>> {
+    match expr {
+        ArithExpr::Var(name) => column_to_f64_vec(table, name),
+        ArithExpr::Literal(val) => Ok(vec![*val; nrows]),
+        ArithExpr::Unary { op, expr } => {
+            let vals = eval_arith_expr(expr, table, nrows)?;
+            Ok(vals
+                .into_iter()
+                .map(|x| match op {
+                    UnaryArithOp::Neg => -x,
+                    UnaryArithOp::Log => x.ln(),
+                    UnaryArithOp::Exp => x.exp(),
+                    UnaryArithOp::Sqrt => x.sqrt(),
+                    UnaryArithOp::Abs => x.abs(),
+                })
+                .collect())
+        }
+        ArithExpr::Binary { op, lhs, rhs } => {
+            let lv = eval_arith_expr(lhs, table, nrows)?;
+            let rv = eval_arith_expr(rhs, table, nrows)?;
+            Ok(lv
+                .into_iter()
+                .zip(rv)
+                .map(|(a, b)| match op {
+                    ArithOp::Add => a + b,
+                    ArithOp::Sub => a - b,
+                    ArithOp::Mul => a * b,
+                    ArithOp::Div => a / b,
+                    ArithOp::Pow => {
+                        if b.fract() == 0.0 && b.abs() <= (i32::MAX as f64) {
+                            a.powi(b as i32)
+                        } else {
+                            a.powf(b)
+                        }
+                    }
+                })
+                .collect())
+        }
+    }
+}
+
+fn eval_lag_vec(values: &[f64], k: usize) -> Vec<f64> {
+    let n = values.len();
+    let mut out = vec![f64::NAN; n];
+    if k < n {
+        out[k..n].copy_from_slice(&values[..(n - k)]);
+    }
+    out
+}
+
+fn eval_diff_vec(values: &[f64], k: usize) -> Vec<f64> {
+    let mut curr = values.to_vec();
+    let n = curr.len();
+    for _ in 0..k {
+        let mut next = vec![f64::NAN; n];
+        for (slot, win) in next.iter_mut().skip(1).zip(curr.windows(2)) {
+            *slot = win[1] - win[0];
+        }
+        curr = next;
+    }
+    curr
+}
+
+/// Convert any column type into optional per-row string labels plus optional declared level order.
+fn column_to_labels(table: &TableView<'_>, name: &str) -> SoResult<LabelData> {
+    let col = table.column(name)?;
+    match col {
+        ColumnView::Categorical { codes, levels } => {
+            let mut out = Vec::with_capacity(codes.len());
+            for (idx, &code) in codes.iter().enumerate() {
+                if code < 0 {
+                    out.push(None);
+                } else {
+                    let u = code as usize;
+                    if u >= levels.len() {
+                        return Err(SoError::InvalidInput(format!(
+                            "categorical code {code} in `{name}` at row {idx} out of bounds for {} level(s)",
+                            levels.len()
+                        )));
+                    }
+                    out.push(Some(levels[u].clone()));
+                }
+            }
+            Ok((out, Some(levels.to_vec())))
+        }
+        ColumnView::I64(s) => {
+            let mut uniq: BTreeSet<i64> = BTreeSet::new();
+            let mut out = Vec::with_capacity(s.len());
+            for &v in s {
+                uniq.insert(v);
+                out.push(Some(v.to_string()));
+            }
+            let levels: Vec<String> = uniq.into_iter().map(|v| v.to_string()).collect();
+            Ok((out, Some(levels)))
+        }
+        ColumnView::Bool(s) => {
+            let mut has_false = false;
+            let mut has_true = false;
+            let mut out = Vec::with_capacity(s.len());
+            for &b in s {
+                if b {
+                    has_true = true;
+                    out.push(Some("true".to_owned()));
+                } else {
+                    has_false = true;
+                    out.push(Some("false".to_owned()));
+                }
+            }
+            let mut levels = Vec::new();
+            if has_false {
+                levels.push("false".to_owned());
+            }
+            if has_true {
+                levels.push("true".to_owned());
+            }
+            Ok((out, Some(levels)))
+        }
+        ColumnView::F64(s) => {
+            let mut uniq: Vec<f64> = Vec::new();
+            let mut out = Vec::with_capacity(s.len());
+            for &v in s {
+                if !v.is_finite() {
+                    out.push(None);
+                } else {
+                    let norm = if v == 0.0 { 0.0 } else { v };
+                    uniq.push(norm);
+                    out.push(Some(norm.to_string()));
+                }
+            }
+            uniq.sort_by(f64::total_cmp);
+            uniq.dedup();
+            let levels: Vec<String> = uniq.into_iter().map(|v| v.to_string()).collect();
+            Ok((out, Some(levels)))
+        }
+    }
+}
+
+fn eval_group_labels(
+    vars: &[String],
+    table: &TableView<'_>,
+    nrows: usize,
+) -> SoResult<Vec<Option<String>>> {
+    Ok(eval_group_labels_with_declared(vars, table, nrows)?.0)
+}
+
+fn eval_group_labels_with_declared(
+    vars: &[String],
+    table: &TableView<'_>,
+    nrows: usize,
+) -> SoResult<LabelData> {
+    if vars.len() == 1 {
+        return column_to_labels(table, &vars[0]);
+    }
+    let mut parts: Vec<Vec<Option<String>>> = Vec::with_capacity(vars.len());
+    for v in vars {
+        parts.push(column_to_labels(table, v)?.0);
+    }
+    let mut combined = Vec::with_capacity(nrows);
+    for row in 0..nrows {
+        let mut buf = String::new();
+        let mut missing_any = false;
+        for (idx, col_labels) in parts.iter().enumerate() {
+            if let Some(lv) = &col_labels[row] {
+                if idx > 0 {
+                    buf.push(':');
+                }
+                buf.push_str(lv);
+            } else {
+                missing_any = true;
+                break;
+            }
+        }
+        if missing_any {
+            combined.push(None);
+        } else {
+            combined.push(Some(buf));
+        }
+    }
+    Ok((combined, None))
+}
+
+fn apply_numeric_validity(
+    name: &str,
+    values: &[f64],
+    valid: &mut [bool],
+    missing: MissingPolicy,
+) -> SoResult<()> {
+    for (idx, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            match missing {
+                MissingPolicy::Raise => {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: idx,
+                    });
+                }
+                MissingPolicy::Omit => valid[idx] = false,
+                MissingPolicy::Propagate => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_label_validity(
+    name: &str,
+    labels: &[Option<String>],
+    valid: &mut [bool],
+    missing: MissingPolicy,
+) -> SoResult<()> {
+    for (idx, lv) in labels.iter().enumerate() {
+        if lv.is_none() {
+            match missing {
+                MissingPolicy::Raise => {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: idx,
+                    });
+                }
+                MissingPolicy::Omit => valid[idx] = false,
+                MissingPolicy::Propagate => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finalize_kept_rows(
+    valid: &[bool],
+    missing: MissingPolicy,
+    context: &str,
+) -> SoResult<Vec<usize>> {
+    let kept: Vec<usize> = match missing {
+        MissingPolicy::Omit => valid
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &ok)| ok.then_some(idx))
+            .collect(),
+        MissingPolicy::Raise | MissingPolicy::Propagate => (0..valid.len()).collect(),
+    };
+    if kept.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{context} (all rows dropped by MissingPolicy::Omit)"),
+            required: 1,
+            actual: 0,
+        });
+    }
+    Ok(kept)
+}
+
+fn is_factor_categorical(factor: &Factor, table: &TableView<'_>) -> SoResult<bool> {
+    match factor {
+        Factor::Categorical { .. } => Ok(true),
+        Factor::Var(name) => Ok(matches!(
+            table.column(name)?,
+            ColumnView::Categorical { .. }
+        )),
+        _ => Ok(false),
+    }
+}
+
+fn validate_terms_inputs(
+    terms: &[Term],
+    table: &TableView<'_>,
+    nrows: usize,
+    raw_cache: &mut RawEvalCache,
+    valid: &mut [bool],
+    missing: MissingPolicy,
+) -> SoResult<()> {
+    for term in terms {
+        for factor in &term.factors {
+            if is_factor_categorical(factor, table)? {
+                let var = categorical_factor_var(factor)?;
+                let (labels, _) = raw_cache.eval_categorical_var(var, table)?;
+                apply_label_validity(var, labels, valid, missing)?;
+            } else {
+                let vals = raw_cache.eval_numeric_factor(factor, table, nrows)?;
+                apply_numeric_validity(&factor.canonical_name(), vals, valid, missing)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_encoded_block_inputs(
+    block: &EncodedBlock,
+    table: &TableView<'_>,
+    nrows: usize,
+    raw_cache: &mut RawEvalCache,
+    valid: &mut [bool],
+    missing: MissingPolicy,
+) -> SoResult<()> {
+    for term in &block.terms {
+        for ef in &term.factors {
+            if let Some(cat) = &ef.categorical {
+                let (labels, _) = raw_cache.eval_categorical_var(&cat.var, table)?;
+                apply_label_validity(&cat.var, labels, valid, missing)?;
+            } else {
+                let vals = raw_cache.eval_numeric_factor(&ef.factor, table, nrows)?;
+                apply_numeric_validity(&ef.factor.canonical_name(), vals, valid, missing)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn categorical_factor_var(factor: &Factor) -> SoResult<&str> {
+    match factor {
+        Factor::Var(v) | Factor::Categorical { var: v, .. } => Ok(v.as_str()),
+        _ => Err(SoError::FormulaError(format!(
+            "`{}` is not a categorical variable",
+            factor.canonical_name()
+        ))),
+    }
+}
+
+fn factor_columns_present(factor: &Factor, table: &TableView<'_>) -> bool {
+    let mut vars = IndexSet::new();
+    factor.referenced_vars(&mut vars);
+    vars.iter().all(|v| table.contains_column(v))
+}
+
+fn block_columns_present(block: &EncodedBlock, table: &TableView<'_>) -> bool {
+    for term in &block.terms {
+        for ef in &term.factors {
+            if !factor_columns_present(&ef.factor, table) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn welford_mean(values: &[f64]) -> f64 {
+    let mut mean = 0.0_f64;
+    for (idx, &x) in values.iter().enumerate() {
+        mean += (x - mean) / ((idx + 1) as f64);
+    }
+    mean
+}
+
+fn welford_mean_std(values: &[f64], context: &str) -> SoResult<(f64, f64)> {
+    if values.len() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 2,
+            actual: values.len(),
+        });
+    }
+    let mut mean = 0.0_f64;
+    let mut m2 = 0.0_f64;
+    for (idx, &x) in values.iter().enumerate() {
+        let k = (idx + 1) as f64;
+        let delta = x - mean;
+        mean += delta / k;
+        let delta2 = x - mean;
+        m2 += delta * delta2;
+    }
+    let std = (m2 / ((values.len() - 1) as f64)).sqrt();
+    if !std.is_finite() || std <= 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: cannot standardize constant column (std = {std})"
+        )));
+    }
+    Ok((mean, std))
+}
+
+fn collect_finite_kept(raw: &[f64], kept_rows: &[usize], context: &str) -> SoResult<Vec<f64>> {
+    let vals: Vec<f64> = kept_rows
+        .iter()
+        .map(|&r| raw[r])
+        .filter(|v| v.is_finite())
+        .collect();
+    if vals.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    Ok(vals)
+}
+
+fn fit_factor_transform(
+    factor: &Factor,
+    kept_rows: &[usize],
+    raw_cache: &RawEvalCache,
+    transforms: &mut IndexMap<String, FittedTransform>,
+) -> SoResult<()> {
+    let key = factor.canonical_name();
+    if transforms.contains_key(&key) {
+        return Ok(());
+    }
+    match factor {
+        Factor::Center(_) => {
+            let raw = raw_cache.get_numeric_factor(factor)?;
+            let vals = collect_finite_kept(raw, kept_rows, &key)?;
+            transforms.insert(
+                key,
+                FittedTransform::Center {
+                    mean: welford_mean(&vals),
+                },
+            );
+        }
+        Factor::Scale(_) => {
+            let raw = raw_cache.get_numeric_factor(factor)?;
+            let vals = collect_finite_kept(raw, kept_rows, &key)?;
+            let (mean, std) = welford_mean_std(&vals, &key)?;
+            transforms.insert(key, FittedTransform::Scale { mean, std });
+        }
+        Factor::Poly {
+            degree,
+            raw: is_raw,
+            ..
+        } => {
+            let raw_vals = raw_cache.get_numeric_factor(factor)?;
+            let vals = collect_finite_kept(raw_vals, kept_rows, &key)?;
+            let poly = PolyState::fit(&vals, *degree, *is_raw)?;
+            transforms.insert(key, FittedTransform::Poly(poly));
+        }
+        Factor::BSpline {
+            df,
+            degree,
+            include_intercept,
+            ..
+        } => {
+            let raw_vals = raw_cache.get_numeric_factor(factor)?;
+            let vals = collect_finite_kept(raw_vals, kept_rows, &key)?;
+            let bs = BSplineBasis::fit(&vals, *df, *degree, *include_intercept)?;
+            transforms.insert(key, FittedTransform::BSpline(bs));
+        }
+        Factor::NaturalSpline {
+            df,
+            include_intercept,
+            ..
+        } => {
+            let raw_vals = raw_cache.get_numeric_factor(factor)?;
+            let vals = collect_finite_kept(raw_vals, kept_rows, &key)?;
+            let ns = NaturalSplineBasis::fit(&vals, *df, *include_intercept)?;
+            transforms.insert(key, FittedTransform::NaturalSpline(ns));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn ensure_categorical_state(
+    var: &str,
+    raw_cache: &RawEvalCache,
+    kept_rows: &[usize],
+    categorical_levels: &mut IndexMap<String, CategoricalState>,
+) -> SoResult<Vec<String>> {
+    if let Some(state) = categorical_levels.get(var) {
+        return Ok(state.levels.clone());
+    }
+    let (labels, declared) = raw_cache
+        .labels
+        .get(var)
+        .ok_or_else(|| SoError::FormulaError(format!("missing cached labels for `{var}`")))?;
+    let levels = if let Some(decl) = declared {
+        decl.clone()
+    } else {
+        let mut uniq = BTreeSet::new();
+        for &r in kept_rows {
+            if let Some(lv) = &labels[r] {
+                uniq.insert(lv.clone());
+            }
+        }
+        uniq.into_iter().collect()
+    };
+    if levels.is_empty() {
+        return Err(SoError::InvalidInput(format!(
+            "categorical column `{var}` has zero valid levels"
+        )));
+    }
+    categorical_levels.insert(
+        var.to_owned(),
+        CategoricalState {
+            levels: levels.clone(),
+        },
+    );
+    Ok(levels)
+}
+
+fn resolve_contrast_spec(
+    var: &str,
+    spec: &ContrastSpec,
+    levels: &[String],
+) -> SoResult<ContrastKind> {
+    match spec {
+        ContrastSpec::Treatment {
+            reference: ContrastRef::Index(idx),
+        } => {
+            if *idx >= levels.len() {
+                return Err(SoError::InvalidInput(format!(
+                    "reference index {idx} out of bounds for categorical `{var}` ({} levels)",
+                    levels.len()
+                )));
+            }
+            Ok(ContrastKind::Treatment { reference: *idx })
+        }
+        ContrastSpec::Treatment {
+            reference: ContrastRef::Level(name),
+        } => {
+            let idx = levels.iter().position(|lv| lv == name).ok_or_else(|| {
+                SoError::FormulaError(format!(
+                    "reference level `{name}` not found in categorical `{var}` (levels: {levels:?})"
+                ))
+            })?;
+            Ok(ContrastKind::Treatment { reference: idx })
+        }
+        ContrastSpec::Sum => Ok(ContrastKind::Sum),
+        ContrastSpec::Helmert => Ok(ContrastKind::Helmert),
+        ContrastSpec::Poly => Ok(ContrastKind::Poly),
+    }
+}
+
+fn fit_encoded_block(
+    has_intercept: bool,
+    terms: &[Term],
+    table: &TableView<'_>,
+    kept_rows: &[usize],
+    raw_cache: &RawEvalCache,
+    categorical_levels: &mut IndexMap<String, CategoricalState>,
+    transforms: &mut IndexMap<String, FittedTransform>,
+) -> SoResult<EncodedBlock> {
+    // Wilkinson–Rogers subset-coverage tracker guaranteeing full-rank categorical coding
+    // matching R's `model.matrix` (e.g. `0 + a + b`, `a / b`, `1 + a:x` vs `1 + x + a:x`).
+    let mut covered: BTreeSet<(Vec<String>, BTreeSet<String>)> = BTreeSet::new();
+    let mut col_names = Vec::new();
+    if has_intercept {
+        covered.insert((Vec::new(), BTreeSet::new()));
+        col_names.push("(Intercept)".to_owned());
+    }
+
+    let mut encoded_terms = Vec::with_capacity(terms.len());
+
+    for term in terms {
+        let mut num_key = Vec::new();
+        let mut cat_vars = Vec::new();
+        let mut is_cat_flags = Vec::with_capacity(term.factors.len());
+
+        for f in &term.factors {
+            let is_cat = is_factor_categorical(f, table)?;
+            is_cat_flags.push(is_cat);
+            if is_cat {
+                cat_vars.push(categorical_factor_var(f)?.to_owned());
+            } else {
+                num_key.push(f.canonical_name());
+            }
+        }
+        num_key.sort();
+
+        // Decide full-rank vs reduced contrast coding for each categorical factor in `term`.
+        let mut full_rank_per_cat = Vec::with_capacity(cat_vars.len());
+        if cat_vars.is_empty() {
+            covered.insert((num_key, BTreeSet::new()));
+        } else {
+            let cat_set: BTreeSet<String> = cat_vars.iter().cloned().collect();
+            let mut expanded_subsets: Vec<BTreeSet<String>> = vec![cat_set];
+            for cvar in &cat_vars {
+                let all_sub_covered = expanded_subsets.iter().all(|subset| {
+                    let mut reduced = subset.clone();
+                    reduced.remove(cvar);
+                    covered.contains(&(num_key.clone(), reduced))
+                });
+                if all_sub_covered {
+                    full_rank_per_cat.push(false);
+                } else {
+                    full_rank_per_cat.push(true);
+                    let cur_len = expanded_subsets.len();
+                    for idx in 0..cur_len {
+                        let mut reduced = expanded_subsets[idx].clone();
+                        reduced.remove(cvar);
+                        expanded_subsets.push(reduced);
+                    }
+                }
+            }
+            for subset in expanded_subsets {
+                covered.insert((num_key.clone(), subset));
+            }
+        }
+
+        // Build EncodedFactors and compute term column names via Cartesian interaction product.
+        let mut encoded_factors = Vec::with_capacity(term.factors.len());
+        let mut factor_name_groups: Vec<Vec<String>> = Vec::with_capacity(term.factors.len());
+        let mut cat_cursor = 0usize;
+
+        for (factor, is_cat) in term.factors.iter().zip(is_cat_flags.iter().copied()) {
+            if is_cat {
+                let var = categorical_factor_var(factor)?.to_owned();
+                let levels =
+                    ensure_categorical_state(&var, raw_cache, kept_rows, categorical_levels)?;
+                let contrast = match factor {
+                    Factor::Categorical { contrast, .. } => {
+                        resolve_contrast_spec(&var, contrast, &levels)?
+                    }
+                    _ => ContrastKind::default(),
+                };
+                let full_rank = full_rank_per_cat[cat_cursor];
+                cat_cursor += 1;
+
+                let f_cols = contrast_column_names(&var, &levels, contrast, full_rank)?;
+                factor_name_groups.push(f_cols.clone());
+                encoded_factors.push(EncodedFactor {
+                    factor: factor.clone(),
+                    categorical: Some(EncodedCategorical {
+                        var,
+                        contrast,
+                        full_rank,
+                        col_names: f_cols,
+                    }),
+                });
+            } else {
+                fit_factor_transform(factor, kept_rows, raw_cache, transforms)?;
+                let f_cols = numeric_factor_col_names(factor);
+                factor_name_groups.push(f_cols);
+                encoded_factors.push(EncodedFactor {
+                    factor: factor.clone(),
+                    categorical: None,
+                });
+            }
+        }
+
+        col_names.extend(cartesian_col_names(&factor_name_groups));
+        encoded_terms.push(EncodedTerm {
+            factors: encoded_factors,
+        });
+    }
+
+    Ok(EncodedBlock {
+        has_intercept,
+        terms: encoded_terms,
+        col_names,
+    })
+}
+
+fn numeric_factor_col_names(factor: &Factor) -> Vec<String> {
+    let base = factor.canonical_name();
+    match factor {
+        Factor::Poly { degree, .. } => (1..=*degree).map(|d| format!("{base}[{d}]")).collect(),
+        Factor::BSpline { df, .. } | Factor::NaturalSpline { df, .. } => {
+            (1..=*df).map(|d| format!("{base}[{d}]")).collect()
+        }
+        _ => vec![base],
+    }
+}
+
+fn cartesian_col_names(groups: &[Vec<String>]) -> Vec<String> {
+    let mut acc = vec![String::new()];
+    for (g_idx, grp) in groups.iter().enumerate() {
+        let mut next = Vec::with_capacity(acc.len() * grp.len());
+        for prefix in &acc {
+            for item in grp {
+                if g_idx == 0 {
+                    next.push(item.clone());
+                } else {
+                    next.push(format!("{prefix}:{item}"));
+                }
+            }
+        }
+        acc = next;
+    }
+    acc
+}
+
+fn eval_fitted_scalar_factor(
+    factor: &Factor,
+    kept_rows: &[usize],
+    raw_cache: &RawEvalCache,
+    transforms: &IndexMap<String, FittedTransform>,
+) -> SoResult<Vec<f64>> {
+    let raw = raw_cache.get_numeric_factor(factor)?;
+    let key = factor.canonical_name();
+    match factor {
+        Factor::Center(_) => {
+            let Some(FittedTransform::Center { mean }) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted center state for `{key}`"
+                )));
+            };
+            Ok(kept_rows.iter().map(|&r| raw[r] - mean).collect())
+        }
+        Factor::Scale(_) => {
+            let Some(FittedTransform::Scale { mean, std }) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted scale state for `{key}`"
+                )));
+            };
+            Ok(kept_rows.iter().map(|&r| (raw[r] - mean) / std).collect())
+        }
+        _ => Ok(kept_rows.iter().map(|&r| raw[r]).collect()),
+    }
+}
+
+/// Evaluate a single [`EncodedFactor`] into a list of column vectors (each of length `kept_rows.len()`).
+fn eval_encoded_factor_cols(
+    ef: &EncodedFactor,
+    kept_rows: &[usize],
+    raw_cache: &RawEvalCache,
+    categorical_levels: &IndexMap<String, CategoricalState>,
+    transforms: &IndexMap<String, FittedTransform>,
+) -> SoResult<Vec<Vec<f64>>> {
+    let n_kept = kept_rows.len();
+    if let Some(cat) = &ef.categorical {
+        let state = categorical_levels.get(&cat.var).ok_or_else(|| {
+            SoError::FormulaError(format!(
+                "missing fitted levels for categorical `{}`",
+                cat.var
+            ))
+        })?;
+        let (table_data, ncols) =
+            contrast_table_row_major(cat.contrast, state.levels.len(), cat.full_rank)?;
+        let level_index: BTreeMap<&str, usize> = state
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, lv)| (lv.as_str(), i))
+            .collect();
+        let labels = raw_cache.get_categorical_labels(&cat.var)?;
+
+        let mut cols = vec![vec![0.0_f64; n_kept]; ncols];
+        for (out_row, &src_row) in kept_rows.iter().enumerate() {
+            match &labels[src_row] {
+                None => {
+                    for col in &mut cols {
+                        col[out_row] = f64::NAN;
+                    }
+                }
+                Some(lv) => {
+                    let &lv_idx = level_index.get(lv.as_str()).ok_or_else(|| {
+                        SoError::InvalidInput(format!(
+                            "unseen category level `{lv}` in column `{}` (known levels: {:?})",
+                            cat.var, state.levels
+                        ))
+                    })?;
+                    let base = lv_idx * ncols;
+                    for (c, col) in cols.iter_mut().enumerate() {
+                        col[out_row] = table_data[base + c];
+                    }
+                }
+            }
+        }
+        return Ok(cols);
+    }
+
+    let key = ef.factor.canonical_name();
+    match &ef.factor {
+        Factor::Poly { .. } => {
+            let Some(FittedTransform::Poly(poly)) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted poly state for `{key}`"
+                )));
+            };
+            let raw = raw_cache.get_numeric_factor(&ef.factor)?;
+            let mut cols = vec![vec![0.0_f64; n_kept]; poly.degree];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                let x = raw[src_row];
+                if !x.is_finite() {
+                    for col in &mut cols {
+                        col[out_row] = f64::NAN;
+                    }
+                } else {
+                    let row_vals = poly.eval_scalar(x);
+                    for (c, &val) in row_vals.iter().enumerate() {
+                        cols[c][out_row] = val;
+                    }
+                }
+            }
+            Ok(cols)
+        }
+        Factor::BSpline { .. } => {
+            let Some(FittedTransform::BSpline(bs)) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted B-spline state for `{key}`"
+                )));
+            };
+            let raw = raw_cache.get_numeric_factor(&ef.factor)?;
+            let mut cols = vec![vec![0.0_f64; n_kept]; bs.df()];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                let x = raw[src_row];
+                if !x.is_finite() {
+                    for col in &mut cols {
+                        col[out_row] = f64::NAN;
+                    }
+                } else {
+                    let row_vals = bs.eval_scalar(x);
+                    for (c, &val) in row_vals.iter().enumerate() {
+                        cols[c][out_row] = val;
+                    }
+                }
+            }
+            Ok(cols)
+        }
+        Factor::NaturalSpline { .. } => {
+            let Some(FittedTransform::NaturalSpline(ns)) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted natural spline state for `{key}`"
+                )));
+            };
+            let raw = raw_cache.get_numeric_factor(&ef.factor)?;
+            let mut cols = vec![vec![0.0_f64; n_kept]; ns.df()];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                let x = raw[src_row];
+                if !x.is_finite() {
+                    for col in &mut cols {
+                        col[out_row] = f64::NAN;
+                    }
+                } else {
+                    let row_vals = ns.eval_scalar(x);
+                    for (c, &val) in row_vals.iter().enumerate() {
+                        cols[c][out_row] = val;
+                    }
+                }
+            }
+            Ok(cols)
+        }
+        _ => {
+            let col = eval_fitted_scalar_factor(&ef.factor, kept_rows, raw_cache, transforms)?;
+            Ok(vec![col])
+        }
+    }
+}
+
+fn eval_encoded_block(
+    block: &EncodedBlock,
+    kept_rows: &[usize],
+    raw_cache: &RawEvalCache,
+    categorical_levels: &IndexMap<String, CategoricalState>,
+    transforms: &IndexMap<String, FittedTransform>,
+) -> SoResult<Mat<f64>> {
+    let n_kept = kept_rows.len();
+    let mut columns: Vec<Vec<f64>> = Vec::with_capacity(block.col_names.len());
+    if block.has_intercept {
+        columns.push(vec![1.0_f64; n_kept]);
+    }
+
+    for term in &block.terms {
+        let mut term_cols: Vec<Vec<f64>> = vec![vec![1.0_f64; n_kept]];
+        for (f_idx, ef) in term.factors.iter().enumerate() {
+            let f_cols =
+                eval_encoded_factor_cols(ef, kept_rows, raw_cache, categorical_levels, transforms)?;
+            if f_idx == 0 {
+                term_cols = f_cols;
+            } else {
+                let mut next = Vec::with_capacity(term_cols.len() * f_cols.len());
+                for left in &term_cols {
+                    for right in &f_cols {
+                        let prod: Vec<f64> = left
+                            .iter()
+                            .zip(right.iter())
+                            .map(|(&a, &b)| a * b)
+                            .collect();
+                        next.push(prod);
+                    }
+                }
+                term_cols = next;
+            }
+        }
+        columns.extend(term_cols);
+    }
+
+    let ncols = columns.len();
+    let mut mat = Mat::<f64>::zeros(n_kept, ncols);
+    for (j, col) in columns.iter().enumerate() {
+        for (i, &val) in col.iter().enumerate() {
+            mat[(i, j)] = val;
+        }
+    }
+    Ok(mat)
+}
+
+fn eval_offsets(
+    offsets: &[ArithExpr],
+    table: &TableView<'_>,
+    nrows: usize,
+    kept_rows: &[usize],
+) -> SoResult<Option<Vec<f64>>> {
+    if offsets.is_empty() {
+        return Ok(None);
+    }
+    let mut total = vec![0.0_f64; kept_rows.len()];
+    for expr in offsets {
+        let vals = eval_arith_expr(expr, table, nrows)?;
+        for (out_i, &src_i) in kept_rows.iter().enumerate() {
+            total[out_i] += vals[src_i];
+        }
+    }
+    Ok(Some(total))
+}
+
+fn fit_contiguous_group_codes(
+    name: &str,
+    labels: &[Option<String>],
+    declared: Option<&[String]>,
+    kept_rows: &[usize],
+) -> SoResult<(Vec<String>, Vec<usize>)> {
+    let mut observed: BTreeSet<&str> = BTreeSet::new();
+    for &r in kept_rows {
+        let lv = labels[r]
+            .as_deref()
+            .ok_or_else(|| SoError::NonFiniteInput {
+                name: name.to_owned(),
+                index: r,
+            })?;
+        observed.insert(lv);
+    }
+
+    let levels: Vec<String> = if let Some(decl) = declared {
+        decl.iter()
+            .filter(|lv| observed.contains(lv.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        observed.into_iter().map(str::to_owned).collect()
+    };
+
+    let code_map: BTreeMap<&str, usize> = levels
+        .iter()
+        .enumerate()
+        .map(|(idx, lv)| (lv.as_str(), idx))
+        .collect();
+    let mut codes = Vec::with_capacity(kept_rows.len());
+    for &r in kept_rows {
+        let lv = labels[r]
+            .as_deref()
+            .ok_or_else(|| SoError::NonFiniteInput {
+                name: name.to_owned(),
+                index: r,
+            })?;
+        let &code = code_map.get(lv).ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "group label `{lv}` missing from dictionary `{name}`"
+            ))
+        })?;
+        codes.push(code);
+    }
+    Ok((levels, codes))
+}
+
+fn map_labels_to_fitted_codes(
+    name: &str,
+    labels: &[Option<String>],
+    kept_rows: &[usize],
+    fitted_levels: &[String],
+    kind_label: &str,
+) -> SoResult<Vec<usize>> {
+    let code_map: BTreeMap<&str, usize> = fitted_levels
+        .iter()
+        .enumerate()
+        .map(|(idx, lv)| (lv.as_str(), idx))
+        .collect();
+    let mut codes = Vec::with_capacity(kept_rows.len());
+    for &r in kept_rows {
+        let lv = labels[r]
+            .as_deref()
+            .ok_or_else(|| SoError::NonFiniteInput {
+                name: name.to_owned(),
+                index: r,
+            })?;
+        let &code = code_map.get(lv).ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "unseen {kind_label} level `{lv}` in `{name}` (known levels: {fitted_levels:?})"
+            ))
+        })?;
+        codes.push(code);
+    }
+    Ok(codes)
+}
+
+#[cfg(test)]
+mod tests {
+    use so_core::{OwnedColumn, Table};
+
+    use super::*;
+
+    fn sample_table() -> Table {
+        Table::from_columns([
+            (
+                "y",
+                OwnedColumn::F64(vec![1.2, 2.5, 3.1, 4.8, 5.0, 6.4, 7.2, 8.9]),
+            ),
+            (
+                "x1",
+                OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            ),
+            (
+                "x2",
+                OwnedColumn::F64(vec![2.0, 1.5, 4.0, 3.5, 6.0, 5.5, 8.0, 7.5]),
+            ),
+            (
+                "region",
+                OwnedColumn::from_strings(&[
+                    "west", "east", "north", "east", "west", "north", "east", "west",
+                ]),
+            ),
+            (
+                "tier",
+                OwnedColumn::from_strings(&["b", "a", "a", "b", "a", "b", "a", "b"]),
+            ),
+            (
+                "firm",
+                OwnedColumn::I64(vec![10, 10, 20, 20, 30, 30, 10, 20]),
+            ),
+            (
+                "year",
+                OwnedColumn::I64(vec![2020, 2021, 2020, 2021, 2020, 2021, 2020, 2021]),
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn orthogonal_poly_matches_r_orthonormality_and_stateful_eval() {
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let poly = PolyState::fit(&x, 3, false).unwrap();
+        let mat = poly.eval(&x).unwrap();
+        assert_eq!(mat.shape(), (8, 3));
+
+        // Zero mean, unit norm, pairwise orthogonal
+        for c1 in 0..3 {
+            let mean: f64 = (0..8).map(|r| mat[(r, c1)]).sum();
+            assert!(mean.abs() < 1e-14, "col {c1} mean = {mean}");
+            for c2 in 0..3 {
+                let dot: f64 = (0..8).map(|r| mat[(r, c1)] * mat[(r, c2)]).sum();
+                let target = if c1 == c2 { 1.0 } else { 0.0 };
+                assert!(
+                    (dot - target).abs() < 1e-13,
+                    "gram({c1}, {c2}) = {dot}, expected {target}"
+                );
+            }
+        }
+
+        // Exact R poly(1:4, 3) values
+        let p4 = PolyState::fit(&[1.0, 2.0, 3.0, 4.0], 3, false).unwrap();
+        let m4 = p4.eval(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let inv_s20 = 1.0 / 20.0_f64.sqrt();
+        assert!((m4[(0, 0)] - (-3.0 * inv_s20)).abs() < 1e-14);
+        assert!((m4[(0, 1)] - 0.5).abs() < 1e-14);
+        assert!((m4[(0, 2)] - (-inv_s20)).abs() < 1e-14);
+        // Stateful single-point evaluation reproduces training row 1 exactly
+        let single = p4.eval(&[2.0]).unwrap();
+        for c in 0..3 {
+            assert!((single[(0, c)] - m4[(1, c)]).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn wilkinson_no_intercept_categorical_full_rank_rules() {
+        let tbl = sample_table();
+        let view = tbl.as_view();
+
+        // With intercept: 1 + (3 - 1) + (2 - 1) = 4 cols
+        let f_int = Formula::parse("y ~ region + tier").unwrap();
+        let dm_int = f_int.materialize(&view, MissingPolicy::Raise).unwrap();
+        assert_eq!(
+            dm_int.col_names,
+            vec![
+                "(Intercept)",
+                "region[T.north]",
+                "region[T.west]",
+                "tier[T.b]"
+            ]
+        );
+        assert_eq!(dm_int.ncols(), 4);
+
+        // Without intercept: first factor `region` gets full 3 dummies, `tier` gets reduced 1 dummy -> 4 cols (full rank!)
+        let f_noint = Formula::parse("y ~ 0 + region + tier").unwrap();
+        let dm_noint = f_noint.materialize(&view, MissingPolicy::Raise).unwrap();
+        assert_eq!(
+            dm_noint.col_names,
+            vec!["region[east]", "region[north]", "region[west]", "tier[T.b]"]
+        );
+        assert_eq!(dm_noint.ncols(), 4);
+
+        // Nested `region / tier` with intercept: 1 + (3 - 1) + 3*(2 - 1) = 6 cols
+        let f_nest = Formula::parse("y ~ region / tier").unwrap();
+        let dm_nest = f_nest.materialize(&view, MissingPolicy::Raise).unwrap();
+        assert_eq!(dm_nest.ncols(), 6);
+    }
+
+    #[test]
+    fn dot_expansion_and_subtraction_materialize_correctly() {
+        let tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+            ("a", OwnedColumn::F64(vec![1.0, 0.0, 2.0, 3.0])),
+            ("b", OwnedColumn::F64(vec![4.0, 5.0, 6.0, 7.0])),
+            ("c", OwnedColumn::F64(vec![2.0, 3.0, 1.0, 0.0])),
+        ])
+        .unwrap();
+        let view = tbl.as_view();
+
+        let dm_all = Formula::parse("y ~ .")
+            .unwrap()
+            .materialize(&view, MissingPolicy::Raise)
+            .unwrap();
+        assert_eq!(dm_all.col_names, vec!["(Intercept)", "a", "b", "c"]);
+
+        let dm_sub = Formula::parse("y ~ . - b")
+            .unwrap()
+            .materialize(&view, MissingPolicy::Raise)
+            .unwrap();
+        assert_eq!(dm_sub.col_names, vec!["(Intercept)", "a", "c"]);
+    }
+
+    #[test]
+    fn stateful_encoding_transform_matches_training_and_handles_test_subset() {
+        let train = sample_table();
+        let f = Formula::parse(
+            "y ~ center(x1) + scale(x2) + poly(x1, 2) + bs(x1, 4) + ns(x2, 3) + C(region, Sum) + offset(log(x1))",
+        )
+        .unwrap();
+        let train_dm = f
+            .materialize(&train.as_view(), MissingPolicy::Raise)
+            .unwrap();
+
+        // Transform the first 2 rows as a test table WITHOUT `y` and with only 2 of the 3 `region` levels!
+        let test = Table::from_columns([
+            ("x1", OwnedColumn::F64(vec![1.0, 2.0])),
+            ("x2", OwnedColumn::F64(vec![2.0, 1.5])),
+            ("region", OwnedColumn::from_strings(&["west", "east"])),
+        ])
+        .unwrap();
+        let pred_dm = train_dm.encoding.transform(&test.as_view()).unwrap();
+
+        assert!(pred_dm.y.is_none());
+        assert_eq!(pred_dm.col_names, train_dm.col_names);
+        assert_eq!(pred_dm.nrows(), 2);
+        assert_eq!(pred_dm.ncols(), train_dm.ncols());
+
+        for r in 0..2 {
+            for c in 0..train_dm.ncols() {
+                assert!(
+                    (pred_dm.x[(r, c)] - train_dm.x[(r, c)]).abs() < 1e-13,
+                    "train/test transform drift at ({r}, {c}) col `{}`: {} vs {}",
+                    train_dm.col_names[c],
+                    pred_dm.x[(r, c)],
+                    train_dm.x[(r, c)]
+                );
+            }
+        }
+        assert_eq!(
+            pred_dm.offset.as_ref().unwrap()[0],
+            train_dm.offset.as_ref().unwrap()[0]
+        );
+        assert_eq!(
+            pred_dm.offset.as_ref().unwrap()[1],
+            train_dm.offset.as_ref().unwrap()[1]
+        );
+
+        // Unseen category level in test fails loudly
+        let bad_test = Table::from_columns([
+            ("x1", OwnedColumn::F64(vec![1.0])),
+            ("x2", OwnedColumn::F64(vec![2.0])),
+            ("region", OwnedColumn::from_strings(&["south"])),
+        ])
+        .unwrap();
+        assert!(matches!(
+            train_dm.encoding.transform(&bad_test.as_view()),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn missing_policy_and_lag_diff_row_masking() {
+        let tbl = Table::from_columns([
+            (
+                "y",
+                OwnedColumn::F64(vec![10.0, 20.0, f64::NAN, 40.0, 50.0, 60.0]),
+            ),
+            ("x", OwnedColumn::F64(vec![1.0, 4.0, 9.0, 16.0, 25.0, 36.0])),
+        ])
+        .unwrap();
+        let view = tbl.as_view();
+
+        let f = Formula::parse("y ~ L(x, 1) + D(x, 1)").unwrap();
+
+        // MissingPolicy::Raise fails on row 0 (NaN from L(x, 1)) or row 2 (NaN in y)
+        assert!(matches!(
+            f.materialize(&view, MissingPolicy::Raise),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        // MissingPolicy::Omit drops row 0 (leading lag/diff NaN) and row 2 (NaN in y)
+        let dm = f.materialize(&view, MissingPolicy::Omit).unwrap();
+        assert_eq!(dm.kept_rows, vec![1, 3, 4, 5]);
+        assert_eq!(dm.col_names, vec!["(Intercept)", "L(x, 1)", "D(x, 1)"]);
+        // Row 1: x[1]=4, L(x,1)=1, D(x,1)=3
+        assert_eq!(dm.x[(0, 1)], 1.0);
+        assert_eq!(dm.x[(0, 2)], 3.0);
+        // Row 3: x[3]=16, L(x,1)=9, D(x,1)=7
+        assert_eq!(dm.x[(1, 1)], 9.0);
+        assert_eq!(dm.x[(1, 2)], 7.0);
+        assert_eq!(dm.y.as_ref().unwrap()[0], 20.0);
+        assert_eq!(dm.y.as_ref().unwrap()[1], 40.0);
+
+        // MissingPolicy::Propagate keeps all 6 rows with NaNs preserved
+        let dm_prop = f.materialize(&view, MissingPolicy::Propagate).unwrap();
+        assert_eq!(dm_prop.kept_rows, vec![0, 1, 2, 3, 4, 5]);
+        assert!(dm_prop.x[(0, 1)].is_nan());
+        assert!(dm_prop.y.as_ref().unwrap()[2].is_nan());
+    }
+
+    #[test]
+    fn fe_iv_and_mixed_effects_materialize_contiguous_codes() {
+        let tbl = sample_table();
+        let view = tbl.as_view();
+
+        let dm_fe_iv = Formula::parse("y ~ x1 | firm + year | (x2 ~ I(x1^2))")
+            .unwrap()
+            .materialize(&view, MissingPolicy::Raise)
+            .unwrap();
+        assert_eq!(dm_fe_iv.col_names, vec!["x1"]);
+        assert_eq!(dm_fe_iv.fe_groups.len(), 2);
+        assert_eq!(dm_fe_iv.fe_groups[0].0, "firm");
+        assert_eq!(dm_fe_iv.fe_groups[0].1, vec![0, 0, 1, 1, 2, 2, 0, 1]);
+        assert_eq!(dm_fe_iv.fe_groups[1].0, "year");
+        assert_eq!(dm_fe_iv.fe_groups[1].1, vec![0, 1, 0, 1, 0, 1, 0, 1]);
+        let (endog, endog_names) = dm_fe_iv.iv_endog.as_ref().unwrap();
+        assert_eq!(endog_names, &vec!["x2".to_owned()]);
+        assert_eq!(endog.shape(), (8, 1));
+        let (instr, instr_names) = dm_fe_iv.iv_instruments.as_ref().unwrap();
+        assert_eq!(instr_names, &vec!["I(x1^2)".to_owned()]);
+        assert_eq!(instr[(2, 0)], 9.0);
+
+        let dm_re = Formula::parse("y ~ x1 + (1 + x1 || firm) + (1 | firm/year)")
+            .unwrap()
+            .materialize(&view, MissingPolicy::Raise)
+            .unwrap();
+        // 2 uncorrelated blocks from `(1 + x1 || firm)` + 2 nested blocks from `(1 | firm/year)`
+        assert_eq!(dm_re.random_effects.len(), 4);
+        assert_eq!(dm_re.random_effects[0].col_names, vec!["(Intercept)"]);
+        assert!(!dm_re.random_effects[0].correlated);
+        assert_eq!(dm_re.random_effects[1].col_names, vec!["x1"]);
+        assert!(!dm_re.random_effects[1].correlated);
+        assert_eq!(dm_re.random_effects[2].group_name, "firm");
+        assert_eq!(dm_re.random_effects[3].group_name, "firm:year");
+        assert_eq!(dm_re.random_effects[3].group_levels.len(), 6);
+    }
+}

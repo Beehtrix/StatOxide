@@ -1,0 +1,19 @@
+[package]
+name = "so-optim"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles numerical optimization kernel for StatOxide (1D root/min, Wolfe line search, Nelder-Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Trust-Region Newton-CG, Levenberg-Marquardt, QR-IRLS, ElasticNet CD, FISTA, and Mehrotra IPM LP/QP)."
+
+[dependencies]
+serde.workspace = true
+so-core.workspace = true
+so-linalg.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
