@@ -22,6 +22,7 @@ use so_bayes::{
     PredictiveSamples, PsisLooResult, SavageDickeyResult, SigmaPrior, SliceConfig, SmcConfig,
     SmcKernel, SmcResult, WaicResult, WeightMethod,
 };
+use so_core::SoRng;
 
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_i64_vec, vec_f64_to_pyarray1,
@@ -144,7 +145,7 @@ fn extract_chains_2d(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
     ))
 }
 
-fn extract_3d_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<f64>>>> {
+fn try_extract_3d_numpy(obj: &Bound<'_, PyAny>) -> Option<Vec<Vec<Vec<f64>>>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
         let view = arr.as_array();
         let shape = arr.shape();
@@ -161,7 +162,7 @@ fn extract_3d_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<f64>>>> {
             }
             out.push(chain);
         }
-        return Ok(out);
+        return Some(out);
     }
     if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f32>>() {
         let view = arr.as_array();
@@ -179,6 +180,13 @@ fn extract_3d_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<f64>>>> {
             }
             out.push(chain);
         }
+        return Some(out);
+    }
+    None
+}
+
+fn extract_3d_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<f64>>>> {
+    if let Some(out) = try_extract_3d_numpy(obj) {
         return Ok(out);
     }
     if let Ok(nested) = obj.extract::<Vec<Vec<Vec<f64>>>>() {
@@ -198,6 +206,41 @@ fn extract_3d_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<f64>>>> {
     }
     Err(PyTypeError::new_err(
         "expected a 3D float64 NumPy array (n_chains, n_draws, n_obs) or 2D array (n_draws, n_obs)",
+    ))
+}
+
+enum UnconstrainedDrawsInput {
+    Rank1(Vec<Vec<Vec<f64>>>),
+    Rank2(Vec<Vec<Vec<f64>>>),
+    Rank3(Vec<Vec<Vec<f64>>>),
+}
+
+fn extract_unconstrained_draws(obj: &Bound<'_, PyAny>) -> PyResult<UnconstrainedDrawsInput> {
+    if let Some(out) = try_extract_3d_numpy(obj) {
+        return Ok(UnconstrainedDrawsInput::Rank3(out));
+    }
+    if let Ok(arr2) = Array2F64::extract(obj) {
+        let m = arr2.as_mat_ref()?;
+        let mut chain = Vec::with_capacity(m.nrows());
+        for i in 0..m.nrows() {
+            let mut row = Vec::with_capacity(m.ncols());
+            for j in 0..m.ncols() {
+                row.push(m[(i, j)]);
+            }
+            chain.push(row);
+        }
+        return Ok(UnconstrainedDrawsInput::Rank2(vec![chain]));
+    }
+    if let Ok(arr1) = Array1F64::extract(obj) {
+        return Ok(UnconstrainedDrawsInput::Rank1(vec![vec![
+            arr1.as_slice()?.to_vec(),
+        ]]));
+    }
+    if let Ok(nested) = obj.extract::<Vec<Vec<Vec<f64>>>>() {
+        return Ok(UnconstrainedDrawsInput::Rank3(nested));
+    }
+    Err(PyTypeError::new_err(
+        "expected a 1D (D,), 2D (n_draws, D), or 3D (n_chains, n_draws, D) float64 array or InferenceData",
     ))
 }
 
@@ -1656,6 +1699,79 @@ impl PyCompiledModel {
         Ok(vec_f64_to_pyarray1(py, out))
     }
 
+    /// Evaluate exact pointwise observation log-likelihoods for unconstrained draws `u`.
+    ///
+    /// Accepts a 1D vector `(D,)`, 2D matrix `(n_draws, D)`, 3D tensor
+    /// `(n_chains, n_draws, D)`, or an [`InferenceData`] object, returning an array with
+    /// matching leading shape `(n_obs,)`, `(n_draws, n_obs)`, or
+    /// `(n_chains, n_draws, n_obs)`.
+    #[pyo3(signature = (u,))]
+    fn eval_pointwise_log_lik<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Ok(idata) = u.cast::<PyInferenceData>() {
+            let draws = &idata.get().idata.unconstrained_draws;
+            let ll = py
+                .detach(|| self.model.eval_pointwise_log_lik(draws))
+                .map_err(so_err_to_py)?;
+            return Ok(vec3_f64_to_pyarray3(py, &ll)?.into_any());
+        }
+        match extract_unconstrained_draws(u)? {
+            UnconstrainedDrawsInput::Rank1(draws) => {
+                let ll = py
+                    .detach(|| self.model.eval_pointwise_log_lik(&draws))
+                    .map_err(so_err_to_py)?;
+                let row = ll
+                    .into_iter()
+                    .next()
+                    .and_then(|c| c.into_iter().next())
+                    .unwrap_or_default();
+                Ok(vec_f64_to_pyarray1(py, row).into_any())
+            }
+            UnconstrainedDrawsInput::Rank2(draws) => {
+                let ll = py
+                    .detach(|| self.model.eval_pointwise_log_lik(&draws))
+                    .map_err(so_err_to_py)?;
+                let rows = ll.first().map_or(&[][..], Vec::as_slice);
+                Ok(vec_vec_f64_to_pyarray2(py, rows)?.into_any())
+            }
+            UnconstrainedDrawsInput::Rank3(draws) => {
+                let ll = py
+                    .detach(|| self.model.eval_pointwise_log_lik(&draws))
+                    .map_err(so_err_to_py)?;
+                Ok(vec3_f64_to_pyarray3(py, &ll)?.into_any())
+            }
+        }
+    }
+
+    /// Draw `n_draws` ancestral prior samples in unconstrained coordinates `(n_draws, D)`.
+    #[pyo3(signature = (n_draws = 500, seed = 42))]
+    fn sample_prior_unconstrained<'py>(
+        &self,
+        py: Python<'py>,
+        n_draws: usize,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        if n_draws == 0 {
+            return Err(PyValueError::new_err(
+                "sample_prior_unconstrained requires n_draws >= 1",
+            ));
+        }
+        let draws = py
+            .detach(|| -> so_core::SoResult<Vec<Vec<f64>>> {
+                let mut rng = SoRng::seed(seed);
+                let mut out = Vec::with_capacity(n_draws);
+                for _ in 0..n_draws {
+                    out.push(self.model.sample_prior_unconstrained(&mut rng)?);
+                }
+                Ok(out)
+            })
+            .map_err(so_err_to_py)?;
+        vec_vec_f64_to_pyarray2(py, &draws)
+    }
+
     /// Sample from the posterior using dynamic multinomial NUTS.
     #[pyo3(signature = (
         n_draws = 1000,
@@ -2358,6 +2474,44 @@ fn fit_hierarchical_normal<'py>(
     preset_result_to_dict(py, res)
 }
 
+/// Build the compiled hierarchical Normal-Normal shrinkage model (Eight Schools)
+/// in centered (`centered=True`) or non-centered (`centered=False`, default)
+/// parameterization without running MCMC.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    sigma,
+    centered = false,
+    mu_prior_sd = 5.0,
+    tau_prior_scale = 5.0,
+    mu_prior_loc = 0.0,
+))]
+fn hierarchical_normal_model(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    sigma: &Bound<'_, PyAny>,
+    centered: bool,
+    mu_prior_sd: f64,
+    tau_prior_scale: f64,
+    mu_prior_loc: f64,
+) -> PyResult<PyCompiledModel> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let sh = Array1F64::extract(sigma)?;
+    let ss = sh.as_slice()?;
+    let cfg = HierarchicalNormalConfig {
+        centered,
+        mu_prior_loc,
+        mu_prior_scale: mu_prior_sd,
+        tau_prior_scale,
+        ..HierarchicalNormalConfig::default()
+    };
+    let model = py
+        .detach(|| so_bayes::hierarchical_normal_model_configured(ys, ss, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyCompiledModel { model })
+}
+
 // ============================================================================
 // Standalone ArviZ-Grade Diagnostics
 // ============================================================================
@@ -2447,6 +2601,26 @@ fn psis_loo<'py>(py: Python<'py>, log_lik_3d: &Bound<'py, PyAny>) -> PyResult<Bo
         .detach(|| so_bayes::psis_loo(&ll))
         .map_err(so_err_to_py)?;
     psis_loo_to_dict(py, res)
+}
+
+/// Apply Pareto-Smoothed Importance Sampling (PSIS) tail smoothing to raw 1D log
+/// importance weights, returning `{"smoothed_log_weights", "pareto_k"}`.
+#[pyfunction]
+#[pyo3(signature = (log_weights, r_eff = 1.0))]
+fn psis_smooth_log_weights<'py>(
+    py: Python<'py>,
+    log_weights: &Bound<'py, PyAny>,
+    r_eff: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let lh = Array1F64::extract(log_weights)?;
+    let ls = lh.as_slice()?;
+    let (smoothed, pareto_k) = py
+        .detach(|| so_bayes::psis_smooth_log_weights(ls, r_eff))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("smoothed_log_weights", vec_f64_to_pyarray1(py, smoothed))?;
+    out.set_item("pareto_k", pareto_k)?;
+    Ok(out)
 }
 
 /// Compute WAIC directly on a 3D log-likelihood array `(n_chains, n_draws, n_obs)`.
@@ -2607,6 +2781,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(bayesian_linear_regression, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bayesian_logistic_regression, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_hierarchical_normal, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hierarchical_normal_model, &sub)?)?;
     // Standalone ArviZ-grade diagnostics & model comparison
     sub.add_function(wrap_pyfunction!(r_hat, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ess_bulk, &sub)?)?;
@@ -2617,6 +2792,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(eti, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bfmi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(psis_loo, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(psis_smooth_log_weights, &sub)?)?;
     sub.add_function(wrap_pyfunction!(waic, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compare_models, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bayes_factor, &sub)?)?;

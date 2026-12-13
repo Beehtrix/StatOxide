@@ -12,23 +12,24 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyList};
 use rayon::prelude::*;
-use so_core::{SoError, validate_finite_slice};
+use so_core::{HacKernel, SoError, SoRng, validate_finite_slice};
 use so_linalg::Mat;
 use so_tsa::{
-    AcfResult, AdfResult, AdfTrend, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel, ArimaOrder,
-    AutoArima, AutoArimaConfig, AutoArimaCriterion, BnsJumpTestResult, CriticalValues, DccConfig,
-    DccGarch, DccGarchFit, DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend, DfmConfig,
-    DfmFit, DynamicFactorModel, EngleGrangerResult, EtsConfig, EtsError, EtsFit, EtsModel,
-    EtsSeasonal, EtsSpec, EtsTrend, ForecastResult, GarchConfig, GarchFit, GarchForecast,
-    GarchModel, GrangerResult, HamiltonFilterResult, InnovationDist, IrfBootstrapConfig, IrfResult,
-    JohansenDetOrder, JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues,
-    KpssResult, KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult,
-    MarkovSwitchingConfig, MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat,
-    MeanSpec, MstlConfig, MstlResult, PhillipsPerronResult, SeasonalOrder, SpaConfig, SpaResult,
-    SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit, SvarIdent,
-    SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult, UcConfig, UcFit,
-    UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarModel, VarOrderSelection, VarTrend,
-    VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
+    AcfResult, AdfResult, AdfTrend, ArEstimate, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel,
+    ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BdsResult, BnsJumpTestResult,
+    CointRegConfig, CointRegFit, CointTrend, CriticalValues, DccConfig, DccGarch, DccGarchFit,
+    DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend, DfmConfig, DfmFit, DynamicFactorModel,
+    EngleGrangerResult, EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend,
+    ForecastResult, GarchConfig, GarchFit, GarchForecast, GarchModel, GrangerResult,
+    HamiltonFilterResult, InnovationDist, IrfBootstrapConfig, IrfResult, JohansenDetOrder,
+    JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues, KpssResult,
+    KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig,
+    MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec, MstlConfig,
+    MstlResult, PhillipsOuliarisResult, PhillipsPerronResult, PoTestType, SeasonalOrder, SpaConfig,
+    SpaResult, SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit,
+    SvarIdent, SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult, UcConfig,
+    UcFit, UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarModel, VarOrderSelection,
+    VarTrend, VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
     ZivotAndrewsResult,
 };
 
@@ -36,7 +37,7 @@ use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
     vec_f64_to_pyarray1, vec_mat_to_pyarray3, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
-use crate::{hypothesis_test_to_dict, so_err_to_py};
+use crate::{conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py};
 
 // ============================================================================
 // Parsing & marshaling helpers
@@ -301,6 +302,50 @@ fn parse_mcs_stat(name: &str) -> PyResult<McsStat> {
     }
 }
 
+fn parse_coint_trend(name: &str) -> PyResult<CointTrend> {
+    match name.to_ascii_lowercase().as_str() {
+        "n" | "nc" | "none" | "no_const" | "no-const" => Ok(CointTrend::NoConst),
+        "c" | "const" | "constant" => Ok(CointTrend::Const),
+        "ct" | "const_trend" | "const-trend" | "trend" => Ok(CointTrend::ConstTrend),
+        other => Err(PyValueError::new_err(format!(
+            "invalid cointegration trend `{other}` (expected 'n', 'c', or 'ct')"
+        ))),
+    }
+}
+
+fn coint_trend_str(t: CointTrend) -> &'static str {
+    match t {
+        CointTrend::NoConst => "n",
+        CointTrend::Const => "c",
+        CointTrend::ConstTrend => "ct",
+    }
+}
+
+fn parse_po_test_type(name: &str) -> PyResult<PoTestType> {
+    match name.to_ascii_lowercase().as_str() {
+        "zt" | "z_t" | "z-t" => Ok(PoTestType::Zt),
+        "za" | "z_a" | "z-a" | "z_alpha" | "z-alpha" => Ok(PoTestType::Za),
+        other => Err(PyValueError::new_err(format!(
+            "invalid Phillips-Ouliaris test_type `{other}` (expected 'zt' or 'za')"
+        ))),
+    }
+}
+
+fn po_test_type_str(tt: PoTestType) -> &'static str {
+    match tt {
+        PoTestType::Za => "za",
+        PoTestType::Zt => "zt",
+    }
+}
+
+fn hac_kernel_label(k: HacKernel) -> &'static str {
+    match k {
+        HacKernel::Bartlett => "bartlett",
+        HacKernel::Parzen => "parzen",
+        HacKernel::QuadraticSpectral => "quadratic_spectral",
+    }
+}
+
 /// Convert a 2D array or sequence of 2D arrays into a [`TimeMatrix`].
 fn extract_time_matrix(obj: &Bound<'_, PyAny>) -> PyResult<TimeMatrix> {
     if let Ok(m2) = Array2F64::extract(obj) {
@@ -481,6 +526,44 @@ fn adf_trend_str(t: AdfTrend) -> &'static str {
         AdfTrend::Const => "c",
         AdfTrend::ConstTrend => "ct",
     }
+}
+
+fn ar_estimate_to_dict<'py>(py: Python<'py>, res: ArEstimate) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("rho", vec_f64_to_pyarray1(py, res.rho))?;
+    out.set_item("sigma", res.sigma)?;
+    out.set_item("mean", res.mean)?;
+    out.set_item("pacf", vec_f64_to_pyarray1(py, res.pacf))?;
+    out.set_item("order", res.order)?;
+    out.set_item("n_obs", res.n_obs)?;
+    Ok(out)
+}
+
+fn coint_reg_fit_to_dict<'py>(py: Python<'py>, fit: CointRegFit) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("method", fit.method)?;
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("coint_vector", vec_f64_to_pyarray1(py, fit.coint_vector))?;
+    out.set_item(
+        "det_coefficients",
+        vec_f64_to_pyarray1(py, fit.det_coefficients),
+    )?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("z_values", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("long_run_variance", fit.long_run_variance)?;
+    out.set_item("bandwidth", fit.bandwidth)?;
+    out.set_item("kernel", hac_kernel_label(fit.kernel))?;
+    out.set_item("trend", coint_trend_str(fit.trend))?;
+    out.set_item("lags", fit.lags)?;
+    out.set_item("leads", fit.leads)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_coint_vars", fit.n_coint_vars)?;
+    out.set_item("r_squared", fit.r_squared)?;
+    Ok(out)
 }
 
 fn decompose_to_dict<'py>(py: Python<'py>, res: DecomposeResult) -> PyResult<Bound<'py, PyDict>> {
@@ -1170,6 +1253,273 @@ fn engle_granger_test<'py>(
     Ok(out)
 }
 
+/// Brock–Dechert–Scheinkman–LeBaron (1996) BDS test for i.i.d. independence against linear
+/// or nonlinear serial dependence.
+#[pyfunction]
+#[pyo3(signature = (x, max_dim = 2, epsilon = None, distance = 1.5))]
+fn bds_test<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    max_dim: usize,
+    epsilon: Option<f64>,
+    distance: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let res: BdsResult = py
+        .detach(|| so_tsa::bds_test(xs, max_dim, epsilon, distance))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("dimensions", vec_usize_to_pyarray1(py, res.dimensions)?)?;
+    out.set_item("statistics", vec_f64_to_pyarray1(py, res.statistics))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, res.p_values))?;
+    out.set_item(
+        "correlation_integrals",
+        vec_f64_to_pyarray1(py, res.correlation_integrals),
+    )?;
+    out.set_item("epsilon", res.epsilon)?;
+    out.set_item("n_obs", res.n_obs)?;
+    Ok(out)
+}
+
+/// Estimate an AR(p) model via the Yule–Walker equations.
+#[pyfunction]
+#[pyo3(signature = (x, order = 1, adjusted = false, demean = true))]
+fn yule_walker<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    order: usize,
+    adjusted: bool,
+    demean: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let res = py
+        .detach(|| so_tsa::yule_walker(xs, order, adjusted, demean))
+        .map_err(so_err_to_py)?;
+    ar_estimate_to_dict(py, res)
+}
+
+/// Estimate a guaranteed-stationary AR(p) model via Burg's maximum-entropy recursion.
+#[pyfunction]
+#[pyo3(signature = (x, order = 1, demean = true))]
+fn burg<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    order: usize,
+    demean: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let res = py
+        .detach(|| so_tsa::burg(xs, order, demean))
+        .map_err(so_err_to_py)?;
+    ar_estimate_to_dict(py, res)
+}
+
+/// Andrews (1991) AR(1) plug-in automatic HAC bandwidth selection for a 1D or 2D residual array.
+#[pyfunction]
+#[pyo3(signature = (u, kernel = "bartlett"))]
+fn andrews_bandwidth(py: Python<'_>, u: &Bound<'_, PyAny>, kernel: &str) -> PyResult<f64> {
+    let uh = extract_design_2d(u)?;
+    let uref = uh.as_mat_ref()?;
+    let kern = parse_hac_kernel(kernel)?;
+    py.detach(|| so_tsa::andrews_bandwidth(uref, kern))
+        .map_err(so_err_to_py)
+}
+
+/// Phillips–Ouliaris (1990) residual-based cointegration test (`zt` or `za`).
+#[pyfunction]
+#[pyo3(signature = (y, x, trend = "c", test_type = "zt", lags = None, kernel = "bartlett", bandwidth = None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Phillips-Ouliaris cointegration test options including trend, test_type, kernel, and bandwidth/lags"
+)]
+fn phillips_ouliaris_test<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    trend: &str,
+    test_type: &str,
+    lags: Option<f64>,
+    kernel: &str,
+    bandwidth: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if lags.is_some() && bandwidth.is_some() {
+        return Err(PyValueError::new_err(
+            "phillips_ouliaris_test accepts either `lags` or `bandwidth`, not both",
+        ));
+    }
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let tr = parse_coint_trend(trend)?;
+    let tt = parse_po_test_type(test_type)?;
+    let kern = parse_hac_kernel(kernel)?;
+    let bw = bandwidth.or(lags);
+
+    let res: PhillipsOuliarisResult = py
+        .detach(|| so_tsa::phillips_ouliaris_test(ys, xref, tr, tt, kern, bw))
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("statistic", res.statistic)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item(
+        "critical_values",
+        crit_values_to_dict(py, res.critical_values)?,
+    )?;
+    out.set_item("test_type", po_test_type_str(res.test_type))?;
+    out.set_item("trend", coint_trend_str(res.trend))?;
+    out.set_item("kernel", hac_kernel_label(res.kernel))?;
+    out.set_item("bandwidth", res.bandwidth)?;
+    out.set_item(
+        "coint_coefficients",
+        vec_f64_to_pyarray1(py, res.coint_coefficients),
+    )?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, res.residuals))?;
+    out.set_item("n_vars", res.n_vars)?;
+    out.set_item("n_obs", res.n_obs)?;
+    Ok(out)
+}
+
+/// Stock & Watson (1993) Dynamic OLS (DOLS) cointegrating regression estimator.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    trend = "c",
+    lags = None,
+    leads = None,
+    kernel = "bartlett",
+    bandwidth = None,
+    df_adjust = false,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full CointRegConfig surface for Dynamic OLS"
+)]
+fn fit_dols<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    trend: &str,
+    lags: Option<usize>,
+    leads: Option<usize>,
+    kernel: &str,
+    bandwidth: Option<f64>,
+    df_adjust: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let cfg = CointRegConfig {
+        trend: parse_coint_trend(trend)?,
+        kernel: parse_hac_kernel(kernel)?,
+        bandwidth,
+        lags,
+        leads,
+        df_adjust,
+        alpha,
+    };
+    let fit = py
+        .detach(|| so_tsa::fit_dols(ys, xref, &cfg))
+        .map_err(so_err_to_py)?;
+    coint_reg_fit_to_dict(py, fit)
+}
+
+/// Phillips & Hansen (1990) Fully Modified OLS (FMOLS) cointegrating regression estimator.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    trend = "c",
+    kernel = "bartlett",
+    bandwidth = None,
+    df_adjust = false,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full CointRegConfig surface for Fully Modified OLS"
+)]
+fn fit_fmols<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    trend: &str,
+    kernel: &str,
+    bandwidth: Option<f64>,
+    df_adjust: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let cfg = CointRegConfig {
+        trend: parse_coint_trend(trend)?,
+        kernel: parse_hac_kernel(kernel)?,
+        bandwidth,
+        lags: None,
+        leads: None,
+        df_adjust,
+        alpha,
+    };
+    let fit = py
+        .detach(|| so_tsa::fit_fmols(ys, xref, &cfg))
+        .map_err(so_err_to_py)?;
+    coint_reg_fit_to_dict(py, fit)
+}
+
+/// Park (1992) Canonical Cointegrating Regression (CCR) estimator.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    trend = "c",
+    kernel = "bartlett",
+    bandwidth = None,
+    df_adjust = false,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full CointRegConfig surface for Canonical Cointegrating Regression"
+)]
+fn fit_ccr<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    trend: &str,
+    kernel: &str,
+    bandwidth: Option<f64>,
+    df_adjust: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let cfg = CointRegConfig {
+        trend: parse_coint_trend(trend)?,
+        kernel: parse_hac_kernel(kernel)?,
+        bandwidth,
+        lags: None,
+        leads: None,
+        df_adjust,
+        alpha,
+    };
+    let fit = py
+        .detach(|| so_tsa::fit_ccr(ys, xref, &cfg))
+        .map_err(so_err_to_py)?;
+    coint_reg_fit_to_dict(py, fit)
+}
+
 // ============================================================================
 // 2. Decomposition, Macroeconomic Filters & Spectral Density
 // ============================================================================
@@ -1521,6 +1871,93 @@ fn kalman_smoother<'py>(
         vec_vec_f64_to_pyarray2(py, &res.smoothed_obs_disturbances)?,
     )?;
     out.set_item("lag_one_covs", vec_mat_to_pyarray3(py, &res.lag_one_covs)?)?;
+    Ok(out)
+}
+
+/// Durbin & Koopman (2002) exact Gaussian state-space posterior simulation smoother.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    z,
+    t_mat,
+    r_mat,
+    q_mat,
+    h_mat,
+    init = "diffuse",
+    init_mean = None,
+    init_cov = None,
+    c = None,
+    d = None,
+    n_draws = 1,
+    seed = 42,
+    diffuse_kappa = 1e6,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps complete StateSpaceSpec matrices, initialization, intercepts, and posterior draw count"
+)]
+fn simulation_smoother<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    z: &Bound<'py, PyAny>,
+    t_mat: &Bound<'py, PyAny>,
+    r_mat: &Bound<'py, PyAny>,
+    q_mat: &Bound<'py, PyAny>,
+    h_mat: &Bound<'py, PyAny>,
+    init: &str,
+    init_mean: Option<&Bound<'py, PyAny>>,
+    init_cov: Option<&Bound<'py, PyAny>>,
+    c: Option<&Bound<'py, PyAny>>,
+    d: Option<&Bound<'py, PyAny>>,
+    n_draws: usize,
+    seed: u64,
+    diffuse_kappa: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    if n_draws == 0 {
+        return Err(PyValueError::new_err(
+            "simulation_smoother requires n_draws >= 1",
+        ));
+    }
+    let yh = extract_design_2d(y)?;
+    let yref = yh.as_mat_ref()?;
+    let spec = extract_state_space_spec(
+        z,
+        t_mat,
+        r_mat,
+        q_mat,
+        h_mat,
+        d,
+        c,
+        init,
+        init_mean,
+        init_cov,
+        diffuse_kappa,
+    )?;
+    let draws: Vec<Vec<Vec<f64>>> = py
+        .detach(|| -> so_core::SoResult<_> {
+            let mut rng = SoRng::seed(seed);
+            let mut out_draws = Vec::with_capacity(n_draws);
+            for _ in 0..n_draws {
+                out_draws.push(so_tsa::simulation_smoother(yref, &spec, &mut rng)?);
+            }
+            Ok(out_draws)
+        })
+        .map_err(so_err_to_py)?;
+
+    let t_len = draws.first().map_or(0, Vec::len);
+    let m_dim = draws.first().and_then(|tr| tr.first()).map_or(0, Vec::len);
+    let mut flat = Vec::with_capacity(n_draws * t_len * m_dim);
+    for traj in &draws {
+        for row in traj {
+            flat.extend_from_slice(row);
+        }
+    }
+    let draws_arr = PyArray1::from_vec(py, flat).reshape([n_draws, t_len, m_dim])?;
+    let out = PyDict::new(py);
+    out.set_item("draws", draws_arr)?;
+    out.set_item("n_draws", n_draws)?;
+    out.set_item("n_obs", t_len)?;
+    out.set_item("state_dim", m_dim)?;
     Ok(out)
 }
 
@@ -2538,6 +2975,78 @@ fn realized_kernel(py: Python<'_>, returns: &Bound<'_, PyAny>, bandwidth: usize)
 // 8. Dependent Time-Series Bootstrap, Hansen SPA & Model Confidence Set
 // ============================================================================
 
+struct BootMeanCiSummary {
+    estimate: f64,
+    std_error: f64,
+    lower: f64,
+    upper: f64,
+    replicates: Vec<f64>,
+}
+
+fn eval_block_bootstrap_mean_ci<F>(
+    context: &str,
+    xs: &[f64],
+    alpha: f64,
+    sample_indices: F,
+) -> so_core::SoResult<BootMeanCiSummary>
+where
+    F: FnOnce(usize) -> so_core::SoResult<Vec<Vec<usize>>>,
+{
+    if xs.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context} requires alpha in (0, 1), got {alpha}"
+        )));
+    }
+    validate_finite_slice("x", xs)?;
+    let n = xs.len();
+    let inv_n = 1.0 / (n as f64);
+    let estimate = xs.iter().sum::<f64>() * inv_n;
+    let idx_samples = sample_indices(n)?;
+    let replicates: Vec<f64> = idx_samples
+        .par_iter()
+        .map(|idx| idx.iter().map(|&i| xs[i]).sum::<f64>() * inv_n)
+        .collect();
+    let b_mean = replicates.iter().sum::<f64>() / (replicates.len() as f64);
+    let var = if replicates.len() > 1 {
+        replicates
+            .iter()
+            .map(|&v| {
+                let d = v - b_mean;
+                d * d
+            })
+            .sum::<f64>()
+            / ((replicates.len() - 1) as f64)
+    } else {
+        0.0
+    };
+    let std_error = var.sqrt();
+    let mut sorted = replicates.clone();
+    sorted.sort_by(f64::total_cmp);
+    let q_at = |p: f64| -> f64 {
+        let pos = p * ((sorted.len() - 1) as f64);
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        let frac = pos - (lo as f64);
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    };
+    let lower = q_at(0.5 * alpha);
+    let upper = q_at(1.0 - 0.5 * alpha);
+    Ok(BootMeanCiSummary {
+        estimate,
+        std_error,
+        lower,
+        upper,
+        replicates,
+    })
+}
+
 /// Politis–Romano (1994) Stationary Bootstrap confidence interval for the sample mean.
 #[pyfunction]
 #[pyo3(signature = (x, avg_block_len = 10.0, n_boot = 1000, alpha = 0.05, seed = 42))]
@@ -2551,67 +3060,89 @@ fn stationary_bootstrap_mean_ci<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
-    let (estimate, std_error, lower, upper, replicates) = py
-        .detach(|| -> so_core::SoResult<(f64, f64, f64, f64, Vec<f64>)> {
-            if xs.is_empty() {
-                return Err(SoError::InsufficientObservations {
-                    context: "stationary_bootstrap_mean_ci".to_owned(),
-                    required: 1,
-                    actual: 0,
-                });
-            }
-            if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "stationary_bootstrap_mean_ci requires alpha in (0, 1), got {alpha}"
-                )));
-            }
-            validate_finite_slice("x", xs)?;
-            let n = xs.len();
-            let inv_n = 1.0 / (n as f64);
-            let estimate = xs.iter().sum::<f64>() * inv_n;
-            let idx_samples = so_tsa::stationary_bootstrap(n, avg_block_len, n_boot, seed)?;
-            let replicates: Vec<f64> = idx_samples
-                .par_iter()
-                .map(|idx| idx.iter().map(|&i| xs[i]).sum::<f64>() * inv_n)
-                .collect();
-            let b_mean = replicates.iter().sum::<f64>() / (replicates.len() as f64);
-            let var = if replicates.len() > 1 {
-                replicates
-                    .iter()
-                    .map(|&v| {
-                        let d = v - b_mean;
-                        d * d
-                    })
-                    .sum::<f64>()
-                    / ((replicates.len() - 1) as f64)
-            } else {
-                0.0
-            };
-            let std_error = var.sqrt();
-            let mut sorted = replicates.clone();
-            sorted.sort_by(f64::total_cmp);
-            let q_at = |p: f64| -> f64 {
-                let pos = p * ((sorted.len() - 1) as f64);
-                let lo = pos.floor() as usize;
-                let hi = pos.ceil() as usize;
-                let frac = pos - (lo as f64);
-                sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-            };
-            let lower = q_at(0.5 * alpha);
-            let upper = q_at(1.0 - 0.5 * alpha);
-            Ok((estimate, std_error, lower, upper, replicates))
+    let res = py
+        .detach(|| {
+            eval_block_bootstrap_mean_ci("stationary_bootstrap_mean_ci", xs, alpha, |n| {
+                so_tsa::stationary_bootstrap(n, avg_block_len, n_boot, seed)
+            })
         })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
-    out.set_item("estimate", estimate)?;
-    out.set_item("std_error", std_error)?;
-    out.set_item("lower", lower)?;
-    out.set_item("upper", upper)?;
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("lower", res.lower)?;
+    out.set_item("upper", res.upper)?;
     out.set_item("alpha", alpha)?;
     out.set_item("avg_block_len", avg_block_len)?;
     out.set_item("n_boot", n_boot)?;
-    out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
+    out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
+    Ok(out)
+}
+
+/// Politis–Romano (1992) Circular Block Bootstrap confidence interval for the sample mean.
+#[pyfunction]
+#[pyo3(signature = (x, block_len, n_boot = 1000, alpha = 0.05, seed = 42))]
+fn circular_block_bootstrap_mean_ci<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    block_len: usize,
+    n_boot: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let res = py
+        .detach(|| {
+            eval_block_bootstrap_mean_ci("circular_block_bootstrap_mean_ci", xs, alpha, |n| {
+                so_tsa::circular_block_bootstrap(n, block_len, n_boot, seed)
+            })
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("lower", res.lower)?;
+    out.set_item("upper", res.upper)?;
+    out.set_item("alpha", alpha)?;
+    out.set_item("block_len", block_len)?;
+    out.set_item("n_boot", n_boot)?;
+    out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
+    Ok(out)
+}
+
+/// Künsch (1989) Moving Block Bootstrap confidence interval for the sample mean.
+#[pyfunction]
+#[pyo3(signature = (x, block_len, n_boot = 1000, alpha = 0.05, seed = 42))]
+fn moving_block_bootstrap_mean_ci<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    block_len: usize,
+    n_boot: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let res = py
+        .detach(|| {
+            eval_block_bootstrap_mean_ci("moving_block_bootstrap_mean_ci", xs, alpha, |n| {
+                so_tsa::moving_block_bootstrap(n, block_len, n_boot, seed)
+            })
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("lower", res.lower)?;
+    out.set_item("upper", res.upper)?;
+    out.set_item("alpha", alpha)?;
+    out.set_item("block_len", block_len)?;
+    out.set_item("n_boot", n_boot)?;
+    out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
     Ok(out)
 }
 
@@ -2718,6 +3249,14 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(zivot_andrews_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(variance_ratio_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(engle_granger_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bds_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(yule_walker, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(burg, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(andrews_bandwidth, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(phillips_ouliaris_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dols, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fmols, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_ccr, &sub)?)?;
     // Decomposition, macro filters & spectral
     sub.add_function(wrap_pyfunction!(classical_decompose, &sub)?)?;
     sub.add_function(wrap_pyfunction!(stl_decompose, &sub)?)?;
@@ -2731,6 +3270,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // State-space
     sub.add_function(wrap_pyfunction!(kalman_filter, &sub)?)?;
     sub.add_function(wrap_pyfunction!(kalman_smoother, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(simulation_smoother, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ucm, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_dfm, &sub)?)?;
     // ARIMA, ETS & Theta
@@ -2756,6 +3296,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(realized_kernel, &sub)?)?;
     // Dependent time-series bootstrap, SPA & MCS
     sub.add_function(wrap_pyfunction!(stationary_bootstrap_mean_ci, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(circular_block_bootstrap_mean_ci, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(moving_block_bootstrap_mean_ci, &sub)?)?;
     sub.add_function(wrap_pyfunction!(spa_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(model_confidence_set, &sub)?)?;
 

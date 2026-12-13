@@ -360,6 +360,11 @@ impl<'a> CartBuilder<'a> {
         let mut best_feature: Option<usize> = None;
         let mut best_threshold = 0.0_f64;
 
+        let allow_zero_gain = self.config.min_impurity_decrease <= 0.0 && impurity > 1e-12;
+        let mut zero_gain_balance = 0.0_f64;
+        let mut zero_gain_feature: Option<usize> = None;
+        let mut zero_gain_threshold = 0.0_f64;
+
         let min_leaf = self.config.min_samples_leaf;
 
         for feat in candidate_features {
@@ -435,19 +440,30 @@ impl<'a> CartBuilder<'a> {
                     best_gain = gain;
                     best_feature = Some(feat);
                     best_threshold = midpoint(xk, x_next);
+                } else if allow_zero_gain && best_feature.is_none() && gain >= -1e-15 {
+                    let balance = w_left.min(w_right);
+                    if balance > zero_gain_balance + 1e-15 {
+                        zero_gain_balance = balance;
+                        zero_gain_feature = Some(feat);
+                        zero_gain_threshold = midpoint(xk, x_next);
+                    }
                 }
             }
         }
 
-        let Some(split_feat) = best_feature else {
-            return node_id;
+        let (split_feat, split_threshold, split_gain) = match best_feature {
+            Some(feat) => (feat, best_threshold, best_gain),
+            None => match zero_gain_feature {
+                Some(feat) => (feat, zero_gain_threshold, 0.0),
+                None => return node_id,
+            },
         };
 
-        // Partition `indices` in-place around `(split_feat, best_threshold)`.
+        // Partition `indices` in-place around `(split_feat, split_threshold)`.
         let col = &self.x.cols[split_feat];
         let mut split_pos = 0usize;
         for i in 0..n_node {
-            if col[indices[i]] <= best_threshold {
+            if col[indices[i]] <= split_threshold {
                 indices.swap(i, split_pos);
                 split_pos += 1;
             }
@@ -456,13 +472,13 @@ impl<'a> CartBuilder<'a> {
             return node_id;
         }
 
-        self.raw_importances[split_feat] += best_gain;
+        self.raw_importances[split_feat] += split_gain.max(0.0);
         let (left_slice, right_slice) = indices.split_at_mut(split_pos);
         let left_id = self.build_node(left_slice, depth + 1);
         let right_id = self.build_node(right_slice, depth + 1);
 
         self.nodes[node_id].feature = Some(split_feat);
-        self.nodes[node_id].threshold = best_threshold;
+        self.nodes[node_id].threshold = split_threshold;
         self.nodes[node_id].left = left_id;
         self.nodes[node_id].right = right_id;
 
@@ -529,7 +545,14 @@ pub(crate) fn fit_cart_tree_core(
     config: &TreeConfig,
     rng: &mut SoRng,
 ) -> (Vec<TreeNode>, Vec<f64>) {
-    let mut active = struct_indices.to_vec();
+    let mut active: Vec<usize> = match weights {
+        Some(w) => struct_indices
+            .iter()
+            .copied()
+            .filter(|&idx| w[idx] > 0.0)
+            .collect(),
+        None => struct_indices.to_vec(),
+    };
     let root_weight: f64 = active
         .iter()
         .map(|&idx| weights.map_or(1.0, |w| w[idx]))
@@ -560,22 +583,34 @@ pub(crate) fn fit_cart_tree_core(
     (nodes, importances)
 }
 
-/// Split indices `0..n` into optional honest `(structure, estimation)` index sets.
+/// Filter indices `0..n` to strictly positive-weight observations and split into
+/// optional honest `(structure, estimation)` index sets.
 fn prepare_tree_indices(
+    context: &str,
     n: usize,
+    weights: Option<&[f64]>,
     honest_split_fraction: Option<f64>,
     rng: &mut SoRng,
-) -> (Vec<usize>, Option<Vec<usize>>) {
+) -> SoResult<(Vec<usize>, Option<Vec<usize>>)> {
+    let mut active: Vec<usize> = match weights {
+        Some(w) => (0..n).filter(|&i| w[i] > 0.0).collect(),
+        None => (0..n).collect(),
+    };
+    if active.is_empty() {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: no observations with strictly positive weight remain"
+        )));
+    }
+    let n_active = active.len();
     match honest_split_fraction {
-        Some(frac) if n >= 2 => {
-            let mut perm: Vec<usize> = (0..n).collect();
-            rng.shuffle(&mut perm);
-            let n_struct = ((n as f64) * frac).round() as usize;
-            let n_struct = n_struct.clamp(1, n - 1);
-            let est = perm.split_off(n_struct);
-            (perm, Some(est))
+        Some(frac) if n_active >= 2 => {
+            rng.shuffle(&mut active);
+            let n_struct = ((n_active as f64) * frac).round() as usize;
+            let n_struct = n_struct.clamp(1, n_active - 1);
+            let est = active.split_off(n_struct);
+            Ok((active, Some(est)))
         }
-        _ => ((0..n).collect(), None),
+        _ => Ok((active, None)),
     }
 }
 
@@ -609,7 +644,13 @@ impl DecisionTreeRegressor {
         config.validate(p, false)?;
         let cols = ColumnMajorFeatures::from_mat(x);
         let mut rng = SoRng::seed(seed);
-        let (struct_idx, est_idx) = prepare_tree_indices(n, config.honest_split_fraction, &mut rng);
+        let (struct_idx, est_idx) = prepare_tree_indices(
+            "DecisionTreeRegressor::fit",
+            n,
+            weights,
+            config.honest_split_fraction,
+            &mut rng,
+        )?;
         let (nodes, feature_importances) = fit_cart_tree_core(
             &cols,
             y,
@@ -752,7 +793,13 @@ impl DecisionTreeClassifier {
         config.validate(p, true)?;
         let cols = ColumnMajorFeatures::from_mat(x);
         let mut rng = SoRng::seed(seed);
-        let (struct_idx, est_idx) = prepare_tree_indices(n, config.honest_split_fraction, &mut rng);
+        let (struct_idx, est_idx) = prepare_tree_indices(
+            "DecisionTreeClassifier::fit",
+            n,
+            weights,
+            config.honest_split_fraction,
+            &mut rng,
+        )?;
         let (nodes, feature_importances) = fit_cart_tree_core(
             &cols,
             y,

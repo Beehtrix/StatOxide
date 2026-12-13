@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use so_core::{Alternative, HypothesisTest, SoError, SoResult};
+use so_core::{Alternative, HypothesisTest, SoError, SoResult, validate_finite_slice};
 use so_linalg::Mat;
 
 use crate::utils::{chisq_sf, invert_info_matrix, quad_form, serde_mat, validate_durations};
@@ -281,6 +281,94 @@ pub fn logrank_test(
     groups.resize(n_a + n_b, 1);
 
     weighted_logrank_test(&durations, &events, &groups, None, LogRankWeight::LogRank)
+}
+
+/// Perform Tarone's (1975) 1-df ordered log-rank trend test across $K \ge 2$ ordered groups
+/// using the exact hypergeometric score vector and covariance matrix from [`weighted_logrank_test`].
+///
+/// Computes $\chi^2_{\text{trend}} = (c^\top U)^2 / (c^\top V c) \sim \chi^2_1$, where $U$ and $V$
+/// are the (optionally stratified and weighted) score vector and covariance matrix ordered by
+/// ascending unique group identifiers (`group_ids`).
+///
+/// When `scores` is `None`, assigns equally spaced linear scores `1.0, 2.0, ..., K as f64`.
+/// When `scores` is `Some(c)`, `c.len()` must equal the number of distinct groups $K$ and
+/// must not be constant. The signed standardized trend $z$-statistic $c^\top U / \sqrt{c^\top V c}$
+/// is stored in [`HypothesisTest::estimate`].
+///
+/// # Errors
+///
+/// Returns [`SoError`] on invalid inputs from [`weighted_logrank_test`], score length mismatch,
+/// non-finite or constant scores, or degenerate zero trend variance $c^\top V c \le 0$.
+pub fn logrank_trend_test(
+    durations: &[f64],
+    events: &[bool],
+    groups: &[usize],
+    scores: Option<&[f64]>,
+    strata_opt: Option<&[usize]>,
+    weight_scheme: LogRankWeight,
+) -> SoResult<HypothesisTest> {
+    let base = weighted_logrank_test(durations, events, groups, strata_opt, weight_scheme)?;
+    let k = base.group_ids.len();
+
+    let c: Vec<f64> = match scores {
+        Some(s) => {
+            if s.len() != k {
+                return Err(SoError::DimensionMismatch {
+                    context: "logrank_trend_test scores (one score per distinct sorted group)"
+                        .to_owned(),
+                    expected: k,
+                    actual: s.len(),
+                });
+            }
+            validate_finite_slice("scores", s)?;
+            let min_s = s.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_s = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if (max_s - min_s).abs() <= 1e-15 {
+                return Err(SoError::InvalidInput(
+                    "logrank_trend_test requires non-constant group trend scores".to_owned(),
+                ));
+            }
+            s.to_vec()
+        }
+        None => (1..=k).map(|idx| idx as f64).collect(),
+    };
+
+    let num: f64 = c
+        .iter()
+        .zip(base.weighted_score.iter())
+        .map(|(&cg, &ug)| cg * ug)
+        .sum();
+    let var = quad_form(&c, base.covariance.as_ref());
+    if !var.is_finite() || var <= 1e-300 {
+        return Err(SoError::NumericalInstability(
+            "logrank_trend_test: trend score variance is zero or non-finite".to_owned(),
+        ));
+    }
+
+    let stat = ((num * num) / var).max(0.0);
+    let z_stat = num / var.sqrt();
+    let p_value = chisq_sf(stat, 1.0)?;
+
+    let test_name = if base.n_strata > 1 {
+        format!(
+            "Stratified Tarone {} Trend test ({} strata)",
+            weight_scheme.display_name(),
+            base.n_strata
+        )
+    } else {
+        format!("Tarone {} Trend test", weight_scheme.display_name())
+    };
+
+    Ok(HypothesisTest {
+        test_name,
+        statistic: stat,
+        p_value,
+        df: Some(1.0),
+        alternative: Alternative::TwoSided,
+        estimate: Some(z_stat),
+        null_value: Some(0.0),
+        conf_int: None,
+    })
 }
 
 struct StratumAccum<'a> {

@@ -21,6 +21,8 @@ def fit_fe_ols(
     hdfe_max_iter: int = 10000,
     alpha: float = 0.05,
     col_names: list[str] | None = None,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_fe_ols_formula(
     formula: str,
@@ -38,6 +40,8 @@ def fit_fe_ols_formula(
     hdfe_tol: float = 1e-10,
     hdfe_max_iter: int = 10000,
     alpha: float = 0.05,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_random_effects(
     y: Any,
@@ -149,6 +153,8 @@ def fit_iv(
     max_iter: int = 200,
     tol: float = 1e-10,
     col_names: list[str] | None = None,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_iv_formula(
     formula: str,
@@ -172,6 +178,52 @@ def fit_iv_formula(
     alpha: float = 0.05,
     max_iter: int = 200,
     tol: float = 1e-10,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> dict[str, Any]: ...
+def iv_c_statistic(
+    y: Any,
+    x_endog: Any,
+    z_excl: Any,
+    suspect_indices: Any,
+    x_exog: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    fe_groups: Any | None = None,
+    drop_singletons: bool = True,
+    nested_fe_dof_adjust: bool = True,
+    hdfe_tol: float = 1e-10,
+    hdfe_max_iter: int = 10000,
+    small_sample: bool = True,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def iv_endogeneity_c_statistic(
+    y: Any,
+    x_endog: Any,
+    z_excl: Any,
+    x_exog: Any | None = None,
+    tested_endog_indices: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    fe_groups: Any | None = None,
+    drop_singletons: bool = True,
+    nested_fe_dof_adjust: bool = True,
+    hdfe_tol: float = 1e-10,
+    hdfe_max_iter: int = 10000,
+    small_sample: bool = True,
+    alpha: float = 0.05,
 ) -> dict[str, Any]: ...
 
 # Multi-equation systems & asset pricing
@@ -329,6 +381,8 @@ __all__ = [
     "fit_three_sls",
     "hausman_test",
     "honest_did_sensitivity",
+    "iv_c_statistic",
+    "iv_endogeneity_c_statistic",
     "pesaran_cd_test",
     "rdd_density_test",
 ]

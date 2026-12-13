@@ -11,8 +11,8 @@ use so_linalg::{
     CholeskySolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx, validate_finite_mat,
 };
 use so_optim::{
-    Bounds, FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, TwiceDiffObjective,
-    brent_min, minimize_lbfgs_b,
+    Bounds, DiffObjective, FiniteDiffObjective, LbfgsConfig, OptimConfig, PowellConfig,
+    ScalarObjective, TwiceDiffObjective, brent_min, minimize_lbfgs_b, powell,
 };
 use so_special::{expit, gauss_hermite_nodes_weights, lgamma, logsumexp, softplus};
 
@@ -203,6 +203,18 @@ fn unpack_lower_tri(theta: &[f64], q: usize) -> Mat<f64> {
 
 impl LmmProfileContext<'_> {
     fn evaluate(&self, theta: &[f64], compute_blups: bool) -> SoResult<LmmProfileEval> {
+        self.evaluate_core(theta, compute_blups, false)
+            .map(|(eval, _)| eval)
+    }
+
+    /// Evaluate the profiled REML/ML criterion and, optionally, conditional modes (BLUPs)
+    /// and the exact analytical gradient $\nabla_\theta d(\theta)$ via the envelope theorem.
+    fn evaluate_core(
+        &self,
+        theta: &[f64],
+        compute_blups: bool,
+        compute_grad: bool,
+    ) -> SoResult<(LmmProfileEval, Option<Vec<f64>>)> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let q = self.q;
@@ -212,8 +224,15 @@ impl LmmProfileContext<'_> {
         let mut xt_vinv_y = self.xty.clone();
         let mut log_det_v = 0.0_f64;
 
-        let mut group_chols: Vec<CholeskySolver> = if compute_blups {
-            Vec::with_capacity(self.groups.len())
+        let n_groups = self.groups.len();
+        let mut group_chols: Vec<CholeskySolver> = Vec::with_capacity(n_groups);
+        let mut group_a_lams: Vec<Mat<f64>> = if compute_grad {
+            Vec::with_capacity(n_groups)
+        } else {
+            Vec::new()
+        };
+        let mut group_lt_bs: Vec<Mat<f64>> = if compute_grad && self.reml {
+            Vec::with_capacity(n_groups)
         } else {
             Vec::new()
         };
@@ -254,8 +273,12 @@ impl LmmProfileContext<'_> {
                 }
             }
 
-            if compute_blups {
-                group_chols.push(chol_m);
+            group_chols.push(chol_m);
+            if compute_grad {
+                group_a_lams.push(a_lam);
+                if self.reml {
+                    group_lt_bs.push(lt_b);
+                }
             }
         }
         symmetrize(&mut xt_vinv_x);
@@ -274,7 +297,12 @@ impl LmmProfileContext<'_> {
             .sum();
 
         let mut corr_term = 0.0_f64;
-        let mut blups = Mat::<f64>::zeros(if compute_blups { self.groups.len() } else { 0 }, q);
+        let mut blups = Mat::<f64>::zeros(if compute_blups { n_groups } else { 0 }, q);
+        let mut grad_group_du: Vec<(Vec<f64>, Vec<f64>)> = if compute_grad {
+            Vec::with_capacity(n_groups)
+        } else {
+            Vec::new()
+        };
 
         for (g_idx, g) in self.groups.iter().enumerate() {
             // d_g = Z_g^T (y_g - X_g beta) = c_g - B_g beta.
@@ -286,28 +314,21 @@ impl LmmProfileContext<'_> {
                 .map(|(&ci, &bi)| ci - bi)
                 .collect();
             let lt_d = mat_t_vec_mul(lam.as_ref(), &d_g);
+            let chol_m = &group_chols[g_idx];
+            let z_vec = col_to_vec(chol_m.solve_lower(col_ref_from_slice(&lt_d))?.as_ref());
+            corr_term += z_vec.iter().map(|&v| v * v).sum::<f64>();
 
-            if compute_blups {
-                let chol_m = &group_chols[g_idx];
-                let z_vec = col_to_vec(chol_m.solve_lower(col_ref_from_slice(&lt_d))?.as_ref());
-                corr_term += z_vec.iter().map(|&v| v * v).sum::<f64>();
-
+            if compute_blups || compute_grad {
                 let u_hat = col_to_vec(chol_m.solve(col_ref_from_slice(&lt_d))?.as_ref());
-                let b_hat = mat_vec_mul(lam.as_ref(), &u_hat);
-                for (k, &bk) in b_hat.iter().enumerate() {
-                    blups[(g_idx, k)] = bk;
+                if compute_blups {
+                    let b_hat = mat_vec_mul(lam.as_ref(), &u_hat);
+                    for (k, &bk) in b_hat.iter().enumerate() {
+                        blups[(g_idx, k)] = bk;
+                    }
                 }
-            } else {
-                // Re-factor small q x q M_g (q is typically 1..5).
-                let a_lam = mat_mul(g.ztz.as_ref(), lam.as_ref());
-                let mut m_g = mat_t_mul(lam.as_ref(), a_lam.as_ref());
-                for k in 0..q {
-                    m_g[(k, k)] += 1.0;
+                if compute_grad {
+                    grad_group_du.push((d_g, u_hat));
                 }
-                symmetrize(&mut m_g);
-                let chol_m = CholeskySolver::factor(m_g.as_ref())?;
-                let z_vec = col_to_vec(chol_m.solve_lower(col_ref_from_slice(&lt_d))?.as_ref());
-                corr_term += z_vec.iter().map(|&v| v * v).sum::<f64>();
             }
         }
 
@@ -325,7 +346,7 @@ impl LmmProfileContext<'_> {
             (s2, crit)
         };
 
-        let xt_vinv_x_inv = if compute_blups {
+        let xt_vinv_x_inv = if compute_blups || (compute_grad && self.reml) {
             let mut inv = chol_x.inverse();
             symmetrize(&mut inv);
             inv
@@ -333,13 +354,72 @@ impl LmmProfileContext<'_> {
             Mat::<f64>::zeros(0, 0)
         };
 
-        Ok(LmmProfileEval {
-            criterion,
-            beta,
-            sigma2,
-            xt_vinv_x_inv,
-            blups,
-        })
+        // Exact envelope-theorem gradient:
+        // d(crit)/d(Lambda) = 2 sum_g [ A_g Lambda M_g^{-1}
+        //                             - (1/sigma^2) (d_g - A_g Lambda u_g) u_g^T
+        //                             - 1_{REML} J_g (X^T V^{-1} X)^{-1} K_g^T ]
+        // where K_g = M_g^{-1} Lambda^T B_g and J_g = B_g - A_g Lambda K_g.
+        let grad_opt = if compute_grad {
+            let inv_sigma2 = 1.0 / sigma2.max(1e-300);
+            let mut g_lam = Mat::<f64>::zeros(q, q);
+
+            for (g_idx, g) in self.groups.iter().enumerate() {
+                let chol_m = &group_chols[g_idx];
+                let a_lam = &group_a_lams[g_idx];
+                let (ref d_g, ref u_hat) = grad_group_du[g_idx];
+
+                let m_inv = chol_m.inverse();
+                let t1 = mat_mul(a_lam.as_ref(), m_inv.as_ref());
+                for j in 0..q {
+                    for i in 0..q {
+                        g_lam[(i, j)] += 2.0 * t1[(i, j)];
+                    }
+                }
+
+                let au = mat_vec_mul(a_lam.as_ref(), u_hat);
+                for (j, &uj) in u_hat.iter().enumerate() {
+                    let scale = 2.0 * inv_sigma2 * uj;
+                    for i in 0..q {
+                        g_lam[(i, j)] -= scale * (d_g[i] - au[i]);
+                    }
+                }
+
+                if self.reml {
+                    let lt_b = &group_lt_bs[g_idx];
+                    let k_g = chol_m.solve_mat(lt_b.as_ref())?;
+                    let ak = mat_mul(a_lam.as_ref(), k_g.as_ref());
+                    let j_g = Mat::from_fn(q, p, |r, c| g.ztx[(r, c)] - ak[(r, c)]);
+                    let jc = mat_mul(j_g.as_ref(), xt_vinv_x_inv.as_ref());
+                    let t3 = mat_mul_t(jc.as_ref(), k_g.as_ref());
+                    for j in 0..q {
+                        for i in 0..q {
+                            g_lam[(i, j)] -= 2.0 * t3[(i, j)];
+                        }
+                    }
+                }
+            }
+
+            let mut grad_theta = Vec::with_capacity(theta.len());
+            for i in 0..q {
+                for j in 0..=i {
+                    grad_theta.push(g_lam[(i, j)]);
+                }
+            }
+            Some(grad_theta)
+        } else {
+            None
+        };
+
+        Ok((
+            LmmProfileEval {
+                criterion,
+                beta,
+                sigma2,
+                xt_vinv_x_inv,
+                blups,
+            },
+            grad_opt,
+        ))
     }
 }
 
@@ -347,6 +427,242 @@ impl ScalarObjective for LmmProfileContext<'_> {
     fn value(&self, theta: &[f64]) -> SoResult<f64> {
         Ok(self.evaluate(theta, false)?.criterion)
     }
+}
+
+/// Scaled log-diagonal Cholesky objective for interior SPD optimization of $\Lambda$.
+///
+/// Parameterizes row-scaled $\tilde{\Lambda}_{ii} = \exp(\eta_{ii}) > 0$ and
+/// $\tilde{\Lambda}_{ij} = \eta_{ij}$ ($i > j$), preventing L-BFGS-B from becoming trapped
+/// on the zero-gradient saddle point $\Lambda_{ii} = 0$.
+struct LmmLogCholObj<'a> {
+    ctx: &'a LmmProfileContext<'a>,
+    inv_z_scales: &'a [f64],
+}
+
+impl LmmLogCholObj<'_> {
+    fn eta_to_theta(&self, eta: &[f64]) -> Vec<f64> {
+        let mut theta = Vec::with_capacity(eta.len());
+        let mut idx = 0usize;
+        for (i, &inv_s) in self.inv_z_scales.iter().enumerate() {
+            for j in 0..=i {
+                let v = if i == j {
+                    eta[idx].clamp(-22.0, 11.0).exp() * inv_s
+                } else {
+                    eta[idx] * inv_s
+                };
+                theta.push(v);
+                idx += 1;
+            }
+        }
+        theta
+    }
+
+    fn eta_to_tilde(&self, eta: &[f64]) -> Vec<f64> {
+        let mut tilde = Vec::with_capacity(eta.len());
+        let mut idx = 0usize;
+        for i in 0..self.ctx.q {
+            for j in 0..=i {
+                tilde.push(if i == j {
+                    eta[idx].clamp(-22.0, 11.0).exp()
+                } else {
+                    eta[idx]
+                });
+                idx += 1;
+            }
+        }
+        tilde
+    }
+
+    fn tilde_to_eta(&self, tilde: &[f64]) -> Vec<f64> {
+        let mut eta = Vec::with_capacity(tilde.len());
+        let mut idx = 0usize;
+        for i in 0..self.ctx.q {
+            for j in 0..=i {
+                eta.push(if i == j {
+                    tilde[idx].max(1e-7).ln().clamp(-16.0, 9.0)
+                } else {
+                    tilde[idx]
+                });
+                idx += 1;
+            }
+        }
+        eta
+    }
+}
+
+impl ScalarObjective for LmmLogCholObj<'_> {
+    fn value(&self, eta: &[f64]) -> SoResult<f64> {
+        let theta = self.eta_to_theta(eta);
+        let mut val = self.ctx.evaluate(&theta, false)?.criterion;
+        // Soft barrier outside [-20, 10] for unconstrained Powell fallback.
+        let mut idx = 0usize;
+        for i in 0..self.ctx.q {
+            for j in 0..=i {
+                if i == j {
+                    let e = eta[idx];
+                    if e > 10.0 {
+                        let d = e - 10.0;
+                        val += 1e4 * d * d;
+                    } else if e < -20.0 {
+                        let d = -20.0 - e;
+                        val += 1e4 * d * d;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        Ok(val)
+    }
+}
+
+impl DiffObjective for LmmLogCholObj<'_> {
+    fn value_and_grad(&self, eta: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        let theta = self.eta_to_theta(eta);
+        let (eval, grad_opt) = self.ctx.evaluate_core(&theta, false, true)?;
+        let grad_theta = grad_opt.ok_or_else(|| {
+            SoError::NumericalInstability("LmmLogCholObj: missing analytic gradient".to_owned())
+        })?;
+        let mut idx = 0usize;
+        for (i, &inv_s) in self.inv_z_scales.iter().enumerate() {
+            for j in 0..=i {
+                grad[idx] = if i == j {
+                    grad_theta[idx] * theta[idx]
+                } else {
+                    grad_theta[idx] * inv_s
+                };
+                idx += 1;
+            }
+        }
+        Ok(eval.criterion)
+    }
+}
+
+/// Row-scaled direct lower-triangular $\tilde{\Lambda}$ objective for exact boundary polishing
+/// and projected KKT optimality verification.
+struct LmmScaledDirectObj<'a> {
+    ctx: &'a LmmProfileContext<'a>,
+    inv_z_scales: &'a [f64],
+}
+
+impl LmmScaledDirectObj<'_> {
+    fn tilde_to_theta(&self, tilde: &[f64]) -> Vec<f64> {
+        let mut theta = Vec::with_capacity(tilde.len());
+        let mut idx = 0usize;
+        for (i, &inv_s) in self.inv_z_scales.iter().enumerate() {
+            for _j in 0..=i {
+                theta.push(tilde[idx] * inv_s);
+                idx += 1;
+            }
+        }
+        theta
+    }
+}
+
+impl ScalarObjective for LmmScaledDirectObj<'_> {
+    fn value(&self, tilde: &[f64]) -> SoResult<f64> {
+        let theta = self.tilde_to_theta(tilde);
+        Ok(self.ctx.evaluate(&theta, false)?.criterion)
+    }
+}
+
+impl DiffObjective for LmmScaledDirectObj<'_> {
+    fn value_and_grad(&self, tilde: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        let theta = self.tilde_to_theta(tilde);
+        let (eval, grad_opt) = self.ctx.evaluate_core(&theta, false, true)?;
+        let grad_theta = grad_opt.ok_or_else(|| {
+            SoError::NumericalInstability(
+                "LmmScaledDirectObj: missing analytic gradient".to_owned(),
+            )
+        })?;
+        let mut idx = 0usize;
+        for (i, &inv_s) in self.inv_z_scales.iter().enumerate() {
+            for _j in 0..=i {
+                grad[idx] = grad_theta[idx] * inv_s;
+                idx += 1;
+            }
+        }
+        Ok(eval.criterion)
+    }
+}
+
+/// Compute a data-driven Method-of-Moments starting point for scaled lower-triangular $\tilde{\Lambda}$
+/// from per-group OLS residuals.
+fn lmm_mom_initial_tilde(
+    ctx: &LmmProfileContext<'_>,
+    z: MatRef<'_, f64>,
+    z_scales: &[f64],
+) -> Option<Vec<f64>> {
+    let n = ctx.x.nrows();
+    let p = ctx.x.ncols();
+    let q = ctx.q;
+    let chol_xtx = CholeskySolver::factor(ctx.xtx.as_ref()).ok()?;
+    let beta_ols = col_to_vec(chol_xtx.solve(col_ref_from_slice(&ctx.xty)).ok()?.as_ref());
+    let xb = mat_vec_mul(ctx.x, &beta_ols);
+    let resid: Vec<f64> = ctx
+        .y
+        .iter()
+        .zip(xb.iter())
+        .map(|(&yi, &fi)| yi - fi)
+        .collect();
+    let s2_ols = (resid.iter().map(|&r| r * r).sum::<f64>() / ((n - p) as f64)).max(1e-12);
+
+    let mut g_cov = Mat::<f64>::zeros(q, q);
+    let mut n_ok = 0usize;
+    for g in &ctx.groups {
+        if g.rows.len() < q {
+            continue;
+        }
+        let mut a_reg = g.ztz.clone();
+        for (k, &sk) in z_scales.iter().enumerate() {
+            a_reg[(k, k)] += 0.01 * sk * sk;
+        }
+        let Ok(chol_a) = CholeskySolver::factor(a_reg.as_ref()) else {
+            continue;
+        };
+        let mut zt_e = vec![0.0_f64; q];
+        for &row in &g.rows {
+            let er = resid[row];
+            for (k, slot) in zt_e.iter_mut().enumerate() {
+                *slot += z[(row, k)] * er;
+            }
+        }
+        let Ok(b_col) = chol_a.solve(col_ref_from_slice(&zt_e)) else {
+            continue;
+        };
+        let b_g = col_to_vec(b_col.as_ref());
+        for a in 0..q {
+            let sa = z_scales[a] * b_g[a];
+            for b in 0..q {
+                g_cov[(a, b)] += sa * (z_scales[b] * b_g[b]);
+            }
+        }
+        n_ok += 1;
+    }
+    if n_ok < 2 {
+        return None;
+    }
+    let scale = 1.0 / ((n_ok as f64) * s2_ols);
+    for a in 0..q {
+        for b in 0..q {
+            g_cov[(a, b)] *= scale;
+        }
+        g_cov[(a, a)] += 0.05;
+    }
+    symmetrize(&mut g_cov);
+    let chol_g = CholeskySolver::factor(g_cov.as_ref()).ok()?;
+    let lower = chol_g.lower_factor();
+    let mut tilde = Vec::with_capacity(q * (q + 1) / 2);
+    for i in 0..q {
+        for j in 0..=i {
+            let v = if i == j {
+                lower[(i, i)].clamp(0.05, 50.0)
+            } else {
+                lower[(i, j)].clamp(-50.0, 50.0)
+            };
+            tilde.push(v);
+        }
+    }
+    Some(tilde)
 }
 
 /// Linear Mixed-Effects Model estimator using exact Bates et al. (`lme4`) profiled REML / ML.
@@ -485,29 +801,193 @@ impl LmmModel {
             }
         } else {
             let n_theta = q * (q + 1) / 2;
-            let mut bound_pairs = Vec::with_capacity(n_theta);
-            let mut theta0 = vec![0.0_f64; n_theta];
+            let nf_z = n as f64;
+            let mut z_scales = Vec::with_capacity(q);
+            let mut inv_z_scales = Vec::with_capacity(q);
+            for k in 0..q {
+                let mut ss = 0.0_f64;
+                for i in 0..n {
+                    let v = z[(i, k)];
+                    ss += v * v;
+                }
+                let rms = (ss / nf_z).sqrt();
+                let s = if rms > 1e-12 { rms } else { 1.0 };
+                z_scales.push(s);
+                inv_z_scales.push(1.0 / s);
+            }
+
+            let log_obj = LmmLogCholObj {
+                ctx: &ctx,
+                inv_z_scales: &inv_z_scales,
+            };
+            let direct_obj = LmmScaledDirectObj {
+                ctx: &ctx,
+                inv_z_scales: &inv_z_scales,
+            };
+
+            let mut log_bound_pairs = Vec::with_capacity(n_theta);
+            let mut direct_bound_pairs = Vec::with_capacity(n_theta);
+            let mut diag_indices = Vec::with_capacity(q);
             let mut idx = 0usize;
             for i in 0..q {
                 for j in 0..=i {
                     if i == j {
-                        bound_pairs.push((Some(0.0), Some(1e4)));
-                        theta0[idx] = 0.5;
+                        diag_indices.push(idx);
+                        log_bound_pairs.push((Some(-18.0), Some(9.5)));
+                        direct_bound_pairs.push((Some(0.0), Some(1e4)));
                     } else {
-                        bound_pairs.push((Some(-1e4), Some(1e4)));
-                        theta0[idx] = 0.0;
+                        log_bound_pairs.push((Some(-1e4), Some(1e4)));
+                        direct_bound_pairs.push((Some(-1e4), Some(1e4)));
                     }
                     idx += 1;
                 }
             }
-            let bounds = Bounds::new(bound_pairs)?;
-            let fd = FiniteDiffObjective::new(&ctx);
+            let log_bounds = Bounds::new(log_bound_pairs)?;
+            let direct_bounds = Bounds::new(direct_bound_pairs)?;
+
+            let mut starts: Vec<Vec<f64>> = Vec::with_capacity(4);
+            for &diag_val in &[0.5_f64, 1.0_f64, 0.15_f64] {
+                let mut t0 = vec![0.0_f64; n_theta];
+                for &d_idx in &diag_indices {
+                    t0[d_idx] = diag_val;
+                }
+                starts.push(t0);
+            }
+            if let Some(mom_t0) = lmm_mom_initial_tilde(&ctx, z, &z_scales) {
+                starts.push(mom_t0);
+            }
+
             let lbfgs_cfg = LbfgsConfig {
-                optim: config.optim.clone(),
+                optim: OptimConfig {
+                    max_iter: config.optim.max_iter.max(400),
+                    grad_tol: config.optim.grad_tol.min(1e-7),
+                    f_tol: config.optim.f_tol.min(1e-13),
+                    x_tol: config.optim.x_tol.min(1e-13),
+                },
                 ..LbfgsConfig::default()
             };
-            let res = minimize_lbfgs_b(&fd, &theta0, &bounds, &lbfgs_cfg)?;
-            (res.x, res.converged)
+
+            let mut best_tilde = starts[0].clone();
+            let mut best_val = direct_obj.value(&best_tilde).unwrap_or(f64::INFINITY);
+
+            // Phase 1: Multi-start scaled log-diagonal Cholesky optimization with exact gradient.
+            for t0 in &starts {
+                let eta0 = log_obj.tilde_to_eta(t0);
+                if let Ok(res) = minimize_lbfgs_b(&log_obj, &eta0, &log_bounds, &lbfgs_cfg) {
+                    let cand_tilde = log_obj.eta_to_tilde(&res.x);
+                    if let Ok(val) = direct_obj.value(&cand_tilde)
+                        && val < best_val
+                    {
+                        best_val = val;
+                        best_tilde = cand_tilde;
+                    }
+                }
+            }
+
+            // Phase 2: Exact boundary snap & direct scaled L-BFGS-B polish.
+            let mut snapped = best_tilde.clone();
+            let mut any_snapped = false;
+            for &d_idx in &diag_indices {
+                if snapped[d_idx] < 1e-5 {
+                    snapped[d_idx] = 0.0;
+                    any_snapped = true;
+                }
+            }
+            if any_snapped
+                && let Ok(val_snap) = direct_obj.value(&snapped)
+                && val_snap <= best_val
+            {
+                best_val = val_snap;
+                best_tilde = snapped;
+            }
+
+            let mut direct_converged = false;
+            if let Ok(res) = minimize_lbfgs_b(&direct_obj, &best_tilde, &direct_bounds, &lbfgs_cfg)
+                && res.value <= best_val + 1e-12
+            {
+                best_val = res.value;
+                best_tilde = res.x;
+                direct_converged = res.converged;
+            }
+
+            // Phase 3: Second-order saddle-point escape check on any active zero diagonal.
+            for _ in 0..2 {
+                let mut escaped = false;
+                for &d_idx in &diag_indices {
+                    if best_tilde[d_idx] <= 1e-5 {
+                        for &eps in &[0.05_f64, 0.005_f64] {
+                            let mut probe = best_tilde.clone();
+                            probe[d_idx] = eps;
+                            if let Ok(v_probe) = direct_obj.value(&probe)
+                                && v_probe < best_val - 1e-10
+                            {
+                                let eta_p = log_obj.tilde_to_eta(&probe);
+                                if let Ok(res) =
+                                    minimize_lbfgs_b(&log_obj, &eta_p, &log_bounds, &lbfgs_cfg)
+                                {
+                                    let cand_t = log_obj.eta_to_tilde(&res.x);
+                                    if let Ok(v_c) = direct_obj.value(&cand_t)
+                                        && v_c < best_val
+                                    {
+                                        best_val = v_c;
+                                        best_tilde = cand_t;
+                                        escaped = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !escaped {
+                    break;
+                }
+                if let Ok(res) =
+                    minimize_lbfgs_b(&direct_obj, &best_tilde, &direct_bounds, &lbfgs_cfg)
+                    && res.value <= best_val + 1e-12
+                {
+                    best_val = res.value;
+                    best_tilde = res.x;
+                    direct_converged = res.converged;
+                }
+            }
+
+            // Phase 4: Check exact KKT projected gradient; if not yet tight, run Powell + polish.
+            let mut g_tilde = vec![0.0_f64; n_theta];
+            let _ = direct_obj.value_and_grad(&best_tilde, &mut g_tilde)?;
+            let mut p_gnorm = direct_bounds.projected_grad_norm(&best_tilde, &g_tilde);
+            let tol_eff = config.optim.grad_tol.max(1e-6) * (1.0 + best_val.abs().sqrt());
+
+            if p_gnorm > tol_eff {
+                let eta_cur = log_obj.tilde_to_eta(&best_tilde);
+                let p_cfg = PowellConfig {
+                    max_iter: 200,
+                    f_tol: 1e-12,
+                    x_tol: 1e-10,
+                    line_tol: 1e-11,
+                };
+                if let Ok(p_res) = powell(&log_obj, &eta_cur, &p_cfg) {
+                    let cand_t = log_obj.eta_to_tilde(&p_res.x);
+                    if let Ok(v_c) = direct_obj.value(&cand_t)
+                        && v_c < best_val
+                    {
+                        best_val = v_c;
+                        best_tilde = cand_t;
+                    }
+                }
+                if let Ok(res) =
+                    minimize_lbfgs_b(&direct_obj, &best_tilde, &direct_bounds, &lbfgs_cfg)
+                    && res.value <= best_val + 1e-12
+                {
+                    best_tilde = res.x;
+                    direct_converged = res.converged;
+                }
+                let _ = direct_obj.value_and_grad(&best_tilde, &mut g_tilde)?;
+                p_gnorm = direct_bounds.projected_grad_norm(&best_tilde, &g_tilde);
+            }
+
+            let best_theta = direct_obj.tilde_to_theta(&best_tilde);
+            let is_conv = direct_converged || p_gnorm <= tol_eff;
+            (best_theta, is_conv)
         };
 
         let eval = ctx.evaluate(&best_theta, true)?;

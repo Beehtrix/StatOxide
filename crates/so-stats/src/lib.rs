@@ -22,16 +22,22 @@
     )
 )]
 
+pub mod agreement;
 pub mod conformal;
 pub mod correlation;
 pub mod descriptive;
+pub mod entropy;
 pub mod experiments;
+pub mod extended_tests;
 pub mod kde;
+pub mod meta;
 pub mod multiple_testing;
 pub mod nonparametric;
 pub mod parametric;
 pub mod resampling;
+pub mod transform;
 
+pub use agreement::{KappaResult, KappaWeights, cohens_kappa, fleiss_kappa};
 pub use conformal::{
     ApsResult, ConformalIntervals, adaptive_prediction_sets, cqr_intervals,
     jackknife_plus_intervals, split_conformal_regression,
@@ -45,13 +51,22 @@ pub use descriptive::{
     mean, median, qn_scale, quantile, quantiles, rank_data, skewness, sn_scale, std_dev,
     trimmed_mean, variance, weighted_mean, weighted_variance, winsorize,
 };
+pub use entropy::{DiffEntropyMethod, differential_entropy, shannon_entropy};
 pub use experiments::{
     AlphaSpending, CupedResult, GroupSequentialBound, LogRankSampleSize, MsprtResult,
     RatioMetricResult, cupac_lin_ab_test, cuped_ab_test, group_sequential_bounds, msprt_normal,
     msprt_stream, power_two_proportions, power_two_sample_mean, ratio_metric_ab_test,
     sample_size_log_rank, sample_size_two_proportions, sample_size_two_sample_mean,
 };
+pub use extended_tests::{
+    AdDistribution, AndersonKSampResult, DunnettResult, LillieforsDist, OddsRatioResult,
+    PropCiMethod, RelativeRiskResult, TostResult, anderson_darling_test, anderson_ksamp,
+    ansari_bradley_test, bws_test, chatterjee_xi, dunnett_test, epps_singleton_2samp,
+    lilliefors_test, mood_scale_test, odds_ratio_2x2, proportion_confint, proportions_ztest,
+    relative_risk_2x2, somers_d, tost_ind,
+};
 pub use kde::{BandwidthRule, Kde1d, KdeNd, KernelKind};
+pub use meta::{MetaAnalysisResult, MetaMethod, meta_analysis};
 pub use multiple_testing::{
     MultipleTestingMethod, MultipleTestingResult, adjust_pvalues, romano_wolf_stepdown,
 };
@@ -70,6 +85,9 @@ pub use parametric::{
 pub use resampling::{
     BootstrapMethod, BootstrapResult, JackknifeResult, PermutationKind, bootstrap_ci, jackknife,
     permutation_test,
+};
+pub use transform::{
+    BoxCoxResult, boxcox_llf, boxcox_transform, yeojohnson_llf, yeojohnson_transform,
 };
 
 #[cfg(test)]

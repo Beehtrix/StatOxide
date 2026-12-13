@@ -1,7 +1,123 @@
 """Type stubs for `statoxide.optim` (backed by native Rust `so-optim`)."""
 
+from collections.abc import Callable
 from typing import Any
 
+def brent_root(
+    func: Callable[[float], float],
+    a: float,
+    b: float,
+    tol: float = 1e-12,
+    max_iter: int = 200,
+) -> float: ...
+def brent_min(
+    func: Callable[[float], float],
+    a: float,
+    b: float,
+    tol: float = 1e-12,
+    max_iter: int = 200,
+) -> tuple[float, float]: ...
+def golden_section_min(
+    func: Callable[[float], float],
+    a: float,
+    b: float,
+    tol: float = 1e-12,
+    max_iter: int = 200,
+) -> tuple[float, float]: ...
+def nelder_mead(
+    func: Callable[[Any], float],
+    x0: Any,
+    tol: float = 1e-8,
+    max_iter: int = 2000,
+) -> dict[str, Any]: ...
+def powell(
+    func: Callable[[Any], float],
+    x0: Any,
+    tol: float = 1e-8,
+    max_iter: int = 2000,
+) -> dict[str, Any]: ...
+def minimize_bfgs(
+    func: Callable[[Any], float],
+    x0: Any,
+    grad: Callable[[Any], Any] | None = None,
+    tol: float = 1e-8,
+    max_iter: int = 500,
+) -> dict[str, Any]: ...
+def minimize_lbfgs(
+    func: Callable[[Any], float],
+    x0: Any,
+    grad: Callable[[Any], Any] | None = None,
+    m: int = 10,
+    tol: float = 1e-8,
+    max_iter: int = 500,
+) -> dict[str, Any]: ...
+def minimize_lbfgs_b(
+    func: Callable[[Any], float],
+    x0: Any,
+    lower: Any | None = None,
+    upper: Any | None = None,
+    grad: Callable[[Any], Any] | None = None,
+    m: int = 10,
+    tol: float = 1e-8,
+    max_iter: int = 500,
+) -> dict[str, Any]: ...
+def minimize_trust_region_ncg(
+    func: Callable[[Any], float],
+    grad: Callable[[Any], Any],
+    hvp: Callable[[Any, Any], Any],
+    x0: Any,
+    tol: float = 1e-8,
+    max_iter: int = 500,
+) -> dict[str, Any]: ...
+def minimize_levenberg_marquardt(
+    residuals: Callable[[Any], Any],
+    x0: Any,
+    jacobian: Callable[[Any], Any] | None = None,
+    tol: float = 1e-10,
+    max_iter: int = 500,
+) -> dict[str, Any]: ...
+def project_simplex(v: Any, radius: float = 1.0) -> Any: ...
+def compute_lambda_max(
+    x: Any,
+    y: Any,
+    alpha: float = 1.0,
+    standardize: bool = False,
+    fit_intercept: bool = True,
+    weights: Any | None = None,
+) -> float: ...
+def solve_elastic_net_cd(
+    x: Any,
+    y: Any,
+    lam: float,
+    alpha: float = 1.0,
+    standardize: bool = False,
+    fit_intercept: bool = True,
+    non_negative: bool = False,
+    weights: Any | None = None,
+    tol: float = 1e-10,
+    max_iter: int = 10_000,
+) -> dict[str, Any]: ...
+def solve_elastic_net_path(
+    x: Any,
+    y: Any,
+    lambdas: Any,
+    alpha: float = 1.0,
+    standardize: bool = False,
+    fit_intercept: bool = True,
+    non_negative: bool = False,
+    weights: Any | None = None,
+    tol: float = 1e-8,
+    max_iter: int = 10_000,
+) -> dict[str, Any]: ...
+def minimize_fista(
+    func: Callable[[Any], float],
+    grad: Callable[[Any], Any] | None,
+    prox: Callable[[Any, float], Any],
+    x0: Any,
+    step_size: float = 1.0,
+    tol: float = 1e-8,
+    max_iter: int = 1000,
+) -> dict[str, Any]: ...
 def solve_lp(
     c: Any,
     a: Any,
@@ -26,21 +142,23 @@ def solve_qp(
     tol: float = 1e-10,
     max_iter: int = 200,
 ) -> dict[str, Any]: ...
-def solve_elastic_net_cd(
-    x: Any,
-    y: Any,
-    lam: float,
-    alpha: float = 1.0,
-    standardize: bool = False,
-    fit_intercept: bool = True,
-    non_negative: bool = False,
-    weights: Any | None = None,
-    tol: float = 1e-10,
-    max_iter: int = 10_000,
-) -> dict[str, Any]: ...
 
 __all__ = [
+    "brent_min",
+    "brent_root",
+    "compute_lambda_max",
+    "golden_section_min",
+    "minimize_bfgs",
+    "minimize_fista",
+    "minimize_lbfgs",
+    "minimize_lbfgs_b",
+    "minimize_levenberg_marquardt",
+    "minimize_trust_region_ncg",
+    "nelder_mead",
+    "powell",
+    "project_simplex",
     "solve_elastic_net_cd",
+    "solve_elastic_net_path",
     "solve_lp",
     "solve_qp",
     "solve_quantile_lp",

@@ -199,57 +199,306 @@ def cqr_intervals(
     alpha: float = 0.1,
 ) -> dict[str, Any]: ...
 
+# Wave 2 extended bindings (previously unbound + Tier-B)
+def cramer_von_mises_1samp(
+    x: Any,
+    dist: Any | None = None,
+    params: Any | None = None,
+    cdf_values: Any | None = None,
+) -> dict[str, Any]: ...
+def ks_1samp(
+    x: Any,
+    dist: Any | None = None,
+    params: Any | None = None,
+    alternative: str = "two-sided",
+    cdf_values: Any | None = None,
+) -> dict[str, Any]: ...
+def fligner_killeen_test(groups: Any, center: str = "median") -> dict[str, Any]: ...
+def f_test_var(x: Any, y: Any, alternative: str = "two-sided") -> dict[str, Any]: ...
+def z_test_1samp(
+    x: Any,
+    popmean: float,
+    sigma: float,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def z_test_2samp(
+    x: Any,
+    y: Any,
+    sigma_x: float,
+    sigma_y: float,
+    diff: float = 0.0,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def studentized_range_sf(q: float, k: int, df: float) -> float: ...
+def mood_median_test(groups: Any) -> dict[str, Any]: ...
+def cochran_q(table: Any) -> dict[str, Any]: ...
+def runs_test(x: Any, cutoff: str = "median") -> dict[str, Any]: ...
+def sign_test(
+    x: Any,
+    y: Any | None = None,
+    m0: float = 0.0,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def corr_matrix(x: Any) -> Any: ...
+def cov_matrix(x: Any, ddof: int = 1) -> Any: ...
+def partial_correlation(
+    x: Any,
+    y: Any,
+    controls: Any,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def ecdf(x: Any) -> dict[str, Any]: ...
+def rank_data(x: Any, method: str = "average") -> Any: ...
+def trimmed_mean(x: Any, proportiontocut: float) -> float: ...
+def winsorize(x: Any, lower: float, upper: float) -> Any: ...
+def weighted_mean(x: Any, weights: Any) -> float: ...
+def weighted_variance(x: Any, weights: Any, ddof: int = 0) -> float: ...
+def kde_nd_eval(
+    data: Any,
+    eval_points: Any,
+    bw_method: str | float | None = None,
+) -> dict[str, Any]: ...
+def jackknife_mean(x: Any, alpha: float = 0.05) -> dict[str, Any]: ...
+def power_two_proportions(
+    p1: float,
+    p2: float,
+    n1: int,
+    n2: int | None = None,
+    alpha: float = 0.05,
+    alternative: str = "two-sided",
+) -> float: ...
+def sample_size_two_proportions(
+    p1: float,
+    p2: float,
+    power: float = 0.8,
+    alpha: float = 0.05,
+    ratio: float = 1.0,
+    alternative: str = "two-sided",
+) -> int: ...
+def sample_size_log_rank(
+    hazard_ratio: float,
+    power: float = 0.8,
+    alpha: float = 0.05,
+    prob_event: float = 1.0,
+    ratio: float = 1.0,
+) -> dict[str, Any]: ...
+def ratio_metric_ab_test(
+    num_c: Any,
+    den_c: Any,
+    num_t: Any,
+    den_t: Any,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def msprt_stream(
+    diffs: Any,
+    sigma_sq: float,
+    tau_sq: float,
+    alpha: float = 0.05,
+) -> list[dict[str, Any]]: ...
+def jackknife_plus_intervals(
+    resid_loo: Any,
+    pred_loo: Any,
+    alpha: float = 0.1,
+) -> dict[str, Any]: ...
+def adaptive_prediction_sets(
+    cal_probs: Any,
+    cal_labels: Any,
+    test_probs: Any,
+    alpha: float = 0.1,
+    randomized: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def ansari_bradley_test(
+    x: Any,
+    y: Any,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def mood_scale_test(
+    x: Any,
+    y: Any,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def epps_singleton_2samp(
+    x: Any,
+    y: Any,
+    t: Any | None = None,
+) -> dict[str, Any]: ...
+def bws_test(
+    x: Any,
+    y: Any,
+    alternative: str = "two-sided",
+    n_resamples: int | None = None,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def anderson_ksamp(groups: Any, midrank: bool = True) -> dict[str, Any]: ...
+def anderson_darling_test(x: Any, dist: str = "normal") -> dict[str, Any]: ...
+def lilliefors_test(x: Any, dist: str = "normal") -> dict[str, Any]: ...
+def dunnett_test(
+    samples: Any,
+    control: Any,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def somers_d(x: Any, y: Any, alternative: str = "two-sided") -> dict[str, Any]: ...
+def chatterjee_xi(x: Any, y: Any) -> dict[str, Any]: ...
+def boxcox_llf(x: Any, lmbda: float) -> float: ...
+def boxcox_transform(
+    x: Any,
+    lmbda: float | None = None,
+    alpha: float | None = None,
+) -> dict[str, Any]: ...
+def yeojohnson_llf(x: Any, lmbda: float) -> float: ...
+def yeojohnson_transform(x: Any, lmbda: float | None = None) -> dict[str, Any]: ...
+def odds_ratio_2x2(table: Any, alpha: float = 0.05) -> dict[str, Any]: ...
+def relative_risk_2x2(
+    exposed_cases: int,
+    exposed_total: int,
+    control_cases: int,
+    control_total: int,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def proportion_confint(
+    count: int,
+    nobs: int,
+    alpha: float = 0.05,
+    method: str = "wilson",
+) -> dict[str, Any]: ...
+def proportions_ztest(
+    count: Any,
+    nobs: Any,
+    value: float | None = None,
+    alternative: str = "two-sided",
+) -> dict[str, Any]: ...
+def tost_ind(
+    x: Any,
+    y: Any,
+    low: float,
+    high: float,
+    equal_var: bool = True,
+) -> dict[str, Any]: ...
+def shannon_entropy(
+    pk: Any,
+    qk: Any | None = None,
+    base: float | None = None,
+) -> float: ...
+def differential_entropy(
+    x: Any,
+    method: str = "van_es",
+    window_length: int | None = None,
+    base: float | None = None,
+) -> float: ...
+def cohens_kappa(table: Any, weights: str = "unweighted") -> dict[str, Any]: ...
+def fleiss_kappa(table: Any) -> dict[str, Any]: ...
+def meta_analysis(
+    effects: Any,
+    variances: Any,
+    method: str = "dl",
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+
 __all__ = [
+    "adaptive_prediction_sets",
     "adjust_pvalues",
     "anderson_darling_normal",
+    "anderson_darling_test",
+    "anderson_ksamp",
     "anova_oneway",
+    "ansari_bradley_test",
     "bartlett_test",
     "binomial_test",
     "bootstrap_mean_ci",
+    "boxcox_llf",
+    "boxcox_transform",
     "brunner_munzel",
+    "bws_test",
+    "chatterjee_xi",
     "chi2_contingency",
     "chi2_gof",
+    "cochran_q",
+    "cohens_kappa",
+    "corr_matrix",
+    "cov_matrix",
     "cqr_intervals",
+    "cramer_von_mises_1samp",
     "cramer_von_mises_2samp",
     "cupac_lin_ab_test",
     "cuped_ab_test",
     "dagostino_pearson",
     "describe",
+    "differential_entropy",
     "distance_correlation",
     "distance_correlation_u",
+    "dunnett_test",
+    "ecdf",
+    "epps_singleton_2samp",
+    "f_test_var",
     "fisher_exact_2x2",
+    "fleiss_kappa",
+    "fligner_killeen_test",
     "friedman_test",
     "games_howell",
     "group_sequential_bounds",
     "hsic",
     "huber_location",
+    "jackknife_mean",
+    "jackknife_plus_intervals",
     "jarque_bera",
     "kde1d_eval",
+    "kde_nd_eval",
     "kendall_tau",
     "kruskal_wallis",
+    "ks_1samp",
     "ks_1samp_normal",
     "ks_2samp",
     "kurtosis",
     "levene_test",
+    "lilliefors_test",
     "mann_whitney_u",
     "mcnemar_test",
+    "meta_analysis",
+    "mood_median_test",
+    "mood_scale_test",
     "msprt_normal",
+    "msprt_stream",
+    "odds_ratio_2x2",
+    "partial_correlation",
     "pearson_r",
     "permutation_test_two_sample",
+    "power_two_proportions",
     "power_two_sample_mean",
+    "proportion_confint",
+    "proportions_ztest",
     "qn_scale",
     "quantile",
+    "rank_data",
+    "ratio_metric_ab_test",
+    "relative_risk_2x2",
     "romano_wolf_stepdown",
+    "runs_test",
+    "sample_size_log_rank",
+    "sample_size_two_proportions",
     "sample_size_two_sample_mean",
+    "shannon_entropy",
     "shapiro_wilk",
+    "sign_test",
     "skewness",
     "sn_scale",
+    "somers_d",
     "spearman_r",
     "split_conformal_regression",
+    "studentized_range_sf",
     "t_test_1samp",
     "t_test_ind",
     "t_test_rel",
+    "tost_ind",
+    "trimmed_mean",
     "tukey_hsd",
+    "weighted_mean",
+    "weighted_variance",
     "welch_anova",
     "wilcoxon_signed_rank",
+    "winsorize",
+    "yeojohnson_llf",
+    "yeojohnson_transform",
+    "z_test_1samp",
+    "z_test_2samp",
 ]

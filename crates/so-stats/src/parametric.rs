@@ -356,6 +356,34 @@ pub fn f_test_var(x: &[f64], y: &[f64], alt: Alternative) -> SoResult<Hypothesis
     })
 }
 
+/// Two-pass compensated `(shifted_mean, sse)` for `x[i] - offset`, eliminating
+/// catastrophic ULP cancellation when observations share a large constant shift
+/// (e.g. NIST StRD `SmLs07`–`SmLs09` with $10^{11}$ offset).
+#[inline]
+fn mean_and_sse_shifted(x: &[f64], offset: f64) -> (f64, f64) {
+    let nf = x.len() as f64;
+    let mut sum = NeumaierSum::new();
+    for &v in x {
+        sum.add(v - offset);
+    }
+    let m0 = sum.sum() / nf;
+    let mut corr = NeumaierSum::new();
+    for &v in x {
+        corr.add((v - offset) - m0);
+    }
+    let mu = m0 + corr.sum() / nf;
+    let mut s2 = NeumaierSum::new();
+    let mut s1 = NeumaierSum::new();
+    for &v in x {
+        let d = (v - offset) - mu;
+        s2.add(d * d);
+        s1.add(d);
+    }
+    let c = s1.sum();
+    let sse = (s2.sum() - (c * c) / nf).max(0.0);
+    (mu, sse)
+}
+
 /// Core one-way ANOVA $F$-test helper operating on owned group vectors.
 fn anova_f_from_slices(groups: &[&[f64]], test_name: &str) -> SoResult<HypothesisTest> {
     let total_n = validate_groups(test_name, groups, 2, 1)?;
@@ -368,11 +396,13 @@ fn anova_f_from_slices(groups: &[&[f64]], test_name: &str) -> SoResult<Hypothesi
         });
     }
 
+    // Shift all observations by a common finite baseline to eliminate cancellation on large-offset data.
+    let offset = groups[0][0];
     let mut group_means = Vec::with_capacity(k);
     let mut ssw = NeumaierSum::new();
     let mut grand_sum = NeumaierSum::new();
     for g in groups {
-        let (m, sse) = mean_and_sse(g);
+        let (m, sse) = mean_and_sse_shifted(g, offset);
         group_means.push(m);
         ssw.add(sse);
         grand_sum.add(m * (g.len() as f64));
@@ -1369,13 +1399,14 @@ pub fn welch_anova(groups: &[&[f64]]) -> SoResult<HypothesisTest> {
     let k = groups.len();
     let kf = k as f64;
 
+    let offset = groups[0][0];
     let mut means = Vec::with_capacity(k);
     let mut weights = Vec::with_capacity(k);
     let mut w_total = NeumaierSum::new();
     let mut wm_total = NeumaierSum::new();
     for (idx, g) in groups.iter().enumerate() {
         let ni = g.len() as f64;
-        let (mi, sse) = mean_and_sse(g);
+        let (mi, sse) = mean_and_sse_shifted(g, offset);
         let vi = sse / (ni - 1.0);
         if vi <= 0.0 {
             return Err(SoError::InvalidInput(format!(

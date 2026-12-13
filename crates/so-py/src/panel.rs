@@ -14,7 +14,7 @@ use numpy::PyReadonlyArray1;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{ColumnView, Table};
+use so_core::{ColumnView, HypothesisTest, Table};
 use so_panel::{
     AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
     BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig, CallawaySantAnnaFit,
@@ -231,9 +231,46 @@ fn parse_iv_estimator(name: &str, fuller_alpha: f64, gmm_steps: usize) -> PyResu
         "fuller" => Ok(IvEstimator::Fuller(fuller_alpha)),
         "gmm" | "ivgmm" | "iv_gmm" => Ok(IvEstimator::Gmm { steps: gmm_steps }),
         "cue" | "ivcue" | "iv_cue" => Ok(IvEstimator::Cue),
+        "jive" | "jive1" => Ok(IvEstimator::Jive),
+        "ujive" => Ok(IvEstimator::Ujive),
         other => Err(PyValueError::new_err(format!(
-            "invalid IV estimator `{other}` (expected '2sls', 'liml', 'fuller', 'gmm', or 'cue')"
+            "invalid IV estimator `{other}` (expected '2sls', 'liml', 'fuller', 'gmm', 'cue', 'jive', or 'ujive')"
         ))),
+    }
+}
+
+/// Extract optional linear Wald restriction `(R, q)` where `R` is `(m, p)` (or 1D `(p,)` treated as
+/// `(1, p)`) and `q` is `(m,)` (or scalar, or `None` defaulting to zeros of length `m`).
+fn extract_wald_restriction<'py>(
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<(Array2F64<'py>, Vec<f64>)>> {
+    match (wald_r, wald_q) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(PyValueError::new_err(
+            "wald_q requires wald_r to be provided",
+        )),
+        (Some(r_obj), q_opt) => {
+            let r_mat = if let Ok(m2) = Array2F64::extract(r_obj) {
+                m2
+            } else {
+                let v1 = Array1F64::extract(r_obj)?;
+                let s = v1.as_slice()?;
+                Array2F64::Owned(so_linalg::Mat::from_fn(1, s.len(), |_, j| s[j]))
+            };
+            let m = r_mat.as_mat_ref()?.nrows();
+            let q_vec = match q_opt {
+                None => vec![0.0_f64; m],
+                Some(q_obj) => {
+                    if let Ok(scalar) = q_obj.extract::<f64>() {
+                        vec![scalar]
+                    } else {
+                        Array1F64::extract(q_obj)?.as_slice()?.to_vec()
+                    }
+                }
+            };
+            Ok(Some((r_mat, q_vec)))
+        }
     }
 }
 
@@ -440,7 +477,11 @@ fn extract_system_equations<'py>(
 // Result struct -> Python dict converters
 // ============================================================================
 
-fn fe_ols_fit_to_dict<'py>(py: Python<'py>, fit: FeOlsFit) -> PyResult<Bound<'py, PyDict>> {
+fn fe_ols_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: FeOlsFit,
+    wald_test: Option<HypothesisTest>,
+) -> PyResult<Bound<'py, PyDict>> {
     let summary_md = fit.summary().to_markdown();
     let vcov_label = fit.vcov_kind.to_string();
     let out = PyDict::new(py);
@@ -474,6 +515,10 @@ fn fe_ols_fit_to_dict<'py>(py: Python<'py>, fit: FeOlsFit) -> PyResult<Bound<'py
     out.set_item("df_t", fit.df_t)?;
     out.set_item("col_names", fit.col_names)?;
     out.set_item("summary", summary_md)?;
+    match wald_test {
+        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("wald_test", py.None())?,
+    }
     Ok(out)
 }
 
@@ -610,6 +655,10 @@ fn iv_diagnostics_to_dict<'py>(py: Python<'py>, d: IvDiagnostics) -> PyResult<Bo
         Some(ht) => out.set_item("overid_test", hypothesis_test_to_dict(py, ht)?)?,
         None => out.set_item("overid_test", py.None())?,
     }
+    match d.centered_j_test {
+        Some(ht) => out.set_item("centered_j_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("centered_j_test", py.None())?,
+    }
     out.set_item(
         "endogeneity_test",
         hypothesis_test_to_dict(py, d.endogeneity_test)?,
@@ -617,7 +666,11 @@ fn iv_diagnostics_to_dict<'py>(py: Python<'py>, d: IvDiagnostics) -> PyResult<Bo
     Ok(out)
 }
 
-fn iv_fit_to_dict<'py>(py: Python<'py>, fit: IvFit) -> PyResult<Bound<'py, PyDict>> {
+fn iv_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: IvFit,
+    wald_test: Option<HypothesisTest>,
+) -> PyResult<Bound<'py, PyDict>> {
     let summary_md = fit.summary().to_markdown();
     let vcov_label = fit.vcov_kind.to_string();
     let est_label = match fit.estimator {
@@ -626,6 +679,8 @@ fn iv_fit_to_dict<'py>(py: Python<'py>, fit: IvFit) -> PyResult<Bound<'py, PyDic
         IvEstimator::Fuller(a) => format!("fuller({a})"),
         IvEstimator::Gmm { steps } => format!("gmm({steps})"),
         IvEstimator::Cue => "cue".to_owned(),
+        IvEstimator::Jive => "jive".to_owned(),
+        IvEstimator::Ujive => "ujive".to_owned(),
     };
     let out = PyDict::new(py);
     out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
@@ -652,6 +707,10 @@ fn iv_fit_to_dict<'py>(py: Python<'py>, fit: IvFit) -> PyResult<Bound<'py, PyDic
     out.set_item("df_resid", fit.df_resid)?;
     out.set_item("col_names", fit.col_names)?;
     out.set_item("summary", summary_md)?;
+    match wald_test {
+        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht)?)?,
+        None => out.set_item("wald_test", py.None())?,
+    }
     Ok(out)
 }
 
@@ -979,6 +1038,8 @@ fn rdd_fit_to_dict<'py>(py: Python<'py>, fit: RddFit) -> PyResult<Bound<'py, PyD
     hdfe_max_iter = 10000,
     alpha = 0.05,
     col_names = None,
+    wald_r = None,
+    wald_q = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1003,6 +1064,8 @@ fn fit_fe_ols<'py>(
     hdfe_max_iter: usize,
     alpha: f64,
     col_names: Option<Vec<String>>,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
@@ -1011,6 +1074,11 @@ fn fit_fe_ols<'py>(
     let fe_owned = extract_fe_groups_opt(fe_groups)?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
         None => None,
     };
     let vcov_spec = parse_panel_vcov(
@@ -1033,13 +1101,18 @@ fn fit_fe_ols<'py>(
         alpha,
         col_names,
     };
-    let fit = py
-        .detach(|| {
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
             let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
-            FeOlsModel::fit(ys, xref, &fe_refs, &cfg)
+            let fit = FeOlsModel::fit(ys, xref, &fe_refs, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
         })
         .map_err(so_err_to_py)?;
-    fe_ols_fit_to_dict(py, fit)
+    fe_ols_fit_to_dict(py, fit, wald)
 }
 
 /// Fit multi-way HDFE Panel OLS / WLS directly from a Wilkinson–Rogers formula
@@ -1061,6 +1134,8 @@ fn fit_fe_ols<'py>(
     hdfe_tol = 1e-10,
     hdfe_max_iter = 10000,
     alpha = 0.05,
+    wald_r = None,
+    wald_q = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1083,10 +1158,17 @@ fn fit_fe_ols_formula<'py>(
     hdfe_tol: f64,
     hdfe_max_iter: usize,
     alpha: f64,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let table = extract_table(py, data)?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
         None => None,
     };
     let vcov_spec = parse_panel_vcov(
@@ -1109,13 +1191,18 @@ fn fit_fe_ols_formula<'py>(
         alpha,
         col_names: None,
     };
-    let fit = py
-        .detach(|| {
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
             let view = table.as_view();
-            FeOlsModel::fit_formula(formula, &view, &cfg)
+            let fit = FeOlsModel::fit_formula(formula, &view, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
         })
         .map_err(so_err_to_py)?;
-    fe_ols_fit_to_dict(py, fit)
+    fe_ols_fit_to_dict(py, fit, wald)
 }
 
 /// Fit one-way Random Effects Panel GLS (Swamy–Arora, Wallace–Hussain, or Nerlove).
@@ -1506,6 +1593,8 @@ fn fit_dynamic_panel_gmm<'py>(
     max_iter = 200,
     tol = 1e-10,
     col_names = None,
+    wald_r = None,
+    wald_q = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1538,6 +1627,8 @@ fn fit_iv<'py>(
     max_iter: usize,
     tol: f64,
     col_names: Option<Vec<String>>,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
@@ -1551,6 +1642,11 @@ fn fit_iv<'py>(
     let z_excl_ref = z_excl_h.as_mat_ref()?;
     let x_exog_ref = match x_exog_h {
         Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
         None => None,
     };
     let est = parse_iv_estimator(estimator, fuller_alpha, gmm_steps)?;
@@ -1588,10 +1684,17 @@ fn fit_iv<'py>(
         tol,
         col_names,
     };
-    let fit = py
-        .detach(|| IvModel::fit(ys, x_exog_ref, x_endog_ref, z_excl_ref, &cfg))
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = IvModel::fit(ys, x_exog_ref, x_endog_ref, z_excl_ref, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
+        })
         .map_err(so_err_to_py)?;
-    iv_fit_to_dict(py, fit)
+    iv_fit_to_dict(py, fit, wald)
 }
 
 /// Fit Instrumental Variables directly from an econometric formula
@@ -1619,6 +1722,8 @@ fn fit_iv<'py>(
     alpha = 0.05,
     max_iter = 200,
     tol = 1e-10,
+    wald_r = None,
+    wald_q = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1647,8 +1752,15 @@ fn fit_iv_formula<'py>(
     alpha: f64,
     max_iter: usize,
     tol: f64,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let table = extract_table(py, data)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
     let est = parse_iv_estimator(estimator, fuller_alpha, gmm_steps)?;
     let vcov_spec = parse_panel_vcov(
         vcov,
@@ -1679,13 +1791,238 @@ fn fit_iv_formula<'py>(
         tol,
         col_names: None,
     };
-    let fit = py
-        .detach(|| {
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
             let view = table.as_view();
-            IvModel::fit_formula(formula, &view, &cfg)
+            let fit = IvModel::fit_formula(formula, &view, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
         })
         .map_err(so_err_to_py)?;
-    iv_fit_to_dict(py, fit)
+    iv_fit_to_dict(py, fit, wald)
+}
+
+/// GMM C-statistic (difference-in-Sargan / difference-in-Hansen J) test of orthogonality for
+/// a subset of excluded instruments `suspect_indices`.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x_endog,
+    z_excl,
+    suspect_indices,
+    x_exog = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    fe_groups = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    small_sample = true,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full IvConfig + PanelVcovSpec + HDFE surface for GMM C-statistic"
+)]
+fn iv_c_statistic<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x_endog: &Bound<'py, PyAny>,
+    z_excl: &Bound<'py, PyAny>,
+    suspect_indices: &Bound<'py, PyAny>,
+    x_exog: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    small_sample: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let x_endog_h = extract_design_2d(x_endog)?;
+    let z_excl_h = extract_design_2d(z_excl)?;
+    let x_exog_h = match x_exog {
+        Some(x) => Some(extract_design_2d(x)?),
+        None => None,
+    };
+    let suspect = extract_usize_vec(suspect_indices)?;
+    let x_endog_ref = x_endog_h.as_mat_ref()?;
+    let z_excl_ref = z_excl_h.as_mat_ref()?;
+    let x_exog_ref = match x_exog_h {
+        Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let fe_vec = extract_fe_groups_opt(fe_groups)?;
+    let cfg = IvConfig {
+        vcov: vcov_spec,
+        weights: weights_vec,
+        fe_groups: if fe_vec.is_empty() {
+            None
+        } else {
+            Some(fe_vec)
+        },
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        small_sample,
+        alpha,
+        ..IvConfig::default()
+    };
+    let ht = py
+        .detach(|| so_panel::c_statistic(ys, x_exog_ref, x_endog_ref, z_excl_ref, &suspect, &cfg))
+        .map_err(so_err_to_py)?;
+    hypothesis_test_to_dict(py, ht)
+}
+
+/// GMM C-statistic endogeneity test evaluating whether `tested_endog_indices`
+/// (or all endogenous regressors if `None`) can be treated as exogenous.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x_endog,
+    z_excl,
+    x_exog = None,
+    tested_endog_indices = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    fe_groups = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    small_sample = true,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full IvConfig + PanelVcovSpec + HDFE surface for endogeneity C-statistic"
+)]
+fn iv_endogeneity_c_statistic<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x_endog: &Bound<'py, PyAny>,
+    z_excl: &Bound<'py, PyAny>,
+    x_exog: Option<&Bound<'py, PyAny>>,
+    tested_endog_indices: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    small_sample: bool,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let x_endog_h = extract_design_2d(x_endog)?;
+    let z_excl_h = extract_design_2d(z_excl)?;
+    let x_exog_h = match x_exog {
+        Some(x) => Some(extract_design_2d(x)?),
+        None => None,
+    };
+    let tested = match tested_endog_indices {
+        Some(t) => Some(extract_usize_vec(t)?),
+        None => None,
+    };
+    let x_endog_ref = x_endog_h.as_mat_ref()?;
+    let z_excl_ref = z_excl_h.as_mat_ref()?;
+    let x_exog_ref = match x_exog_h {
+        Some(ref m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let fe_vec = extract_fe_groups_opt(fe_groups)?;
+    let cfg = IvConfig {
+        vcov: vcov_spec,
+        weights: weights_vec,
+        fe_groups: if fe_vec.is_empty() {
+            None
+        } else {
+            Some(fe_vec)
+        },
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        small_sample,
+        alpha,
+        ..IvConfig::default()
+    };
+    let ht = py
+        .detach(|| {
+            so_panel::endogeneity_c_statistic(
+                ys,
+                x_exog_ref,
+                x_endog_ref,
+                z_excl_ref,
+                tested.as_deref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    hypothesis_test_to_dict(py, ht)
 }
 
 // ============================================================================
@@ -2398,6 +2735,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Instrumental variables
     sub.add_function(wrap_pyfunction!(fit_iv, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_iv_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(iv_c_statistic, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(iv_endogeneity_c_statistic, &sub)?)?;
     // Multi-equation systems & asset pricing
     sub.add_function(wrap_pyfunction!(fit_sur, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_three_sls, &sub)?)?;

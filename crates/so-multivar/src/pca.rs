@@ -12,7 +12,7 @@
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
-use so_core::{SoError, SoResult, SoRng, validate_non_negative};
+use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, frobenius_norm, gram_xtx,
@@ -550,7 +550,8 @@ pub struct SparsePca {
 }
 
 impl SparsePca {
-    /// Fit Sparse PCA via alternating ElasticNet coordinate descent and SVD Procrustes updates.
+    /// Fit Sparse PCA via alternating ElasticNet coordinate descent and SVD Procrustes updates
+    /// using default outer convergence tolerance `1e-6`.
     ///
     /// # Errors
     ///
@@ -562,8 +563,26 @@ impl SparsePca {
         alpha: f64,
         max_iter: usize,
     ) -> SoResult<Self> {
+        Self::fit_with_tol(x, n_components, alpha, max_iter, 1e-6)
+    }
+
+    /// Fit Sparse PCA via alternating ElasticNet coordinate descent and SVD Procrustes updates
+    /// with an explicit outer relative convergence tolerance `tol`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`], [`SoError::InvalidInput`], or
+    /// [`SoError::NonFiniteInput`] on invalid inputs.
+    pub fn fit_with_tol(
+        x: MatRef<'_, f64>,
+        n_components: usize,
+        alpha: f64,
+        max_iter: usize,
+        tol: f64,
+    ) -> SoResult<Self> {
         validate_data_mat("SparsePca::fit", x, 2, 1)?;
         validate_non_negative("SparsePca::alpha", alpha)?;
+        validate_positive("SparsePca::tol", tol)?;
         let n = x.nrows();
         let p = x.ncols();
         let max_k = n.min(p);
@@ -601,7 +620,7 @@ impl SparsePca {
             fit_intercept: false,
             non_negative: false,
             max_iter: 2_000,
-            tol: 1e-8,
+            tol: (tol * 1e-2).clamp(1e-13, 1e-8),
             penalty_factors: None,
         };
 
@@ -645,7 +664,7 @@ impl SparsePca {
                     prev_sq += b_prev[(i, j)] * b_prev[(i, j)];
                 }
             }
-            if diff_sq.sqrt() <= 1e-6 * prev_sq.sqrt().max(1.0) {
+            if diff_sq.sqrt() <= tol * prev_sq.sqrt().max(1.0) {
                 converged = true;
                 break;
             }
@@ -767,6 +786,41 @@ pub enum FactorScoreMethod {
     Regression,
     /// Bartlett GLS unbiased factor scores $Z \Psi^{-1} \Lambda (\Lambda^\top \Psi^{-1} \Lambda)^{-1}$.
     Bartlett,
+}
+
+/// Configuration for Exploratory Factor Analysis ([`FactorAnalysis::fit_with_config`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorAnalysisConfig {
+    /// Number of latent factors $m \in [1, p - 1]$.
+    pub n_factors: usize,
+    /// Extraction algorithm (`Ml`, `Paf`, or `MinRes`).
+    pub method: FactorMethod,
+    /// Factor rotation criterion (`None`, `Varimax`, `Promax`, or `Oblimin`).
+    pub rotation: FactorRotation,
+    /// Maximum number of extraction iterations (`>= 1`, default `400`).
+    pub max_iter: usize,
+    /// Convergence tolerance for ML/MinRes projected gradient or PAF communality change (default `1e-8`).
+    pub tol: f64,
+}
+
+impl FactorAnalysisConfig {
+    /// Create a default configuration extracting `n_factors` via ML with Varimax rotation.
+    #[must_use]
+    pub fn new(n_factors: usize) -> Self {
+        Self {
+            n_factors,
+            method: FactorMethod::Ml,
+            rotation: FactorRotation::Varimax,
+            max_iter: 400,
+            tol: 1e-8,
+        }
+    }
+}
+
+impl Default for FactorAnalysisConfig {
+    fn default() -> Self {
+        Self::new(1)
+    }
 }
 
 /// Exploratory Factor Analysis fit on the standardized correlation matrix $R$.
@@ -972,7 +1026,8 @@ impl DiffObjective for EfaMinResObjective<'_> {
 }
 
 impl FactorAnalysis {
-    /// Fit Exploratory Factor Analysis on observation matrix `x` ($n \times p$).
+    /// Fit Exploratory Factor Analysis on observation matrix `x` ($n \times p$) with default
+    /// solver iteration limit and convergence tolerance.
     ///
     /// # Errors
     ///
@@ -986,9 +1041,36 @@ impl FactorAnalysis {
         method: FactorMethod,
         rotation: FactorRotation,
     ) -> SoResult<Self> {
+        let cfg = FactorAnalysisConfig {
+            n_factors,
+            method,
+            rotation,
+            max_iter: if method == FactorMethod::Paf {
+                300
+            } else {
+                400
+            },
+            tol: 1e-8,
+        };
+        Self::fit_with_config(x, &cfg)
+    }
+
+    /// Fit Exploratory Factor Analysis on observation matrix `x` ($n \times p$) honoring explicit
+    /// extraction `max_iter` and `tol` from [`FactorAnalysisConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if $n \le p$, [`SoError::InvalidInput`]
+    /// if `n_factors` is out of range, `max_iter == 0`, `tol <= 0`, or any column has zero variance,
+    /// [`SoError::SingularMatrix`] if the sample correlation matrix is not SPD, or
+    /// [`SoError::NonFiniteInput`] if `x` or `tol` contains non-finite values.
+    pub fn fit_with_config(x: MatRef<'_, f64>, config: &FactorAnalysisConfig) -> SoResult<Self> {
         validate_data_mat("FactorAnalysis::fit", x, 3, 2)?;
         let n = x.nrows();
         let p = x.ncols();
+        let n_factors = config.n_factors;
+        let method = config.method;
+        let rotation = config.rotation;
         if n <= p {
             return Err(SoError::InsufficientObservations {
                 context: "FactorAnalysis::fit (need n > p)".to_owned(),
@@ -1002,6 +1084,12 @@ impl FactorAnalysis {
                 p - 1
             )));
         }
+        if config.max_iter == 0 {
+            return Err(SoError::InvalidInput(
+                "FactorAnalysis::fit_with_config: max_iter must be at least 1".to_owned(),
+            ));
+        }
+        validate_positive("FactorAnalysisConfig::tol", config.tol)?;
 
         let (_, mean, std_dev) = center_and_scale("FactorAnalysis::fit", x, true)?;
         let corr = corr_matrix(x)?;
@@ -1022,11 +1110,30 @@ impl FactorAnalysis {
             .collect();
 
         let (unrotated_raw, uniquenesses, objective, converged, iterations) = match method {
-            FactorMethod::Ml => extract_efa_ml(corr.as_ref(), n_factors, &psi_init, heywood_lo)?,
-            FactorMethod::Paf => extract_efa_paf(corr.as_ref(), n_factors, &psi_init, heywood_lo)?,
-            FactorMethod::MinRes => {
-                extract_efa_minres(corr.as_ref(), n_factors, &psi_init, heywood_lo)?
-            }
+            FactorMethod::Ml => extract_efa_ml(
+                corr.as_ref(),
+                n_factors,
+                &psi_init,
+                heywood_lo,
+                config.max_iter,
+                config.tol,
+            )?,
+            FactorMethod::Paf => extract_efa_paf(
+                corr.as_ref(),
+                n_factors,
+                &psi_init,
+                heywood_lo,
+                config.max_iter,
+                config.tol,
+            )?,
+            FactorMethod::MinRes => extract_efa_minres(
+                corr.as_ref(),
+                n_factors,
+                &psi_init,
+                heywood_lo,
+                config.max_iter,
+                config.tol,
+            )?,
         };
 
         let mut unrotated_loadings = unrotated_raw;
@@ -1160,16 +1267,18 @@ fn extract_efa_ml(
     n_factors: usize,
     psi_init: &[f64],
     heywood_lo: f64,
+    max_iter: usize,
+    tol: f64,
 ) -> SoResult<EfaExtractOutput> {
     let p = corr.nrows();
     let obj = EfaMlObjective { corr, n_factors };
     let bounds = Bounds::uniform(p, Some(heywood_lo), Some(1.0))?;
     let cfg = LbfgsConfig {
         optim: OptimConfig {
-            max_iter: 400,
-            grad_tol: 1e-8,
-            f_tol: 1e-13,
-            x_tol: 1e-12,
+            max_iter,
+            grad_tol: tol,
+            f_tol: (tol * 1e-5).clamp(1e-15, tol),
+            x_tol: (tol * 1e-4).clamp(1e-15, tol),
         },
         ..LbfgsConfig::default()
     };
@@ -1187,6 +1296,8 @@ fn extract_efa_paf(
     n_factors: usize,
     psi_init: &[f64],
     heywood_lo: f64,
+    max_iter: usize,
+    tol: f64,
 ) -> SoResult<EfaExtractOutput> {
     let p = corr.nrows();
     let mut h2: Vec<f64> = psi_init
@@ -1197,7 +1308,7 @@ fn extract_efa_paf(
     let mut converged = false;
     let mut iterations = 0usize;
 
-    for iter in 0..300 {
+    for iter in 0..max_iter {
         iterations = iter + 1;
         let reduced = Mat::from_fn(p, p, |i, j| if i == j { h2[i] } else { corr[(i, j)] });
         let eig = SymEigSolver::factor(reduced.as_ref())?;
@@ -1222,7 +1333,7 @@ fn extract_efa_paf(
             max_diff = max_diff.max((clamped - *slot).abs());
             *slot = clamped;
         }
-        if max_diff < 1e-8 {
+        if max_diff < tol {
             converged = true;
             break;
         }
@@ -1248,16 +1359,18 @@ fn extract_efa_minres(
     n_factors: usize,
     psi_init: &[f64],
     heywood_lo: f64,
+    max_iter: usize,
+    tol: f64,
 ) -> SoResult<EfaExtractOutput> {
     let p = corr.nrows();
     let obj = EfaMinResObjective { corr, n_factors };
     let bounds = Bounds::uniform(p, Some(heywood_lo), Some(1.0))?;
     let cfg = LbfgsConfig {
         optim: OptimConfig {
-            max_iter: 400,
-            grad_tol: 1e-8,
-            f_tol: 1e-13,
-            x_tol: 1e-12,
+            max_iter,
+            grad_tol: tol,
+            f_tol: (tol * 1e-5).clamp(1e-15, tol),
+            x_tol: (tol * 1e-4).clamp(1e-15, tol),
         },
         ..LbfgsConfig::default()
     };

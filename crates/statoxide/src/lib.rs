@@ -80,6 +80,12 @@ pub mod prelude {
         TableView, VERSION, VcovKind, Weights,
     };
 
+    #[cfg(feature = "special")]
+    pub use so_special::{
+        boxcox, boxcox1p, exp1, expi, hurwitz_zeta, log1mexp, ndtri_exp, spence, wright_omega,
+        xlog1py, xlogy, zeta,
+    };
+
     #[cfg(feature = "linalg")]
     pub use so_linalg::{
         CholeskySolver, Col, ColPivQrSolver, ColRef, HdfeDemeanOutput, HdfeResult, HdfeSpec,
@@ -109,27 +115,36 @@ pub mod prelude {
 
     #[cfg(feature = "stats")]
     pub use so_stats::{
-        AlphaSpending, BandwidthRule, BootstrapMethod, BootstrapResult, ConformalIntervals,
-        CupedResult, DescribeSummary, Kde1d, KdeNd, KendallVariant, KernelKind, LeveneCenter,
-        MultipleTestingMethod, MultipleTestingResult, PermutationKind, QuantileMethod, TieMethod,
-        WilcoxonZeroMethod, adjust_pvalues, anova_oneway, bootstrap_ci, cqr_intervals,
-        cupac_lin_ab_test, cuped_ab_test, describe, group_sequential_bounds, kendall_tau,
-        kruskal_wallis, mann_whitney_u, msprt_normal, pearson_r, permutation_test, shapiro_wilk,
-        spearman_r, split_conformal_regression, t_test_1samp, t_test_ind, t_test_rel, tukey_hsd,
-        wilcoxon_signed_rank,
+        AdDistribution, AlphaSpending, AndersonKSampResult, BandwidthRule, BootstrapMethod,
+        BootstrapResult, BoxCoxResult, ConformalIntervals, CupedResult, DescribeSummary,
+        DiffEntropyMethod, DunnettResult, KappaResult, KappaWeights, Kde1d, KdeNd, KendallVariant,
+        KernelKind, LeveneCenter, LillieforsDist, MetaAnalysisResult, MetaMethod,
+        MultipleTestingMethod, MultipleTestingResult, OddsRatioResult, PermutationKind,
+        PropCiMethod, QuantileMethod, RelativeRiskResult, TieMethod, TostResult,
+        WilcoxonZeroMethod, adjust_pvalues, anderson_darling_test, anderson_ksamp, anova_oneway,
+        ansari_bradley_test, bootstrap_ci, boxcox_llf, boxcox_transform, bws_test, chatterjee_xi,
+        cohens_kappa, cqr_intervals, cupac_lin_ab_test, cuped_ab_test, describe,
+        differential_entropy, dunnett_test, epps_singleton_2samp, fleiss_kappa,
+        group_sequential_bounds, kendall_tau, kruskal_wallis, lilliefors_test, mann_whitney_u,
+        meta_analysis, mood_scale_test, msprt_normal, odds_ratio_2x2, pearson_r, permutation_test,
+        proportion_confint, proportions_ztest, relative_risk_2x2, shannon_entropy, shapiro_wilk,
+        somers_d, spearman_r, split_conformal_regression, t_test_1samp, t_test_ind, t_test_rel,
+        tost_ind, tukey_hsd, wilcoxon_signed_rank, yeojohnson_llf, yeojohnson_transform,
     };
 
     #[cfg(feature = "reg")]
     pub use so_reg::{
-        ClusterSpec, DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DiscreteConfig,
-        ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig, GeeFit, GeeModel,
-        GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmFit,
-        GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit, LmmConfig, LmmFit,
+        AnovaLmResult, AnovaLmRow, BetaLink, BetaRegConfig, BetaRegFit, BetaRegModel, ClusterSpec,
+        DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DiscreteConfig, ElasticNetCvFit,
+        ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig, GeeFit, GeeModel, GlmConfig,
+        GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, GlsModel,
+        GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit, LinearPrediction, LmmConfig, LmmFit,
         LmmModel, LogitModel, MmEstimator, MultinomialLogit, NegBinModel, OlsModel, OrderedLink,
         OrderedModel, ProbitModel, QuantRegConfig, QuantRegFit, QuantRegModel, RidgeCvCriterion,
         RidgeModel, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, SmoothingSpline,
         TobitModel, VcovRequest, WildBootstrapConfig, WlsModel, WorkingCorrelation,
-        ZeroInflatedKind, ZeroInflatedModel, compute_cr2_vcov, compute_sandwich_vcov, lowess,
+        ZeroInflatedKind, ZeroInflatedModel, anova_lm_nested, compute_cr2_vcov,
+        compute_sandwich_vcov, covratio, dfbetas, internally_studentized_residuals, lowess,
         theil_sen_1d, wild_cluster_bootstrap,
     };
 
@@ -147,34 +162,37 @@ pub mod prelude {
         RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig,
         SdidFit, SdidSeMethod, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit,
         SurModel, SynthConfig, SynthFit, SyntheticControl, SyntheticDid, SystemEquation,
-        ThreeSlsFit, ThreeSlsModel, hausman_test, pesaran_cd_test, rdd_density_test,
+        ThreeSlsFit, ThreeSlsModel, c_statistic, endogeneity_c_statistic, hausman_test,
+        pesaran_cd_test, rdd_density_test,
     };
 
     #[cfg(feature = "tsa")]
     pub use so_tsa::{
-        AcfResult, AdfResult, AdfTrend, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel,
-        ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BnsJumpTestResult,
-        CriticalValues, DccConfig, DccGarch, DccGarchFit, DecomposeKind, DecomposeResult,
-        DfGlsResult, DfGlsTrend, DfmConfig, DfmFit, DynamicFactorModel, EngleGrangerResult,
-        EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastResult,
-        GarchConfig, GarchFit, GarchForecast, GarchModel, GrangerResult, HamiltonFilterResult,
-        InnovationDist, IrfBootstrapConfig, IrfResult, JohansenDetOrder, JohansenResult,
-        KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues, KpssResult, KpssTrend,
-        LagSelection, LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig,
-        MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec,
-        MstlConfig, MstlResult, PhillipsPerronResult, SeasonalOrder, SpaConfig, SpaResult,
-        SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit,
-        SvarIdent, SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult,
-        UcConfig, UcFit, UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarLagScore,
-        VarModel, VarOrderSelection, VarTrend, VarianceRatioResult, VecmFit, VecmModel,
-        VolForecastMethod, VolSpec, ZaBreak, ZivotAndrewsResult, acf, adf_test, arch_lm_test,
-        bipower_variation, bk_filter, bns_jump_test, box_pierce_test, ccf, cf_filter,
-        circular_block_bootstrap, classical_decompose, df_gls_test, engle_granger_test,
-        hamilton_filter, hp_filter, johansen_test, kalman_filter, kalman_smoother, kpss_test,
-        ljung_box_test, model_confidence_set, moving_block_bootstrap, mstl_decompose, pacf,
-        periodogram, phillips_perron_test, realized_kernel, realized_variance, select_var_order,
-        simulation_smoother, spa_test, stationary_bootstrap, stl_decompose, variance_ratio_test,
-        welch_psd, zivot_andrews_test,
+        AcfResult, AdfResult, AdfTrend, ArEstimate, ArchLmResult, ArimaConfig, ArimaFit,
+        ArimaModel, ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BdsResult,
+        BnsJumpTestResult, CointRegConfig, CointRegFit, CointTrend, CriticalValues, DccConfig,
+        DccGarch, DccGarchFit, DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend, DfmConfig,
+        DfmFit, DynamicFactorModel, EngleGrangerResult, EtsConfig, EtsError, EtsFit, EtsModel,
+        EtsSeasonal, EtsSpec, EtsTrend, ForecastResult, GarchConfig, GarchFit, GarchForecast,
+        GarchModel, GrangerResult, HamiltonFilterResult, InnovationDist, IrfBootstrapConfig,
+        IrfResult, JohansenDetOrder, JohansenResult, KalmanFilterResult, KalmanSmootherResult,
+        KpssCriticalValues, KpssResult, KpssTrend, LagSelection, LocalProjections,
+        LocalProjectionsResult, MarkovSwitchingConfig, MarkovSwitchingFit, MarkovSwitchingModel,
+        McsConfig, McsResult, McsStat, MeanSpec, MstlConfig, MstlResult, PhillipsOuliarisResult,
+        PhillipsPerronResult, PoTestType, SeasonalOrder, SpaConfig, SpaResult, SpectralDensity,
+        StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit, SvarIdent, SvarModel,
+        ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult, UcConfig, UcFit, UcLevel,
+        UnobservedComponentsModel, VarFit, VarForecast, VarLagScore, VarModel, VarOrderSelection,
+        VarTrend, VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
+        ZivotAndrewsResult, acf, adf_test, andrews_bandwidth, arch_lm_test, bds_test,
+        bipower_variation, bk_filter, bns_jump_test, box_pierce_test, burg, ccf, cf_filter,
+        circular_block_bootstrap, classical_decompose, df_gls_test, engle_granger_test, fit_ccr,
+        fit_dols, fit_fmols, hamilton_filter, hp_filter, johansen_test, kalman_filter,
+        kalman_smoother, kpss_test, ljung_box_test, model_confidence_set, moving_block_bootstrap,
+        mstl_decompose, pacf, periodogram, phillips_ouliaris_test, phillips_perron_test,
+        realized_kernel, realized_variance, select_var_order, simulation_smoother, spa_test,
+        stationary_bootstrap, stl_decompose, variance_ratio_test, welch_psd, yule_walker,
+        zivot_andrews_test,
     };
 
     #[cfg(feature = "learners")]
@@ -195,8 +213,9 @@ pub mod prelude {
     pub use so_causal::{
         AipwConfig, AipwEstimator, BenchmarkConfounderResult, BlpTestResult, CatePrediction,
         CausalEstimand, CausalForestDml, CausalForestDmlConfig, CausalGraph, CinelliHazlettResult,
-        ClassicalCausalResult, CovariateBalance, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm,
-        DmlPliv, DmlPlr, DmlResult, DmlSsm, DrFinalKind, DrLearner, DrLearnerConfig, EValueResult,
+        ClassicalCausalResult, CovariateBalance, DmlApo, DmlApoConfig, DmlConfig, DmlDid, DmlDidCs,
+        DmlIivm, DmlIrm, DmlPliv, DmlPlr, DmlResult, DmlSensitivityConfig, DmlSensitivityElements,
+        DmlSensitivityResult, DmlSsm, DrFinalKind, DrLearner, DrLearnerConfig, EValueResult,
         EValueScale, GatesTestResult, IdentificationMethod, IdentificationResult, IpwConfig,
         IpwEstimator, IrmScore, LinearDml, LinearDmlConfig, MatchingConfig, MatchingEstimator,
         MatchingMetric, MatchingResult, MultiplierBootMethod, MultiplierBootstrapResult,
@@ -205,8 +224,9 @@ pub mod prelude {
         SparseLinearDmlConfig, TLearner, TmleConfig, TmleEstimator, TmleResult, UpliftRateResult,
         XLearner, benchmark_confounder_from_stats, blp_test, bootstrap_refuter,
         cinelli_hazlett_sensitivity, covariate_balance_smd, crump_overlap_mask,
-        data_subset_refuter, dummy_outcome_refuter, e_value, gates_test, multiplier_bootstrap,
-        placebo_treatment_refuter, random_common_cause_refuter, uplift_qini_autoc,
+        data_subset_refuter, dml_sensitivity_bounds, dummy_outcome_refuter, e_value, gates_test,
+        multiplier_bootstrap, placebo_treatment_refuter, random_common_cause_refuter,
+        uplift_qini_autoc,
     };
 
     #[cfg(feature = "survival")]
@@ -218,17 +238,19 @@ pub mod prelude {
         MedianSurvival, NelsonAalen, NelsonAalenFit, RmstResult, RoystonParmarConfig,
         RoystonParmarFit, RoystonParmarModel, RoystonParmarScale, StratumBaseline,
         TieMethod as SurvTieMethod, ZphCovariateRow, ZphTransform, concordance_index,
-        concordance_index_details, cox_zph_test, integrated_brier_score, ipcw_brier_score,
-        logrank_test, time_dependent_auc, uno_c_index, weighted_logrank_test,
+        concordance_index_details, cox_zph_test, cox_zph_test_with_coef, integrated_brier_score,
+        ipcw_brier_score, logrank_test, logrank_trend_test, time_dependent_auc, uno_c_index,
+        weighted_logrank_test,
     };
 
     #[cfg(feature = "multivar")]
     pub use so_multivar::{
         BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
-        FactorAnalysis, FactorMethod, FactorRotation, FactorScoreMethod, GaussianCopula,
-        GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, GraphicalLassoResult,
-        HenzeZirklerResult, HotellingResult, LdaModel, ManovaResult, ManovaStat, MardiaTestResult,
-        MeanResidualLifePoint, ModificationIndex, Pca, ProbabilisticPca, QdaModel, RandomizedPca,
+        FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod,
+        FastIca, FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType,
+        GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun,
+        LdaModel, ManovaResult, ManovaStat, MardiaTestResult, MeanResidualLifePoint,
+        ModificationIndex, Pca, PlsRegression, ProbabilisticPca, QdaModel, RandomizedPca,
         ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel,
         SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm, ShrinkageCovResult,
         SparsePca, StudentTCopula, TailIndexEstimate, VineCopula, VineCriterion, VineStructure,

@@ -24,12 +24,13 @@
 use numpy::PyArray1;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyType};
+use pyo3::types::{PyDict, PyList, PyType};
 use so_causal::{
     AipwConfig, AipwEstimator, BenchmarkConfounderResult, BlpTestResult, CatePrediction,
     CausalEstimand, CausalForestDml, CausalForestDmlConfig, CausalGraph, CinelliHazlettResult,
-    ClassicalCausalResult, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm, DmlPliv, DmlPlr,
-    DmlResult, DmlSsm, DrFinalKind, DrLearner, DrLearnerConfig, EValueScale, GatesTestResult,
+    ClassicalCausalResult, DmlApo, DmlApoConfig, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm,
+    DmlPliv, DmlPlr, DmlResult, DmlSensitivityConfig, DmlSensitivityElements, DmlSensitivityResult,
+    DmlSsm, DrFinalKind, DrLearner, DrLearnerConfig, EValueScale, GatesTestResult,
     IdentificationMethod, IdentificationResult, IpwConfig, IpwEstimator, IrmScore, LinearDml,
     LinearDmlConfig, MatchingConfig, MatchingEstimator, MatchingMetric, MultiplierBootMethod,
     NonParamDml, NonParamDmlConfig, PlrScore, PolicyEvaluation, PolicyNode, PolicyTree, RLearner,
@@ -818,6 +819,37 @@ fn extract_str_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     ))
 }
 
+fn apply_graph_node_set<S>(
+    graph: &CausalGraph,
+    names: Vec<String>,
+    op: fn(&CausalGraph, &S) -> CausalGraph,
+) -> CausalGraph
+where
+    S: FromIterator<String>,
+{
+    let set: S = names.into_iter().collect();
+    op(graph, &set)
+}
+
+fn extract_discrete_levels(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    if let Ok(vals) = extract_usize_vec(obj) {
+        return Ok(vals);
+    }
+    let arr = Array1F64::extract(obj)?;
+    arr.as_slice()?
+        .iter()
+        .map(|&v| {
+            if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
+                Err(PyValueError::new_err(format!(
+                    "expected non-negative integer treatment level, got {v}"
+                )))
+            } else {
+                Ok(v as usize)
+            }
+        })
+        .collect()
+}
+
 fn parse_estimand(name: &str) -> PyResult<CausalEstimand> {
     match name.to_ascii_lowercase().as_str() {
         "ate" => Ok(CausalEstimand::Ate),
@@ -1128,6 +1160,147 @@ fn dml_result_to_dict<'py>(py: Python<'py>, res: DmlResult) -> PyResult<Bound<'p
     out.set_item("n_obs", res.n_obs)?;
     out.set_item("n_treat", n_treat)?;
     out.set_item("n_rep", res.n_rep)?;
+    match res.sensitivity_elements {
+        Some(elems) => {
+            let list = PyList::empty(py);
+            for e in elems {
+                let d = PyDict::new(py);
+                d.set_item("sigma2", e.sigma2)?;
+                d.set_item("nu2", e.nu2)?;
+                d.set_item("max_bias", e.max_bias())?;
+                d.set_item("psi_sigma2", vec_f64_to_pyarray1(py, e.psi_sigma2))?;
+                d.set_item("psi_nu2", vec_f64_to_pyarray1(py, e.psi_nu2))?;
+                d.set_item("riesz_rep", vec_f64_to_pyarray1(py, e.riesz_rep))?;
+                list.append(d)?;
+            }
+            out.set_item("sensitivity_elements", list)?;
+        }
+        None => out.set_item("sensitivity_elements", py.None())?,
+    }
+    Ok(out)
+}
+
+fn extract_sensitivity_elements_dict(d: &Bound<'_, PyDict>) -> PyResult<DmlSensitivityElements> {
+    let sigma2 = d
+        .get_item("sigma2")?
+        .ok_or_else(|| PyValueError::new_err("sensitivity elements dict missing key 'sigma2'"))?
+        .extract::<f64>()?;
+    let nu2 = d
+        .get_item("nu2")?
+        .ok_or_else(|| PyValueError::new_err("sensitivity elements dict missing key 'nu2'"))?
+        .extract::<f64>()?;
+    let psi_sigma2_obj = d.get_item("psi_sigma2")?.ok_or_else(|| {
+        PyValueError::new_err("sensitivity elements dict missing key 'psi_sigma2'")
+    })?;
+    let psi_nu2_obj = d
+        .get_item("psi_nu2")?
+        .ok_or_else(|| PyValueError::new_err("sensitivity elements dict missing key 'psi_nu2'"))?;
+    let psi_sigma2 = Array1F64::extract(&psi_sigma2_obj)?.as_slice()?.to_vec();
+    let psi_nu2 = Array1F64::extract(&psi_nu2_obj)?.as_slice()?.to_vec();
+    let riesz_rep = match d.get_item("riesz_rep")? {
+        Some(v) if !v.is_none() => Array1F64::extract(&v)?.as_slice()?.to_vec(),
+        _ => Vec::new(),
+    };
+    Ok(DmlSensitivityElements {
+        sigma2,
+        nu2,
+        psi_sigma2,
+        psi_nu2,
+        riesz_rep,
+    })
+}
+
+fn dml_result_from_pydict(obj: &Bound<'_, PyAny>) -> PyResult<DmlResult> {
+    let d = obj
+        .cast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("expected a fitted DML result dict"))?;
+    let coef: Vec<f64> = if let Some(c_obj) = d.get_item("coef")?
+        && !c_obj.is_none()
+    {
+        if let Ok(scalar) = c_obj.extract::<f64>() {
+            vec![scalar]
+        } else {
+            Array1F64::extract(&c_obj)?.as_slice()?.to_vec()
+        }
+    } else if let Some(e_obj) = d.get_item("estimate")?
+        && !e_obj.is_none()
+    {
+        vec![e_obj.extract::<f64>()?]
+    } else {
+        return Err(PyValueError::new_err(
+            "DML result dict missing required key 'coef' (or 'estimate')",
+        ));
+    };
+    let psi_obj = d
+        .get_item("psi")?
+        .ok_or_else(|| PyValueError::new_err("DML result dict missing required key 'psi'"))?;
+    let psi_a_obj = d
+        .get_item("psi_a")?
+        .ok_or_else(|| PyValueError::new_err("DML result dict missing required key 'psi_a'"))?;
+    let psi = extract_score_rows(&psi_obj)?;
+    let psi_a = extract_score_rows(&psi_a_obj)?;
+    let k = coef.len();
+    if psi.len() != k {
+        return Err(PyValueError::new_err(format!(
+            "DML result dict 'psi' row count ({}) must match 'coef' length ({k})",
+            psi.len()
+        )));
+    }
+    if psi_a.len() != k {
+        return Err(PyValueError::new_err(format!(
+            "DML result dict 'psi_a' row count ({}) must match 'coef' length ({k})",
+            psi_a.len()
+        )));
+    }
+    let n_obs = match d.get_item("n_obs")? {
+        Some(v) if !v.is_none() => v.extract::<usize>()?,
+        _ => psi.first().map_or(0, Vec::len),
+    };
+    Ok(DmlResult {
+        coef,
+        std_error: vec![0.0; k],
+        t_stat: vec![0.0; k],
+        p_value: vec![1.0; k],
+        conf_int: Vec::new(),
+        vcov: so_linalg::Mat::zeros(k, k),
+        psi,
+        psi_a,
+        psi_b: Vec::new(),
+        all_rep_coefs: Vec::new(),
+        all_rep_ses: Vec::new(),
+        n_obs,
+        n_rep: 1,
+        sensitivity_elements: None,
+    })
+}
+
+fn dml_sensitivity_result_to_dict<'py>(
+    py: Python<'py>,
+    res: DmlSensitivityResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary = res.summary();
+    let out = PyDict::new(py);
+    out.set_item("theta", res.theta)?;
+    out.set_item("se", res.se)?;
+    out.set_item("theta_lower", res.theta_lower)?;
+    out.set_item("theta_upper", res.theta_upper)?;
+    out.set_item("se_lower", res.se_lower)?;
+    out.set_item("se_upper", res.se_upper)?;
+    out.set_item("ci_lower", res.ci_lower)?;
+    out.set_item("ci_upper", res.ci_upper)?;
+    out.set_item("calibration_factor", res.calibration_factor)?;
+    out.set_item("max_bias", res.max_bias)?;
+    out.set_item("bias_bound", res.bias_bound)?;
+    out.set_item("sigma2", res.sigma2)?;
+    out.set_item("nu2", res.nu2)?;
+    out.set_item("rv", res.rv)?;
+    out.set_item("rva", res.rva)?;
+    out.set_item("cf_y", res.cf_y)?;
+    out.set_item("cf_d", res.cf_d)?;
+    out.set_item("rho", res.rho)?;
+    out.set_item("alpha", res.alpha)?;
+    out.set_item("null_hypothesis", res.null_hypothesis)?;
+    out.set_item("summary", summary)?;
     Ok(out)
 }
 
@@ -1394,6 +1567,46 @@ impl PyCausalGraph {
             .into_iter()
             .map(|c| c.into_iter().collect())
             .collect()
+    }
+
+    /// Confounded component (district) containing `node`.
+    fn c_component_of(&self, node: &str) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
+            .c_component_of(node)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Induced subgraph `G[nodes]` keeping only `nodes` and edges with both endpoints in `nodes`.
+    fn induced_subgraph(&self, nodes: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let names = extract_str_list(nodes)?;
+        let inner = apply_graph_node_set(&self.inner, names, CausalGraph::induced_subgraph);
+        Ok(Self { inner })
+    }
+
+    /// Subgraph `G \ nodes` obtained by deleting all specified `nodes` and incident edges.
+    fn remove_nodes(&self, nodes: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let names = extract_str_list(nodes)?;
+        let inner = apply_graph_node_set(&self.inner, names, CausalGraph::remove_nodes);
+        Ok(Self { inner })
+    }
+
+    /// Interventional mutilated graph `G_{overline{nodes}}` removing incoming directed and bidirected edges into `nodes`.
+    fn mutilate_incoming(&self, nodes: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let names = extract_str_list(nodes)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let inner = self.inner.mutilate_incoming(&refs).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Interventional mutilated graph `G_{underline{nodes}}` removing outgoing directed edges from `nodes`.
+    fn mutilate_outgoing(&self, nodes: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let names = extract_str_list(nodes)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let inner = self.inner.mutilate_outgoing(&refs).map_err(so_err_to_py)?;
+        Ok(Self { inner })
     }
 
     /// Exact Bayes-Ball d-separation / m-separation query `X _|_ Y | Z`.
@@ -2679,6 +2892,331 @@ fn multiplier_bootstrap<'py>(
     out.set_item("n_boot", res.n_boot)?;
     out.set_item("alpha", res.alpha)?;
     Ok(out)
+}
+
+/// Chernozhukov, Cinelli, Newey, Sharma & Syrgkanis (2022) DoubleML omitted-variable
+/// sensitivity bounds and robustness values (`rv`, `rva`).
+#[pyfunction]
+#[pyo3(signature = (
+    dml_result_or_elements,
+    cf_y = 0.03,
+    cf_d = 0.03,
+    rho = 1.0,
+    alpha = 0.05,
+    null_hypothesis = 0.0,
+    index = 0,
+    clusters = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML sensitivity bounds parameters plus coordinate index and optional clusters"
+)]
+fn dml_sensitivity_bounds<'py>(
+    py: Python<'py>,
+    dml_result_or_elements: &Bound<'py, PyAny>,
+    cf_y: f64,
+    cf_d: f64,
+    rho: f64,
+    alpha: f64,
+    null_hypothesis: f64,
+    index: usize,
+    clusters: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = dml_result_or_elements.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(
+            "dml_result_or_elements must be a fitted DML result dict or sensitivity elements dict",
+        )
+    })?;
+
+    let (theta, psi_k, psi_a_k, elements) = if let Some(se_obj) =
+        d.get_item("sensitivity_elements")?
+    {
+        if se_obj.is_none() {
+            return Err(PyValueError::new_err(
+                "DML result has sensitivity_elements=None (supported by fit_dml_plr, fit_dml_irm, fit_dml_did, fit_dml_apo, fit_dml_apo_all)",
+            ));
+        }
+        let res_partial = dml_result_from_pydict(dml_result_or_elements)?;
+        if index >= res_partial.coef.len() {
+            return Err(PyValueError::new_err(format!(
+                "index ({index}) out of range for DML result with {} treatment coordinate(s)",
+                res_partial.coef.len()
+            )));
+        }
+        if index >= res_partial.psi.len() || index >= res_partial.psi_a.len() {
+            return Err(PyValueError::new_err(format!(
+                "index ({index}) out of range for DML score rows"
+            )));
+        }
+        let elem = if let Ok(elem_dict) = se_obj.cast::<PyDict>() {
+            if index != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "index ({index}) out of range for single sensitivity_elements dict"
+                )));
+            }
+            extract_sensitivity_elements_dict(elem_dict)?
+        } else {
+            let items: Vec<Bound<'py, PyAny>> = se_obj
+                .try_iter()
+                .map_err(|_| {
+                    PyTypeError::new_err(
+                        "sensitivity_elements must be a sequence of dicts or a single dict",
+                    )
+                })?
+                .collect::<PyResult<_>>()?;
+            let item = items.get(index).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "index ({index}) out of range for sensitivity_elements of length {}",
+                    items.len()
+                ))
+            })?;
+            let elem_dict = item.cast::<PyDict>().map_err(|_| {
+                PyTypeError::new_err("each sensitivity_elements entry must be a dict")
+            })?;
+            extract_sensitivity_elements_dict(elem_dict)?
+        };
+        (
+            res_partial.coef[index],
+            res_partial.psi[index].clone(),
+            res_partial.psi_a[index].clone(),
+            elem,
+        )
+    } else {
+        let elem = extract_sensitivity_elements_dict(d)?;
+        let theta = if let Some(t_obj) = d.get_item("theta")?
+            && !t_obj.is_none()
+        {
+            t_obj.extract::<f64>()?
+        } else if let Some(c_obj) = d.get_item("coef")?
+            && !c_obj.is_none()
+        {
+            if let Ok(scalar) = c_obj.extract::<f64>() {
+                scalar
+            } else {
+                let arr = Array1F64::extract(&c_obj)?;
+                let s = arr.as_slice()?;
+                *s.get(index).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "index ({index}) out of range for coef of length {}",
+                        s.len()
+                    ))
+                })?
+            }
+        } else if let Some(e_obj) = d.get_item("estimate")?
+            && !e_obj.is_none()
+        {
+            e_obj.extract::<f64>()?
+        } else {
+            return Err(PyValueError::new_err(
+                "elements dict requires 'theta', 'coef', or 'estimate'",
+            ));
+        };
+        let psi_obj = d
+            .get_item("psi")?
+            .ok_or_else(|| PyValueError::new_err("elements dict missing required key 'psi'"))?;
+        let psi_a_obj = d
+            .get_item("psi_a")?
+            .ok_or_else(|| PyValueError::new_err("elements dict missing required key 'psi_a'"))?;
+        let psi_rows = extract_score_rows(&psi_obj)?;
+        let psi_a_rows = extract_score_rows(&psi_a_obj)?;
+        let psi_k = psi_rows
+            .get(index)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "index ({index}) out of range for psi with {} row(s)",
+                    psi_rows.len()
+                ))
+            })?
+            .clone();
+        let psi_a_k = psi_a_rows
+            .get(index)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "index ({index}) out of range for psi_a with {} row(s)",
+                    psi_a_rows.len()
+                ))
+            })?
+            .clone();
+        (theta, psi_k, psi_a_k, elem)
+    };
+
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let cfg = DmlSensitivityConfig {
+        cf_y,
+        cf_d,
+        rho,
+        alpha,
+        null_hypothesis,
+        clusters: cl,
+    };
+    let res = py
+        .detach(|| so_causal::dml_sensitivity_bounds(theta, &psi_k, &psi_a_k, &elements, &cfg))
+        .map_err(so_err_to_py)?;
+    dml_sensitivity_result_to_dict(py, res)
+}
+
+/// DoubleML Average Potential Outcomes (APO) estimator for a single discrete treatment level.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    treatment_level,
+    ml_g = None,
+    ml_m = None,
+    trim = 0.01,
+    normalize_ipw = false,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full DoubleML APO configuration and nuisance learner surface"
+)]
+fn fit_dml_apo<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    treatment_level: usize,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    trim: f64,
+    normalize_ipw: bool,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ds = extract_discrete_levels(d)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let cfg = DmlApoConfig {
+        n_folds,
+        n_rep,
+        trimming_threshold: trim,
+        normalize_ipw,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            DmlApo::fit(
+                ys,
+                &ds,
+                xr,
+                treatment_level,
+                g_reg.as_ref(),
+                m_clf.as_ref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// Joint DoubleML Average Potential Outcomes (APO) across multiple discrete `treatment_levels`
+/// on shared cross-fitting folds with exact joint covariance matrix.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    treatment_levels,
+    ml_g = None,
+    ml_m = None,
+    trim = 0.01,
+    normalize_ipw = false,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full DoubleML multi-arm APO configuration and nuisance learner surface"
+)]
+fn fit_dml_apo_all<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    treatment_levels: &Bound<'py, PyAny>,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    trim: f64,
+    normalize_ipw: bool,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ds = extract_discrete_levels(d)?;
+    let xh = extract_design_2d(x)?;
+    let levels = extract_discrete_levels(treatment_levels)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let cfg = DmlApoConfig {
+        n_folds,
+        n_rep,
+        trimming_threshold: trim,
+        normalize_ipw,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| DmlApo::fit_all(ys, &ds, xr, &levels, g_reg.as_ref(), m_clf.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// Pairwise contrast ATE `theta(d_1) - theta(d_0)` from two scalar DoubleML APO result dicts
+/// with exact influence-function standard error accounting for cross-arm score covariance.
+#[pyfunction]
+#[pyo3(signature = (apo_1, apo_0, alpha = 0.05, clusters = None))]
+fn dml_apo_contrast<'py>(
+    py: Python<'py>,
+    apo_1: &Bound<'py, PyAny>,
+    apo_0: &Bound<'py, PyAny>,
+    alpha: f64,
+    clusters: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let r1 = dml_result_from_pydict(apo_1)?;
+    let r0 = dml_result_from_pydict(apo_0)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let res = py
+        .detach(|| DmlApo::contrast(&r1, &r0, alpha, cl.as_deref()))
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
 }
 
 // ============================================================================
@@ -4034,6 +4572,10 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_dml_did, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_dml_did_cs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_dml_ssm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_apo, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_apo_all, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(dml_apo_contrast, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(dml_sensitivity_bounds, &sub)?)?;
     sub.add_function(wrap_pyfunction!(multiplier_bootstrap, &sub)?)?;
 
     // EconML CATE, heterogeneity tests & PolicyTree

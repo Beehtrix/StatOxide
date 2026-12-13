@@ -21,6 +21,7 @@
     )
 )]
 
+pub mod analytic;
 pub mod bessel;
 pub mod beta;
 pub mod erf;
@@ -29,15 +30,16 @@ pub mod gamma;
 pub mod noncentral;
 pub mod numerics;
 
+pub use analytic::{exp1, expi, hurwitz_zeta, spence, zeta};
 pub use bessel::{
     bessel_i0, bessel_i0e, bessel_i1, bessel_i1e, bessel_iv, bessel_ive, bessel_j0, bessel_j1,
     bessel_jn, bessel_k0, bessel_k0e, bessel_k1, bessel_k1e, bessel_kv, bessel_kve, bessel_y0,
-    bessel_y1, bessel_yn, lambert_w0, lambert_wm1,
+    bessel_y1, bessel_yn, lambert_w0, lambert_wm1, wright_omega,
 };
 pub use beta::{betainc, betaincc, betainccinv, betaincinv};
 pub use erf::{
-    erf, erfc, erfcinv, erfcx, erfinv, log_ndtr, log_norm_sf, norm_cdf, norm_isf, norm_ppf,
-    norm_sf, owens_t,
+    erf, erfc, erfcinv, erfcx, erfinv, log_ndtr, log_norm_sf, ndtri_exp, norm_cdf, norm_isf,
+    norm_ppf, norm_sf, owens_t,
 };
 pub use fft::{Complex64, autocovariance_fft, fft, ifft, rfft};
 pub use gamma::{
@@ -46,8 +48,9 @@ pub use gamma::{
 };
 pub use noncentral::{hyp1f1, hyp2f1, ncf_cdf, nchisq_cdf, nchisq_sf, nct_cdf};
 pub use numerics::{
-    NeumaierSum, expit, gauss_hermite_nodes_weights, gauss_legendre_nodes_weights, logaddexp,
-    logit, logsubexp, logsumexp, quad_adaptive, softplus,
+    NeumaierSum, boxcox, boxcox1p, expit, gauss_hermite_nodes_weights,
+    gauss_legendre_nodes_weights, log1mexp, logaddexp, logit, logsubexp, logsumexp, quad_adaptive,
+    softplus, xlog1py, xlogy,
 };
 
 #[cfg(test)]
@@ -598,5 +601,45 @@ mod tests {
                 / (n as f64);
             assert_abs_close(got, exact, 1e-13, "autocovariance_fft vs O(n^2)");
         }
+    }
+
+    #[test]
+    fn bessel_ive_half_zeta_overflow_and_hurwitz_negative_s_regressions() {
+        // 1. bessel_ive(0.5, x) small-x cancellation regression
+        for &x in &[1e-17_f64, 1e-12, 1e-10, 1e-8] {
+            let expected = (2.0 * x / PI).sqrt() * (1.0 - x + (2.0 / 3.0) * x * x);
+            assert_rel_close(
+                bessel_ive(0.5, x),
+                expected,
+                1e-13,
+                "bessel_ive(0.5, small x)",
+            );
+        }
+        // 2. zeta(-260.00000000001) overflow avoidance
+        assert_rel_close(
+            zeta(-260.000_000_000_01),
+            -5.696_630_784_440_268e297,
+            5e-14,
+            "zeta(-260.00000000001)",
+        );
+        // 3. hurwitz_zeta for negative s (certified mpmath values)
+        assert_rel_close(
+            hurwitz_zeta(-8.5, 0.7),
+            -0.002_822_799_495_331_288,
+            1e-13,
+            "hurwitz_zeta(-8.5, 0.7)",
+        );
+        assert_rel_close(
+            hurwitz_zeta(-12.5, 0.7),
+            -0.026_043_586_687_027_341,
+            1e-13,
+            "hurwitz_zeta(-12.5, 0.7)",
+        );
+        assert_rel_close(
+            hurwitz_zeta(-2.0, 0.7),
+            0.014,
+            1e-13,
+            "hurwitz_zeta(-2, 0.7) = -B_3(0.7)/3",
+        );
     }
 }

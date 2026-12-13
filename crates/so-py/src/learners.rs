@@ -10,11 +10,14 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use so_learners::{
-    DecisionTreeClassifier, DecisionTreeRegressor, ForestConfig, GbdtConfig, GbdtLoss,
-    GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest,
-    HistGbdtClassifier, HistGbdtRegressor, ProbPredictor, RandomForestClassifier,
-    RandomForestRegressor, TreeConfig, TreeCriterion, TreeNode,
+    DecisionTreeClassifier, DecisionTreeRegressor, ElasticNetLearner, FittedElasticNet,
+    FittedPenalizedLogit, FittedRidge, FittedSplineGamClassifier, FittedSplineGamRegressor,
+    ForestConfig, GbdtConfig, GbdtLoss, GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction,
+    GrfQuantileForest, GrfRegressionForest, HistGbdtClassifier, HistGbdtRegressor,
+    PenalizedLogitLearner, ProbPredictor, RandomForestClassifier, RandomForestRegressor,
+    RidgeLearner, SplineBasisKind, SplineGamLearner, TreeConfig, TreeCriterion, TreeNode,
 };
+use so_reg::RidgeCvCriterion;
 
 use crate::numpy_bridge::{
     Array1F64, extract_design_2d, extract_i64_vec, mat_to_pyarray2, vec_f64_to_pyarray1,
@@ -33,6 +36,35 @@ fn parse_cls_tree_criterion(name: &str) -> PyResult<TreeCriterion> {
         other => Err(PyValueError::new_err(format!(
             "invalid classification tree criterion `{other}` (expected 'gini' or 'entropy')"
         ))),
+    }
+}
+
+fn parse_ridge_cv_criterion(name: &str) -> PyResult<RidgeCvCriterion> {
+    match name.to_ascii_lowercase().as_str() {
+        "gcv" => Ok(RidgeCvCriterion::Gcv),
+        "loocv" | "loo" => Ok(RidgeCvCriterion::Loocv),
+        other => Err(PyValueError::new_err(format!(
+            "invalid ridge criterion `{other}` (expected 'gcv' or 'loocv')"
+        ))),
+    }
+}
+
+fn parse_spline_basis_kind(name: &str) -> PyResult<SplineBasisKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "bspline" | "b_spline" | "b-spline" | "bs" => Ok(SplineBasisKind::BSpline),
+        "natural" | "natural_spline" | "natural-spline" | "ns" => {
+            Ok(SplineBasisKind::NaturalSpline)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid spline basis_kind `{other}` (expected 'bspline' or 'natural')"
+        ))),
+    }
+}
+
+fn spline_basis_kind_label(kind: SplineBasisKind) -> &'static str {
+    match kind {
+        SplineBasisKind::BSpline => "bspline",
+        SplineBasisKind::NaturalSpline => "natural",
     }
 }
 
@@ -1592,6 +1624,710 @@ fn fit_grf_iv_forest(
 }
 
 // ============================================================================
+// 5. Penalized Linear, Logistic, and Spline-GAM Pure-Rust Learners
+// ============================================================================
+
+/// Fitted SVD closed-form Ridge regression learner (`so_learners::FittedRidge`).
+#[pyclass(frozen, name = "RidgeLearnerModel", module = "statoxide.learners")]
+struct PyRidgeLearnerModel {
+    inner: FittedRidge,
+}
+
+#[pymethods]
+impl PyRidgeLearnerModel {
+    /// Predict continuous outcomes for every row of `x_new`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let preds = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fit.coefficients)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.fit.intercept
+    }
+
+    #[getter]
+    fn lam(&self) -> f64 {
+        self.inner.fit.lambda
+    }
+
+    #[getter]
+    fn effective_df(&self) -> f64 {
+        self.inner.fit.effective_df
+    }
+
+    #[getter]
+    fn gcv(&self) -> f64 {
+        self.inner.fit.gcv
+    }
+
+    #[getter]
+    fn loocv(&self) -> f64 {
+        self.inner.fit.loocv
+    }
+
+    /// Return fitted Ridge learner parameters and CV diagnostics as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "coef",
+            PyArray1::from_slice(py, &self.inner.fit.coefficients),
+        )?;
+        out.set_item("intercept", self.inner.fit.intercept)?;
+        out.set_item("lambda", self.inner.fit.lambda)?;
+        out.set_item("effective_df", self.inner.fit.effective_df)?;
+        out.set_item("gcv", self.inner.fit.gcv)?;
+        out.set_item("loocv", self.inner.fit.loocv)?;
+        Ok(out)
+    }
+}
+
+/// Fit an SVD closed-form Ridge regression learner with analytic GCV/LOOCV or fixed `lam`.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lam = None,
+    lambdas = None,
+    criterion = "gcv",
+    fit_intercept = true,
+    weights = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches RidgeLearner hyperparameters and optional observation weights"
+)]
+fn fit_ridge_learner(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    lam: Option<f64>,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    criterion: &str,
+    fit_intercept: bool,
+    weights: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyRidgeLearnerModel> {
+    let xh = extract_design_2d(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let lam_grid = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let learner = RidgeLearner {
+        lambda: lam,
+        lambdas: lam_grid,
+        criterion: parse_ridge_cv_criterion(criterion)?,
+        fit_intercept,
+    };
+    let inner = py
+        .detach(|| learner.fit_model(xr, ys, ws))
+        .map_err(so_err_to_py)?;
+    Ok(PyRidgeLearnerModel { inner })
+}
+
+/// Fitted penalized ElasticNet / Lasso learner (`so_learners::FittedElasticNet`).
+#[pyclass(frozen, name = "ElasticNetLearnerModel", module = "statoxide.learners")]
+struct PyElasticNetLearnerModel {
+    inner: FittedElasticNet,
+    alpha: f64,
+}
+
+#[pymethods]
+impl PyElasticNetLearnerModel {
+    /// Predict continuous outcomes for every row of `x_new`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let preds = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.result.coef)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.result.intercept
+    }
+
+    #[getter]
+    fn lam(&self) -> f64 {
+        self.inner.result.lambda
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.result.objective
+    }
+
+    #[getter]
+    fn max_kkt_violation(&self) -> f64 {
+        self.inner.result.max_kkt_violation
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.result.iterations
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.result.converged
+    }
+
+    /// Return fitted ElasticNet parameters and optimization diagnostics as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("coef", PyArray1::from_slice(py, &self.inner.result.coef))?;
+        out.set_item("intercept", self.inner.result.intercept)?;
+        out.set_item("lambda", self.inner.result.lambda)?;
+        out.set_item("alpha", self.alpha)?;
+        out.set_item("objective", self.inner.result.objective)?;
+        out.set_item("max_kkt_violation", self.inner.result.max_kkt_violation)?;
+        out.set_item("iterations", self.inner.result.iterations)?;
+        out.set_item("converged", self.inner.result.converged)?;
+        Ok(out)
+    }
+}
+
+/// Fit a penalized ElasticNet / Lasso learner via warm-started coordinate descent and K-fold CV.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    alpha = 0.5,
+    lam = None,
+    lambdas = None,
+    n_folds = 5,
+    use_1se = false,
+    fit_intercept = true,
+    max_iter = 10000,
+    tol = 1e-8,
+    weights = None,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full ElasticNetLearner hyperparameter and CV surface"
+)]
+fn fit_elastic_net_learner(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    alpha: f64,
+    lam: Option<f64>,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    use_1se: bool,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+    weights: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyElasticNetLearnerModel> {
+    let xh = extract_design_2d(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let lam_grid = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let learner = ElasticNetLearner {
+        alpha,
+        lambda: lam,
+        lambdas: lam_grid,
+        n_folds,
+        use_1se,
+        fit_intercept,
+        max_iter,
+        tol,
+    };
+    let inner = py
+        .detach(|| learner.fit_model(xr, ys, ws, seed))
+        .map_err(so_err_to_py)?;
+    Ok(PyElasticNetLearnerModel { inner, alpha })
+}
+
+/// Fitted L1/L2 penalized logistic classifier (`so_learners::FittedPenalizedLogit`).
+#[pyclass(
+    frozen,
+    name = "PenalizedLogitLearnerModel",
+    module = "statoxide.learners"
+)]
+struct PyPenalizedLogitLearnerModel {
+    inner: FittedPenalizedLogit,
+}
+
+#[pymethods]
+impl PyPenalizedLogitLearnerModel {
+    /// Predict positive-class probabilities clipped safely to `[1e-12, 1 - 1e-12]`.
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let probs = py
+            .detach(|| self.inner.predict_proba(xr))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, probs))
+    }
+
+    /// Predict binary class labels (`0` or `1`) by thresholding `predict_proba` at `threshold`.
+    #[pyo3(signature = (x_new, threshold = 0.5))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        threshold: f64,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let classes = py
+            .detach(|| self.inner.predict_class(xr, threshold))
+            .map_err(so_err_to_py)?;
+        let as_i64: Vec<i64> = classes.into_iter().map(i64::from).collect();
+        Ok(vec_i64_to_pyarray1(py, as_i64))
+    }
+
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fit.coefficients)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.fit.intercept
+    }
+
+    #[getter]
+    fn lam(&self) -> f64 {
+        self.inner.fit.lambda
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.fit.alpha
+    }
+
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.fit.objective
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.fit.log_likelihood
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.fit.iterations
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.fit.converged
+    }
+
+    /// Return fitted penalized logistic classifier metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "coef",
+            PyArray1::from_slice(py, &self.inner.fit.coefficients),
+        )?;
+        out.set_item("intercept", self.inner.fit.intercept)?;
+        out.set_item("lambda", self.inner.fit.lambda)?;
+        out.set_item("alpha", self.inner.fit.alpha)?;
+        out.set_item("objective", self.inner.fit.objective)?;
+        out.set_item("log_likelihood", self.inner.fit.log_likelihood)?;
+        out.set_item("iterations", self.inner.fit.iterations)?;
+        out.set_item("converged", self.inner.fit.converged)?;
+        Ok(out)
+    }
+}
+
+/// Fit an L1/L2 penalized logistic binary classifier with fixed `lam` or K-fold log-loss CV.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lam = None,
+    lambdas = None,
+    alpha = 0.0,
+    n_folds = 5,
+    fit_intercept = true,
+    max_iter = 100,
+    tol = 1e-7,
+    weights = None,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full PenalizedLogitLearner hyperparameter and CV surface"
+)]
+fn fit_penalized_logit_learner(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    lam: Option<f64>,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    alpha: f64,
+    n_folds: usize,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+    weights: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyPenalizedLogitLearnerModel> {
+    let xh = extract_design_2d(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let lam_grid = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let learner = PenalizedLogitLearner {
+        lambda: lam,
+        lambdas: lam_grid,
+        alpha,
+        n_folds,
+        fit_intercept,
+        max_iter,
+        tol,
+    };
+    let inner = py
+        .detach(|| learner.fit_model(xr, ys, ws, seed))
+        .map_err(so_err_to_py)?;
+    Ok(PyPenalizedLogitLearnerModel { inner })
+}
+
+/// Fitted additive spline GAM regressor (`so_learners::FittedSplineGamRegressor`).
+#[pyclass(
+    frozen,
+    name = "SplineGamRegressorModel",
+    module = "statoxide.learners"
+)]
+struct PySplineGamRegressorModel {
+    inner: FittedSplineGamRegressor,
+    basis_kind: SplineBasisKind,
+    n_basis: usize,
+    degree: usize,
+    n_features: usize,
+}
+
+#[pymethods]
+impl PySplineGamRegressorModel {
+    /// Predict continuous responses for every row of `x_new`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let preds = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[getter]
+    fn basis_kind(&self) -> &'static str {
+        spline_basis_kind_label(self.basis_kind)
+    }
+
+    #[getter]
+    fn n_basis(&self) -> usize {
+        self.n_basis
+    }
+
+    #[getter]
+    fn degree(&self) -> usize {
+        self.degree
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.n_features
+    }
+
+    /// Return fitted spline GAM regressor configuration metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("basis_kind", spline_basis_kind_label(self.basis_kind))?;
+        out.set_item("n_basis", self.n_basis)?;
+        out.set_item("degree", self.degree)?;
+        out.set_item("n_features", self.n_features)?;
+        Ok(out)
+    }
+}
+
+/// Fit an additive B-spline or natural cubic spline GAM regressor.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    basis_kind = "bspline",
+    n_basis = 6,
+    degree = 3,
+    lambdas = None,
+    max_iter = 100,
+    tol = 1e-7,
+    weights = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SplineGamLearner hyperparameter surface"
+)]
+fn fit_spline_gam_regressor(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    basis_kind: &str,
+    n_basis: usize,
+    degree: usize,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    max_iter: usize,
+    tol: f64,
+    weights: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PySplineGamRegressorModel> {
+    let xh = extract_design_2d(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let lam_grid = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let n_features = xr.ncols();
+    let ys = yh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let bk = parse_spline_basis_kind(basis_kind)?;
+    let learner = SplineGamLearner {
+        basis_kind: bk,
+        n_basis,
+        degree,
+        lambdas: lam_grid,
+        max_iter,
+        tol,
+    };
+    let inner = py
+        .detach(|| learner.fit_regressor(xr, ys, ws))
+        .map_err(so_err_to_py)?;
+    Ok(PySplineGamRegressorModel {
+        inner,
+        basis_kind: bk,
+        n_basis,
+        degree,
+        n_features,
+    })
+}
+
+/// Fitted additive spline GAM binary classifier (`so_learners::FittedSplineGamClassifier`).
+#[pyclass(
+    frozen,
+    name = "SplineGamClassifierModel",
+    module = "statoxide.learners"
+)]
+struct PySplineGamClassifierModel {
+    inner: FittedSplineGamClassifier,
+    basis_kind: SplineBasisKind,
+    n_basis: usize,
+    degree: usize,
+    n_features: usize,
+}
+
+#[pymethods]
+impl PySplineGamClassifierModel {
+    /// Predict positive-class probabilities clipped safely to `[1e-12, 1 - 1e-12]`.
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let probs = py
+            .detach(|| self.inner.predict_proba(xr))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, probs))
+    }
+
+    /// Predict binary class labels (`0` or `1`) by thresholding `predict_proba` at `threshold`.
+    #[pyo3(signature = (x_new, threshold = 0.5))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        threshold: f64,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let classes = py
+            .detach(|| self.inner.predict_class(xr, threshold))
+            .map_err(so_err_to_py)?;
+        let as_i64: Vec<i64> = classes.into_iter().map(i64::from).collect();
+        Ok(vec_i64_to_pyarray1(py, as_i64))
+    }
+
+    #[getter]
+    fn basis_kind(&self) -> &'static str {
+        spline_basis_kind_label(self.basis_kind)
+    }
+
+    #[getter]
+    fn n_basis(&self) -> usize {
+        self.n_basis
+    }
+
+    #[getter]
+    fn degree(&self) -> usize {
+        self.degree
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.n_features
+    }
+
+    /// Return fitted spline GAM classifier configuration metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("basis_kind", spline_basis_kind_label(self.basis_kind))?;
+        out.set_item("n_basis", self.n_basis)?;
+        out.set_item("degree", self.degree)?;
+        out.set_item("n_features", self.n_features)?;
+        Ok(out)
+    }
+}
+
+/// Fit an additive B-spline or natural cubic spline GAM binary classifier.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    basis_kind = "bspline",
+    n_basis = 6,
+    degree = 3,
+    lambdas = None,
+    max_iter = 100,
+    tol = 1e-7,
+    weights = None,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SplineGamLearner binary classification surface"
+)]
+fn fit_spline_gam_classifier(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    basis_kind: &str,
+    n_basis: usize,
+    degree: usize,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    max_iter: usize,
+    tol: f64,
+    weights: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PySplineGamClassifierModel> {
+    let xh = extract_design_2d(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let lam_grid = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let n_features = xr.ncols();
+    let ys = yh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let bk = parse_spline_basis_kind(basis_kind)?;
+    let learner = SplineGamLearner {
+        basis_kind: bk,
+        n_basis,
+        degree,
+        lambdas: lam_grid,
+        max_iter,
+        tol,
+    };
+    let inner = py
+        .detach(|| learner.fit_classifier(xr, ys, ws, seed))
+        .map_err(so_err_to_py)?;
+    Ok(PySplineGamClassifierModel {
+        inner,
+        basis_kind: bk,
+        n_basis,
+        degree,
+        n_features,
+    })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -1609,6 +2345,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyGrfQuantileForest>()?;
     sub.add_class::<PyGrfCausalForest>()?;
     sub.add_class::<PyGrfIvForest>()?;
+    sub.add_class::<PyRidgeLearnerModel>()?;
+    sub.add_class::<PyElasticNetLearnerModel>()?;
+    sub.add_class::<PyPenalizedLogitLearnerModel>()?;
+    sub.add_class::<PySplineGamRegressorModel>()?;
+    sub.add_class::<PySplineGamClassifierModel>()?;
 
     sub.add_function(wrap_pyfunction!(fit_decision_tree_regressor, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_decision_tree_classifier, &sub)?)?;
@@ -1620,6 +2361,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_grf_quantile_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_causal_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_iv_forest, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_ridge_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_elastic_net_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_penalized_logit_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_spline_gam_regressor, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_spline_gam_classifier, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

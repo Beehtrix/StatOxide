@@ -6,6 +6,7 @@
 //! bootstrap with uniform confidence bands & Romano–Wolf stepdown p-values.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -15,9 +16,9 @@ use so_linalg::{LuSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_
 
 use crate::utils::{
     build_folds, cross_fit_classifier, cross_fit_regressor, cross_fit_subset_classifier,
-    cross_fit_subset_regressor, median_in_place, normal_crit, normal_two_sided_p, serde_mat,
-    validate_alpha, validate_binary_slice, validate_propensity_clip, validate_vec_len,
-    validate_x_and_y,
+    cross_fit_subset_regressor, median_in_place, normal_crit, normal_one_sided_crit,
+    normal_two_sided_p, serde_mat, validate_alpha, validate_binary_slice, validate_propensity_clip,
+    validate_vec_len, validate_x_and_y,
 };
 
 /// Unified configuration shared across all DoubleML models.
@@ -114,6 +115,10 @@ pub struct DmlResult {
     pub n_obs: usize,
     /// Number of cross-fitting repetitions $S$.
     pub n_rep: usize,
+    /// Optional Chernozhukov et al. (2022) sensitivity components (length `p_d`) populated by
+    /// supported models ([`DmlPlr`], [`DmlIrm`], [`DmlDid`], [`DmlApo`]).
+    #[serde(default)]
+    pub sensitivity_elements: Option<Vec<DmlSensitivityElements>>,
 }
 
 impl DmlResult {
@@ -151,6 +156,41 @@ impl DmlResult {
             seed,
         )
     }
+
+    /// Compute Chernozhukov, Cinelli, Newey, Sharma & Syrgkanis (2022) omitted-variable
+    /// sensitivity bounds for every target coordinate in this fitted [`DmlResult`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] if this estimator does not populate
+    /// sensitivity elements, or [`SoError`] on invalid sensitivity parameters.
+    pub fn sensitivity_analysis(
+        &self,
+        config: &DmlSensitivityConfig,
+    ) -> SoResult<Vec<DmlSensitivityResult>> {
+        let Some(ref elems) = self.sensitivity_elements else {
+            return Err(SoError::UnsupportedOperation(
+                "sensitivity_analysis requires sensitivity_elements (populated by DmlPlr, DmlIrm, DmlDid, and DmlApo); call dml_sensitivity_bounds directly for custom elements"
+                    .to_owned(),
+            ));
+        };
+        validate_vec_len(
+            "DmlResult::sensitivity_analysis elements",
+            elems.len(),
+            self.coef.len(),
+        )?;
+        let mut out = Vec::with_capacity(self.coef.len());
+        for (((&theta, psi_k), psi_a_k), elem) in self
+            .coef
+            .iter()
+            .zip(self.psi.iter())
+            .zip(self.psi_a.iter())
+            .zip(elems.iter())
+        {
+            out.push(dml_sensitivity_bounds(theta, psi_k, psi_a_k, elem, config)?);
+        }
+        Ok(out)
+    }
 }
 
 struct SingleRepOutput {
@@ -160,6 +200,7 @@ struct SingleRepOutput {
     psi: Vec<Vec<f64>>,
     psi_a: Vec<Vec<f64>>,
     psi_b: Vec<Vec<f64>>,
+    sensitivity_elements: Option<Vec<DmlSensitivityElements>>,
 }
 
 /// Solve a scalar linear Neyman-orthogonal score $\psi(W; \theta, \eta) = \psi_a \theta + \psi_b$.
@@ -220,6 +261,7 @@ fn solve_scalar_score(
         psi: vec![psi],
         psi_a: vec![psi_a],
         psi_b: vec![psi_b],
+        sensitivity_elements: None,
     })
 }
 
@@ -331,6 +373,7 @@ fn aggregate_dml_reps(reps: Vec<SingleRepOutput>, alpha: f64) -> SoResult<DmlRes
         all_rep_ses,
         n_obs,
         n_rep,
+        sensitivity_elements: rep.sensitivity_elements.clone(),
     })
 }
 
@@ -373,7 +416,20 @@ fn solve_plr_system(
             .zip(y_tilde.iter())
             .map(|(&vi, &yi)| vi * yi)
             .collect();
-        return solve_scalar_score("DmlPlr", psi_a, psi_b, clusters);
+        let mut out = solve_scalar_score("DmlPlr", psi_a, psi_b, clusters)?;
+        let theta = out.coef[0];
+        let u_resid: Vec<f64> = y_tilde
+            .iter()
+            .zip(a.iter())
+            .map(|(&yi, &ai)| yi - ai * theta)
+            .collect();
+        let v_sq_mean = v.iter().map(|&vi| vi * vi).sum::<f64>() / (n as f64);
+        if v_sq_mean > 1e-15 {
+            let nu2 = 1.0 / v_sq_mean;
+            let riesz_rep: Vec<f64> = v.iter().map(|&vi| vi * nu2).collect();
+            out.sensitivity_elements = Some(vec![sensitivity_for_plr(&u_resid, riesz_rep, nu2)]);
+        }
+        return Ok(out);
     }
 
     let nf = n as f64;
@@ -400,12 +456,14 @@ fn solve_plr_system(
 
     // Score rows psi_raw[i][k] = v_{ik} * (y_tilde_i - sum_l a_{il} * theta_l).
     let mut psi_raw = vec![vec![0.0_f64; p_d]; n];
+    let mut resids = Vec::with_capacity(n);
     for (i, (raw_row, &yi)) in psi_raw.iter_mut().zip(y_tilde.iter()).enumerate() {
         let mut lin = 0.0_f64;
         for (l, &th) in theta.iter().enumerate() {
             lin += a_cols[l][i] * th;
         }
         let resid = yi - lin;
+        resids.push(resid);
         for (slot, v_col) in raw_row.iter_mut().zip(v_cols.iter()) {
             *slot = v_col[i] * resid;
         }
@@ -492,6 +550,22 @@ fn solve_plr_system(
         }
     }
 
+    let mut sens_elements = Vec::with_capacity(p_d);
+    for k in 0..p_d {
+        let mut riesz_k = Vec::with_capacity(n);
+        let mut alpha_sq_sum = 0.0_f64;
+        for i in 0..n {
+            let mut a_ki = 0.0_f64;
+            for (l, v_col) in v_cols.iter().enumerate() {
+                a_ki -= j_inv[(k, l)] * v_col[i];
+            }
+            alpha_sq_sum += a_ki * a_ki;
+            riesz_k.push(a_ki);
+        }
+        let nu2_k = alpha_sq_sum / nf;
+        sens_elements.push(sensitivity_for_plr(&resids, riesz_k, nu2_k));
+    }
+
     Ok(SingleRepOutput {
         coef: theta,
         std_error,
@@ -499,6 +573,7 @@ fn solve_plr_system(
         psi: psi_eff,
         psi_a: psi_a_eff,
         psi_b: psi_b_eff,
+        sensitivity_elements: Some(sens_elements),
     })
 }
 
@@ -794,7 +869,7 @@ impl DmlIrm {
                 rep_rng.split_stream(2).seed_value(),
             )?;
 
-            let (psi_a, psi_b) = match score {
+            let (psi_a, psi_b, sens) = match score {
                 IrmScore::Ate => {
                     let g1_hat = cross_fit_subset_regressor(
                         x,
@@ -813,7 +888,20 @@ impl DmlIrm {
                                 - (1.0 - di) * (y[i] - g0_hat[i]) / (1.0 - mi)
                         })
                         .collect();
-                    (psi_a, psi_b)
+                    let u_resid: Vec<f64> = (0..n)
+                        .map(|i| y[i] - d[i] * g1_hat[i] - (1.0 - d[i]) * g0_hat[i])
+                        .collect();
+                    let m_alpha: Vec<f64> = m_hat
+                        .iter()
+                        .map(|&mi| 1.0 / mi + 1.0 / (1.0 - mi))
+                        .collect();
+                    let riesz_rep: Vec<f64> = (0..n)
+                        .map(|i| d[i] / m_hat[i] - (1.0 - d[i]) / (1.0 - m_hat[i]))
+                        .collect();
+                    let sens = Some(vec![sensitivity_from_residuals_and_riesz(
+                        &u_resid, &m_alpha, riesz_rep,
+                    )]);
+                    (psi_a, psi_b, sens)
                 }
                 IrmScore::Atte => {
                     let psi_a: Vec<f64> = d.iter().map(|&di| -di / p_hat).collect();
@@ -826,16 +914,44 @@ impl DmlIrm {
                                 / p_hat
                         })
                         .collect();
-                    (psi_a, psi_b)
+                    let sens = cross_fit_subset_regressor(
+                        x,
+                        y,
+                        Some(&mask1),
+                        &folds,
+                        ml_g,
+                        rep_rng.split_stream(3).seed_value(),
+                    )
+                    .ok()
+                    .map(|g1_hat| {
+                        let u_resid: Vec<f64> = (0..n)
+                            .map(|i| y[i] - d[i] * g1_hat[i] - (1.0 - d[i]) * g0_hat[i])
+                            .collect();
+                        let m_alpha: Vec<f64> = (0..n)
+                            .map(|i| {
+                                let w_i = d[i] / p_hat;
+                                let w_bar_i = m_hat[i] / p_hat;
+                                w_i * w_bar_i * (1.0 / m_hat[i] + 1.0 / (1.0 - m_hat[i]))
+                            })
+                            .collect();
+                        let riesz_rep: Vec<f64> = (0..n)
+                            .map(|i| {
+                                let w_bar_i = m_hat[i] / p_hat;
+                                w_bar_i * (d[i] / m_hat[i] - (1.0 - d[i]) / (1.0 - m_hat[i]))
+                            })
+                            .collect();
+                        vec![sensitivity_from_residuals_and_riesz(
+                            &u_resid, &m_alpha, riesz_rep,
+                        )]
+                    });
+                    (psi_a, psi_b, sens)
                 }
             };
 
-            reps.push(solve_scalar_score(
-                "DmlIrm",
-                psi_a,
-                psi_b,
-                config.clusters.as_deref(),
-            )?);
+            let mut rep_out =
+                solve_scalar_score("DmlIrm", psi_a, psi_b, config.clusters.as_deref())?;
+            rep_out.sensitivity_elements = sens;
+            reps.push(rep_out);
         }
 
         aggregate_dml_reps(reps, config.alpha)
@@ -1029,6 +1145,7 @@ impl DmlDid {
         let dy: Vec<f64> = y1.iter().zip(y0.iter()).map(|(&a, &b)| a - b).collect();
         let strata: Vec<i32> = d.iter().map(|&v| i32::from(v >= 0.5)).collect();
         let mask0: Vec<bool> = d.iter().map(|&v| v < 0.5).collect();
+        let mask1: Vec<bool> = d.iter().map(|&v| v >= 0.5).collect();
         let nf = n as f64;
         let p_hat = (n_treated as f64) / nf;
 
@@ -1061,26 +1178,62 @@ impl DmlDid {
             )?;
 
             let psi_a: Vec<f64> = d.iter().map(|&di| -di / p_hat).collect();
-            let psi_b: Vec<f64> = if in_sample_normalization {
-                let w0: Vec<f64> = (0..n)
-                    .map(|i| m_hat[i] * (1.0 - d[i]) / (1.0 - m_hat[i]))
-                    .collect();
-                let bar_w0 = (w0.iter().sum::<f64>() / nf).max(1e-12);
-                (0..n)
-                    .map(|i| (d[i] / p_hat - w0[i] / bar_w0) * (dy[i] - g0_hat[i]))
-                    .collect()
-            } else {
-                (0..n)
-                    .map(|i| ((d[i] - m_hat[i]) / (p_hat * (1.0 - m_hat[i]))) * (dy[i] - g0_hat[i]))
-                    .collect()
-            };
+            let (psi_b, m_alpha, riesz_rep): (Vec<f64>, Vec<f64>, Vec<f64>) =
+                if in_sample_normalization {
+                    let w0: Vec<f64> = (0..n)
+                        .map(|i| m_hat[i] * (1.0 - d[i]) / (1.0 - m_hat[i]))
+                        .collect();
+                    let bar_w0 = (w0.iter().sum::<f64>() / nf).max(1e-12);
+                    let pb = (0..n)
+                        .map(|i| (d[i] / p_hat - w0[i] / bar_w0) * (dy[i] - g0_hat[i]))
+                        .collect();
+                    let ma = (0..n)
+                        .map(|i| {
+                            let odds = m_hat[i] / (1.0 - m_hat[i]);
+                            (d[i] / p_hat) * (1.0 / p_hat + odds / bar_w0)
+                        })
+                        .collect();
+                    let rr = (0..n).map(|i| d[i] / p_hat - w0[i] / bar_w0).collect();
+                    (pb, ma, rr)
+                } else {
+                    let pb = (0..n)
+                        .map(|i| {
+                            ((d[i] - m_hat[i]) / (p_hat * (1.0 - m_hat[i]))) * (dy[i] - g0_hat[i])
+                        })
+                        .collect();
+                    let ma = (0..n)
+                        .map(|i| {
+                            let odds = m_hat[i] / (1.0 - m_hat[i]);
+                            (d[i] / (p_hat * p_hat)) * (1.0 + odds)
+                        })
+                        .collect();
+                    let rr = (0..n)
+                        .map(|i| {
+                            let odds = m_hat[i] / (1.0 - m_hat[i]);
+                            d[i] / p_hat - ((1.0 - d[i]) / p_hat) * odds
+                        })
+                        .collect();
+                    (pb, ma, rr)
+                };
 
-            reps.push(solve_scalar_score(
-                "DmlDid",
-                psi_a,
-                psi_b,
-                config.clusters.as_deref(),
-            )?);
+            let mut rep_out =
+                solve_scalar_score("DmlDid", psi_a, psi_b, config.clusters.as_deref())?;
+            if let Ok(g1_hat) = cross_fit_subset_regressor(
+                x,
+                &dy,
+                Some(&mask1),
+                &folds,
+                ml_g,
+                rep_rng.split_stream(3).seed_value(),
+            ) {
+                let u_resid: Vec<f64> = (0..n)
+                    .map(|i| dy[i] - d[i] * g1_hat[i] - (1.0 - d[i]) * g0_hat[i])
+                    .collect();
+                rep_out.sensitivity_elements = Some(vec![sensitivity_from_residuals_and_riesz(
+                    &u_resid, &m_alpha, riesz_rep,
+                )]);
+            }
+            reps.push(rep_out);
         }
 
         aggregate_dml_reps(reps, config.alpha)
@@ -1586,4 +1739,1090 @@ pub fn multiplier_bootstrap(
         n_boot,
         alpha,
     })
+}
+
+// ============================================================================
+// 8. DoubleML Omitted-Variable Sensitivity Analysis (Chernozhukov et al. 2022)
+// ============================================================================
+
+/// Chernozhukov, Cinelli, Newey, Sharma & Syrgkanis (2022) nuisance sensitivity components
+/// for a scalar Neyman-orthogonal DML target parameter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DmlSensitivityElements {
+    /// Residual outcome variance $\hat{\sigma}^2 = \mathbb{E}_n[(Y - \hat{g}(W))^2]$.
+    pub sigma2: f64,
+    /// Riesz representer second moment $\hat{\nu}^2 = \mathbb{E}_n[2 m(W; \hat{\alpha}) - \hat{\alpha}(W)^2]$.
+    pub nu2: f64,
+    /// Mean-zero influence function for $\sigma^2$ (length $n$).
+    pub psi_sigma2: Vec<f64>,
+    /// Mean-zero influence function for $\nu^2$ (length $n$).
+    pub psi_nu2: Vec<f64>,
+    /// Estimated Riesz representer evaluations $\hat{\alpha}(W_i)$ (empty or length $n$).
+    pub riesz_rep: Vec<f64>,
+}
+
+impl DmlSensitivityElements {
+    /// Nonparametric maximum bias scale $S = \sqrt{\hat{\sigma}^2 \hat{\nu}^2}$.
+    #[must_use]
+    pub fn max_bias(&self) -> f64 {
+        (self.sigma2 * self.nu2).max(0.0).sqrt()
+    }
+
+    /// Delta-method influence function for $S = \sqrt{\sigma^2 \nu^2}$:
+    /// $\psi_{S, i} = (\hat{\sigma}^2 \psi_{\nu^2, i} + \hat{\nu}^2 \psi_{\sigma^2, i}) / (2 \hat{S})$.
+    #[must_use]
+    pub fn psi_max_bias(&self) -> Vec<f64> {
+        let s = self.max_bias();
+        if s <= 1e-15 {
+            return vec![0.0_f64; self.psi_sigma2.len()];
+        }
+        let inv_2s = 0.5 / s;
+        self.psi_sigma2
+            .iter()
+            .zip(self.psi_nu2.iter())
+            .map(|(&ps, &pn)| (self.sigma2 * pn + self.nu2 * ps) * inv_2s)
+            .collect()
+    }
+}
+
+fn sensitivity_for_plr(u_resid: &[f64], riesz_rep: Vec<f64>, nu2: f64) -> DmlSensitivityElements {
+    let n = u_resid.len();
+    let nf = n as f64;
+    let sigma2_el: Vec<f64> = u_resid.iter().map(|&u| u * u).collect();
+    let sigma2 = if n > 0 {
+        sigma2_el.iter().sum::<f64>() / nf
+    } else {
+        0.0
+    };
+    let psi_sigma2: Vec<f64> = sigma2_el.into_iter().map(|v| v - sigma2).collect();
+    let psi_nu2: Vec<f64> = riesz_rep.iter().map(|&a| nu2 - a * a).collect();
+    DmlSensitivityElements {
+        sigma2,
+        nu2,
+        psi_sigma2,
+        psi_nu2,
+        riesz_rep,
+    }
+}
+
+fn sensitivity_from_residuals_and_riesz(
+    u_resid: &[f64],
+    m_alpha: &[f64],
+    riesz_rep: Vec<f64>,
+) -> DmlSensitivityElements {
+    let n = u_resid.len();
+    let nf = n as f64;
+    let sigma2_el: Vec<f64> = u_resid.iter().map(|&u| u * u).collect();
+    let sigma2 = if n > 0 {
+        sigma2_el.iter().sum::<f64>() / nf
+    } else {
+        0.0
+    };
+    let psi_sigma2: Vec<f64> = sigma2_el.into_iter().map(|v| v - sigma2).collect();
+
+    let nu2_el: Vec<f64> = m_alpha
+        .iter()
+        .zip(riesz_rep.iter())
+        .map(|(&m, &r)| 2.0 * m - r * r)
+        .collect();
+    let nu2_orth = if n > 0 {
+        nu2_el.iter().sum::<f64>() / nf
+    } else {
+        0.0
+    };
+    let (nu2, psi_nu2) = if nu2_orth > 1e-15 {
+        (nu2_orth, nu2_el.into_iter().map(|v| v - nu2_orth).collect())
+    } else {
+        let rr2_mean = if n > 0 {
+            riesz_rep.iter().map(|&r| r * r).sum::<f64>() / nf
+        } else {
+            0.0
+        };
+        (
+            rr2_mean,
+            riesz_rep.iter().map(|&r| r * r - rr2_mean).collect(),
+        )
+    };
+
+    DmlSensitivityElements {
+        sigma2,
+        nu2,
+        psi_sigma2,
+        psi_nu2,
+        riesz_rep,
+    }
+}
+
+/// Configuration for Chernozhukov et al. (2022) DoubleML omitted-variable sensitivity bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DmlSensitivityConfig {
+    /// Share of residual outcome variance explained by omitted confounders $C_Y^2 \in [0, 1)$
+    /// (default `0.03`).
+    pub cf_y: f64,
+    /// Share of Riesz representer / treatment variation explained by omitted confounders
+    /// $C_D^2 \in [0, 1)$ (default `0.03`).
+    pub cf_d: f64,
+    /// Adversarial correlation between outcome and Riesz-representer confounding components
+    /// $\rho \in [-1, 1]$ (default `1.0`).
+    pub rho: f64,
+    /// Significance level $\alpha \in (0, 1)$ for $(1 - \alpha)$ one-sided confidence bounds
+    /// on the partially identified interval (default `0.05`, matching `doubleml` `level = 0.95`).
+    pub alpha: f64,
+    /// Null hypothesis value $\theta_{\text{null}}$ for robustness values `rv` and `rva`
+    /// (default `0.0`).
+    pub null_hypothesis: f64,
+    /// Optional cluster identifiers (length `n`) for cluster-robust bound standard errors.
+    pub clusters: Option<Vec<usize>>,
+}
+
+impl Default for DmlSensitivityConfig {
+    fn default() -> Self {
+        Self {
+            cf_y: 0.03,
+            cf_d: 0.03,
+            rho: 1.0,
+            alpha: 0.05,
+            null_hypothesis: 0.0,
+            clusters: None,
+        }
+    }
+}
+
+/// Result of Chernozhukov, Cinelli, Newey, Sharma & Syrgkanis (2022) omitted-variable
+/// sensitivity analysis for a Neyman-orthogonal DML estimator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DmlSensitivityResult {
+    /// Original DML point estimate $\hat{\theta}$.
+    pub theta: f64,
+    /// Original DML standard error $\widehat{\mathrm{SE}}(\hat{\theta})$.
+    pub se: f64,
+    /// Lower sensitivity point bound $\hat{\theta}_- = \hat{\theta} - C \cdot S$.
+    pub theta_lower: f64,
+    /// Upper sensitivity point bound $\hat{\theta}_+ = \hat{\theta} + C \cdot S$.
+    pub theta_upper: f64,
+    /// Asymptotic standard error of the lower bound $\widehat{\mathrm{SE}}(\hat{\theta}_-)$.
+    pub se_lower: f64,
+    /// Asymptotic standard error of the upper bound $\widehat{\mathrm{SE}}(\hat{\theta}_+)$.
+    pub se_upper: f64,
+    /// Lower $(1 - \alpha)$ confidence bound $\hat{\theta}_- - z_{1 - \alpha} \widehat{\mathrm{SE}}(\hat{\theta}_-)$.
+    pub ci_lower: f64,
+    /// Upper $(1 - \alpha)$ confidence bound $\hat{\theta}_+ + z_{1 - \alpha} \widehat{\mathrm{SE}}(\hat{\theta}_+)$.
+    pub ci_upper: f64,
+    /// Confounding calibration factor $C = |\rho| \sqrt{\mathrm{cf}_y \cdot \mathrm{cf}_d / (1 - \mathrm{cf}_d)}$.
+    pub calibration_factor: f64,
+    /// Nonparametric maximum bias scale $S = \sqrt{\hat{\sigma}^2 \hat{\nu}^2}$.
+    pub max_bias: f64,
+    /// Bias bound half-width $C \cdot S$.
+    pub bias_bound: f64,
+    /// Residual outcome variance $\hat{\sigma}^2$.
+    pub sigma2: f64,
+    /// Riesz representer second moment $\hat{\nu}^2$.
+    pub nu2: f64,
+    /// Robustness value $\mathrm{RV} \in [0, 1]$: minimum equal confounding
+    /// ($\mathrm{cf}_y = \mathrm{cf}_d = \mathrm{RV}$) bringing the point bound to `null_hypothesis`.
+    pub rv: f64,
+    /// Significance-adjusted robustness value $\mathrm{RV}_\alpha \in [0, 1]$: minimum equal
+    /// confounding bringing the $(1 - \alpha)$ confidence bound to `null_hypothesis`.
+    pub rva: f64,
+    /// Input outcome confounding strength $\mathrm{cf}_y$.
+    pub cf_y: f64,
+    /// Input treatment / Riesz confounding strength $\mathrm{cf}_d$.
+    pub cf_d: f64,
+    /// Input correlation parameter $\rho$.
+    pub rho: f64,
+    /// Input significance level $\alpha$.
+    pub alpha: f64,
+    /// Null hypothesis value $\theta_{\text{null}}$.
+    pub null_hypothesis: f64,
+}
+
+impl DmlSensitivityResult {
+    /// Format a human-readable sensitivity summary table matching `doubleml.sensitivity_summary`.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for DmlSensitivityResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "=== DoubleML Sensitivity Analysis ===")?;
+        writeln!(
+            f,
+            "Level: {:.4} | cf_y={:.4}, cf_d={:.4}, rho={:.4}, H0={:.4}",
+            1.0 - self.alpha,
+            self.cf_y,
+            self.cf_d,
+            self.rho,
+            self.null_hypothesis
+        )?;
+        writeln!(
+            f,
+            "Bounds: CI_lower={:.6}, theta_lower={:.6}, theta={:.6}, theta_upper={:.6}, CI_upper={:.6}",
+            self.ci_lower, self.theta_lower, self.theta, self.theta_upper, self.ci_upper
+        )?;
+        write!(
+            f,
+            "Robustness Values: RV={:.4}%, RVa={:.4}%",
+            100.0 * self.rv,
+            100.0 * self.rva
+        )
+    }
+}
+
+/// Compute Chernozhukov, Cinelli, Newey, Sharma & Syrgkanis (2022) omitted-variable
+/// sensitivity bounds and robustness values (`rv`, `rva`) directly from a Neyman-orthogonal
+/// score `(psi, psi_a)` and [`DmlSensitivityElements`] (`sigma2`, `nu2`, `psi_sigma2`, `psi_nu2`).
+///
+/// Matches `doubleml`'s `sensitivity_analysis()` parameterization (`cf_y`, `cf_d`, `rho`,
+/// `level = 1 - alpha`, `null_hypothesis`) and computes exact asymptotic bound standard errors
+/// via the joint influence function $\mathrm{IF}_\theta(W) \pm C \cdot \psi_S(W)$ where
+/// $\mathrm{IF}_\theta(W) = -\psi(W) / \mathbb{E}_n[\psi_a(W)]$.
+///
+/// # Errors
+///
+/// Returns [`SoError`] on invalid sensitivity parameters, dimension mismatches, non-finite
+/// inputs, insufficient observations/clusters, or singular score Jacobian $\mathbb{E}_n[\psi_a]$.
+pub fn dml_sensitivity_bounds(
+    theta: f64,
+    psi: &[f64],
+    psi_a: &[f64],
+    elements: &DmlSensitivityElements,
+    config: &DmlSensitivityConfig,
+) -> SoResult<DmlSensitivityResult> {
+    if !theta.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "dml_sensitivity_bounds theta".to_owned(),
+            index: 0,
+        });
+    }
+    let n = psi.len();
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "dml_sensitivity_bounds".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+    validate_vec_len("dml_sensitivity_bounds psi_a", psi_a.len(), n)?;
+    validate_vec_len(
+        "dml_sensitivity_bounds psi_sigma2",
+        elements.psi_sigma2.len(),
+        n,
+    )?;
+    validate_vec_len("dml_sensitivity_bounds psi_nu2", elements.psi_nu2.len(), n)?;
+    if !elements.riesz_rep.is_empty() {
+        validate_vec_len(
+            "dml_sensitivity_bounds riesz_rep",
+            elements.riesz_rep.len(),
+            n,
+        )?;
+    }
+
+    validate_finite_slice("dml_sensitivity_bounds psi", psi)?;
+    validate_finite_slice("dml_sensitivity_bounds psi_a", psi_a)?;
+    validate_finite_slice("dml_sensitivity_bounds psi_sigma2", &elements.psi_sigma2)?;
+    validate_finite_slice("dml_sensitivity_bounds psi_nu2", &elements.psi_nu2)?;
+    validate_finite_slice("dml_sensitivity_bounds riesz_rep", &elements.riesz_rep)?;
+
+    if !elements.sigma2.is_finite() || elements.sigma2 < 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "dml_sensitivity_bounds: sigma2 must be finite and non-negative, got {}",
+            elements.sigma2
+        )));
+    }
+    if !elements.nu2.is_finite() || elements.nu2 < 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "dml_sensitivity_bounds: nu2 must be finite and non-negative, got {}",
+            elements.nu2
+        )));
+    }
+    if !config.cf_y.is_finite() || !(0.0..1.0).contains(&config.cf_y) {
+        return Err(SoError::InvalidInput(format!(
+            "dml_sensitivity_bounds: cf_y must lie in [0, 1), got {}",
+            config.cf_y
+        )));
+    }
+    if !config.cf_d.is_finite() || !(0.0..1.0).contains(&config.cf_d) {
+        return Err(SoError::InvalidInput(format!(
+            "dml_sensitivity_bounds: cf_d must lie in [0, 1), got {}",
+            config.cf_d
+        )));
+    }
+    if !config.rho.is_finite() || !(-1.0..=1.0).contains(&config.rho) {
+        return Err(SoError::InvalidInput(format!(
+            "dml_sensitivity_bounds: rho must lie in [-1, 1], got {}",
+            config.rho
+        )));
+    }
+    validate_alpha("dml_sensitivity_bounds", config.alpha)?;
+    if !config.null_hypothesis.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "dml_sensitivity_bounds null_hypothesis".to_owned(),
+            index: 0,
+        });
+    }
+
+    let nf = n as f64;
+    let j_mean = psi_a.iter().sum::<f64>() / nf;
+    if !j_mean.is_finite() || j_mean.abs() <= 1e-12 {
+        return Err(SoError::SingularMatrix(format!(
+            "dml_sensitivity_bounds: orthogonal score Jacobian E[psi_a] = {j_mean:.3e} is singular"
+        )));
+    }
+
+    let if_theta: Vec<f64> = psi.iter().map(|&p| -p / j_mean).collect();
+    let max_bias = elements.max_bias();
+    let psi_max_bias = elements.psi_max_bias();
+
+    // Variance quadratic coefficients of (IF_theta +/- c * psi_max_bias):
+    // Var(theta +/- c * S) = v_tt +/- 2 * c * v_ts + c^2 * v_ss.
+    let (v_tt, v_ts, v_ss) = match config.clusters.as_deref() {
+        None => {
+            let inv_n2 = 1.0 / (nf * nf);
+            let mut s_tt = 0.0_f64;
+            let mut s_ts = 0.0_f64;
+            let mut s_ss = 0.0_f64;
+            for (&a, &b) in if_theta.iter().zip(psi_max_bias.iter()) {
+                s_tt += a * a;
+                s_ts += a * b;
+                s_ss += b * b;
+            }
+            (s_tt * inv_n2, s_ts * inv_n2, s_ss * inv_n2)
+        }
+        Some(cl) => {
+            validate_vec_len("dml_sensitivity_bounds clusters", cl.len(), n)?;
+            let mut grouped: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+            for ((&gid, &a), &b) in cl.iter().zip(if_theta.iter()).zip(psi_max_bias.iter()) {
+                let entry = grouped.entry(gid).or_insert((0.0, 0.0));
+                entry.0 += a;
+                entry.1 += b;
+            }
+            let g = grouped.len();
+            if g < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "dml_sensitivity_bounds clustered variance".to_owned(),
+                    required: 2,
+                    actual: g,
+                });
+            }
+            let gf = g as f64;
+            let scale = (gf / (gf - 1.0)) / (nf * nf);
+            let mut s_tt = 0.0_f64;
+            let mut s_ts = 0.0_f64;
+            let mut s_ss = 0.0_f64;
+            for &(ag, bg) in grouped.values() {
+                s_tt += ag * ag;
+                s_ts += ag * bg;
+                s_ss += bg * bg;
+            }
+            (s_tt * scale, s_ts * scale, s_ss * scale)
+        }
+    };
+
+    let rho_abs = config.rho.abs();
+    let calibration_factor = rho_abs
+        * ((config.cf_y * config.cf_d) / (1.0 - config.cf_d))
+            .max(0.0)
+            .sqrt();
+    let bias_bound = calibration_factor * max_bias;
+    let theta_lower = theta - bias_bound;
+    let theta_upper = theta + bias_bound;
+
+    let se = v_tt.max(0.0).sqrt();
+    let c = calibration_factor;
+    let se_lower = (v_tt - 2.0 * c * v_ts + c * c * v_ss).max(0.0).sqrt();
+    let se_upper = (v_tt + 2.0 * c * v_ts + c * c * v_ss).max(0.0).sqrt();
+
+    let z_one_sided = normal_one_sided_crit(config.alpha);
+    let ci_lower = theta_lower - z_one_sided * se_lower;
+    let ci_upper = theta_upper + z_one_sided * se_upper;
+
+    // Exact closed-form Robustness Value RV: solve |rho| * (r / sqrt(1 - r)) * S = |theta - H0|.
+    let delta = (theta - config.null_hypothesis).abs();
+    let scale_s = rho_abs * max_bias;
+    let rv = if delta <= 1e-15 {
+        0.0
+    } else if scale_s <= 1e-15 {
+        1.0
+    } else {
+        let a = delta / scale_s;
+        let half_a = 0.5 * a;
+        (a / (half_a + half_a.hypot(1.0))).clamp(0.0, 1.0)
+    };
+
+    // Exact significance-adjusted Robustness Value RVa via guaranteed bisection on [0, rv].
+    let sign_side = if config.null_hypothesis > theta {
+        1.0
+    } else {
+        -1.0
+    };
+    let margin = |r: f64| -> f64 {
+        if r >= 1.0 {
+            return f64::NEG_INFINITY;
+        }
+        let cr = rho_abs * r / (1.0 - r).sqrt();
+        let se_r = (v_tt + 2.0 * sign_side * cr * v_ts + cr * cr * v_ss)
+            .max(0.0)
+            .sqrt();
+        delta - cr * max_bias - z_one_sided * se_r
+    };
+    let rva = if margin(0.0) <= 0.0 {
+        0.0
+    } else if scale_s <= 1e-15 {
+        1.0
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = rv;
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if margin(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (0.5 * (lo + hi)).clamp(0.0, rv)
+    };
+
+    Ok(DmlSensitivityResult {
+        theta,
+        se,
+        theta_lower,
+        theta_upper,
+        se_lower,
+        se_upper,
+        ci_lower,
+        ci_upper,
+        calibration_factor,
+        max_bias,
+        bias_bound,
+        sigma2: elements.sigma2,
+        nu2: elements.nu2,
+        rv,
+        rva,
+        cf_y: config.cf_y,
+        cf_d: config.cf_d,
+        rho: config.rho,
+        alpha: config.alpha,
+        null_hypothesis: config.null_hypothesis,
+    })
+}
+
+// ============================================================================
+// 9. DmlApo (Multi-Valued Discrete Average Potential Outcomes)
+// ============================================================================
+
+/// Configuration for [`DmlApo`] (DoubleML Average Potential Outcomes for multi-valued
+/// discrete treatments $D \in \{0, 1, \dots, K - 1\}$).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DmlApoConfig {
+    /// Number of cross-fitting folds $K \ge 2$ (default `5`).
+    pub n_folds: usize,
+    /// Number of independent cross-fitting repetitions $S \ge 1$ aggregated via
+    /// Chernozhukov et al. (2018) Eq. 3.10 median aggregation (default `1`).
+    pub n_rep: usize,
+    /// Symmetric propensity clipping / trimming threshold in `(0, 0.5)` (default `0.01`).
+    pub trimming_threshold: f64,
+    /// Whether to apply Hajek IPW weight normalization (matching `doubleml.DoubleMLAPO`,
+    /// default `false`).
+    pub normalize_ipw: bool,
+    /// Significance level $\alpha \in (0, 1)$ for confidence intervals (default `0.05`).
+    pub alpha: f64,
+    /// Deterministic master RNG seed (default `42`).
+    pub seed: u64,
+    /// Optional cluster identifiers (length `n`) for cluster-grouped cross-fitting and
+    /// cluster-robust orthogonal score standard errors.
+    pub clusters: Option<Vec<usize>>,
+}
+
+impl Default for DmlApoConfig {
+    fn default() -> Self {
+        Self {
+            n_folds: 5,
+            n_rep: 1,
+            trimming_threshold: 0.01,
+            normalize_ipw: false,
+            alpha: 0.05,
+            seed: 42,
+            clusters: None,
+        }
+    }
+}
+
+impl DmlApoConfig {
+    fn validate(&self, context: &str, n: usize) -> SoResult<()> {
+        if self.n_folds < 2 {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: DmlApoConfig::n_folds must be >= 2, got {}",
+                self.n_folds
+            )));
+        }
+        if self.n_rep == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: DmlApoConfig::n_rep must be >= 1, got 0"
+            )));
+        }
+        validate_propensity_clip(context, self.trimming_threshold)?;
+        validate_alpha(context, self.alpha)?;
+        if let Some(ref cl) = self.clusters {
+            validate_vec_len(&format!("{context} clusters"), cl.len(), n)?;
+            let mut uniq = cl.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if uniq.len() < self.n_folds {
+                return Err(SoError::InsufficientObservations {
+                    context: format!("{context} distinct clusters"),
+                    required: self.n_folds,
+                    actual: uniq.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn discrete_strata(d: &[usize]) -> Vec<i32> {
+    let mut map: BTreeMap<usize, i32> = BTreeMap::new();
+    let mut next_id = 0_i32;
+    let mut strata = Vec::with_capacity(d.len());
+    for &val in d {
+        let code = *map.entry(val).or_insert_with(|| {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        });
+        strata.push(code);
+    }
+    strata
+}
+
+fn adjust_apo_propensity(
+    m_hat: &[f64],
+    treated: &[f64],
+    normalize_ipw: bool,
+    trimming_threshold: f64,
+) -> Vec<f64> {
+    if !normalize_ipw {
+        return m_hat.to_vec();
+    }
+    let nf = m_hat.len() as f64;
+    let mean_t1: f64 = treated
+        .iter()
+        .zip(m_hat.iter())
+        .map(|(&ti, &mi)| ti / mi)
+        .sum::<f64>()
+        / nf;
+    let mean_t0: f64 = treated
+        .iter()
+        .zip(m_hat.iter())
+        .map(|(&ti, &mi)| (1.0 - ti) / (1.0 - mi))
+        .sum::<f64>()
+        / nf;
+    let min_p = (trimming_threshold * 0.1).max(1e-12);
+    treated
+        .iter()
+        .zip(m_hat.iter())
+        .map(|(&ti, &mi)| {
+            if ti >= 0.5 {
+                (mi * mean_t1).max(min_p)
+            } else {
+                (1.0 - (1.0 - mi) * mean_t0).clamp(min_p, 1.0 - 1e-12)
+            }
+        })
+        .collect()
+}
+
+struct ApoArmContext<'a> {
+    y: &'a [f64],
+    d: &'a [usize],
+    x: MatRef<'a, f64>,
+    folds: &'a [Vec<usize>],
+    ml_g: &'a dyn RegressorFactory,
+    ml_m: &'a dyn ClassifierFactory,
+    config: &'a DmlApoConfig,
+}
+
+struct ApoArmRepOutput {
+    psi_b: Vec<f64>,
+    g1_hat: Vec<f64>,
+    m_hat_adj: Vec<f64>,
+    sensitivity: Option<DmlSensitivityElements>,
+}
+
+fn fit_apo_arm_in_rep(
+    ctx: &ApoArmContext<'_>,
+    treatment_level: usize,
+    stream_offset: u64,
+    rep_rng: &SoRng,
+) -> SoResult<ApoArmRepOutput> {
+    let n = ctx.y.len();
+    let treated_mask: Vec<bool> = ctx.d.iter().map(|&di| di == treatment_level).collect();
+    let not_treated_mask: Vec<bool> = treated_mask.iter().map(|&b| !b).collect();
+    let treated_f64: Vec<f64> = treated_mask
+        .iter()
+        .map(|&b| if b { 1.0 } else { 0.0 })
+        .collect();
+
+    let m_hat = cross_fit_classifier(
+        ctx.x,
+        &treated_f64,
+        ctx.folds,
+        ctx.ml_m,
+        ctx.config.trimming_threshold,
+        rep_rng.split_stream(stream_offset).seed_value(),
+    )?;
+    let m_hat_adj = adjust_apo_propensity(
+        &m_hat,
+        &treated_f64,
+        ctx.config.normalize_ipw,
+        ctx.config.trimming_threshold,
+    );
+    let g1_hat = cross_fit_subset_regressor(
+        ctx.x,
+        ctx.y,
+        Some(&treated_mask),
+        ctx.folds,
+        ctx.ml_g,
+        rep_rng.split_stream(stream_offset + 1).seed_value(),
+    )?;
+
+    let psi_b: Vec<f64> = (0..n)
+        .map(|i| g1_hat[i] + treated_f64[i] * (ctx.y[i] - g1_hat[i]) / m_hat_adj[i])
+        .collect();
+
+    let sensitivity = cross_fit_subset_regressor(
+        ctx.x,
+        ctx.y,
+        Some(&not_treated_mask),
+        ctx.folds,
+        ctx.ml_g,
+        rep_rng.split_stream(stream_offset + 2).seed_value(),
+    )
+    .ok()
+    .map(|g0_hat| {
+        let u_resid: Vec<f64> = (0..n)
+            .map(|i| ctx.y[i] - treated_f64[i] * g1_hat[i] - (1.0 - treated_f64[i]) * g0_hat[i])
+            .collect();
+        let m_alpha: Vec<f64> = m_hat_adj.iter().map(|&mi| 1.0 / mi).collect();
+        let riesz_rep: Vec<f64> = (0..n).map(|i| treated_f64[i] / m_hat_adj[i]).collect();
+        sensitivity_from_residuals_and_riesz(&u_resid, &m_alpha, riesz_rep)
+    });
+
+    Ok(ApoArmRepOutput {
+        psi_b,
+        g1_hat,
+        m_hat_adj,
+        sensitivity,
+    })
+}
+
+fn validate_apo_level(context: &str, d: &[usize], level: usize) -> SoResult<()> {
+    let n = d.len();
+    let n_treated = d.iter().filter(|&&v| v == level).count();
+    if n_treated < 4 || n - n_treated < 4 {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{context} treatment level {level}"),
+            required: 4,
+            actual: n_treated.min(n - n_treated),
+        });
+    }
+    Ok(())
+}
+
+/// DoubleML Average Potential Outcomes (`DmlApo`) estimator for multi-valued discrete
+/// treatments $D \in \{0, 1, \dots, K - 1\}$ matching `doubleml.DoubleMLAPO`.
+///
+/// Uses the cross-fitted Neyman-orthogonal AIPW / IRM potential-outcome score:
+/// $$\psi(W; \theta, \eta) = \hat{g}(d_0, X) + \frac{\mathbf{1}(D = d_0)}{\hat{m}_{d_0}(X)}\bigl(Y - \hat{g}(d_0, X)\bigr) - \theta.$$
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmlApo;
+
+impl DmlApo {
+    /// Estimate the Average Potential Outcome $\theta(d_0) = \mathbb{E}[Y(d_0)]$ for target
+    /// discrete treatment level `treatment_level`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs, insufficient observations in arm `treatment_level`
+    /// or its complement, invalid configuration, or nuisance learner failure.
+    pub fn fit(
+        y: &[f64],
+        d: &[usize],
+        x: MatRef<'_, f64>,
+        treatment_level: usize,
+        ml_g: &dyn RegressorFactory,
+        ml_m: &dyn ClassifierFactory,
+        config: &DmlApoConfig,
+    ) -> SoResult<DmlResult> {
+        let (n, _) = validate_x_and_y("DmlApo::fit", x, y)?;
+        validate_vec_len("DmlApo::fit d", d.len(), n)?;
+        config.validate("DmlApo::fit", n)?;
+        validate_apo_level("DmlApo::fit", d, treatment_level)?;
+
+        let strata = discrete_strata(d);
+        let rep_streams = SoRng::seed(config.seed).split_streams(config.n_rep);
+        let mut reps = Vec::with_capacity(config.n_rep);
+
+        for mut rep_rng in rep_streams {
+            let folds = build_folds(
+                n,
+                config.n_folds,
+                Some(&strata),
+                config.clusters.as_deref(),
+                &mut rep_rng,
+            )?;
+            let ctx = ApoArmContext {
+                y,
+                d,
+                x,
+                folds: &folds,
+                ml_g,
+                ml_m,
+                config,
+            };
+            let arm = fit_apo_arm_in_rep(&ctx, treatment_level, 1, &rep_rng)?;
+            let psi_a = vec![-1.0_f64; n];
+            let mut rep_out =
+                solve_scalar_score("DmlApo", psi_a, arm.psi_b, config.clusters.as_deref())?;
+            rep_out.sensitivity_elements = arm.sensitivity.map(|s| vec![s]);
+            reps.push(rep_out);
+        }
+
+        aggregate_dml_reps(reps, config.alpha)
+    }
+
+    /// Compute the pairwise contrast ATE $\hat{\theta}(d_1) - \hat{\theta}(d_0)$ from two
+    /// fitted scalar [`DmlResult`] estimates on the same sample, with exact influence-function
+    /// standard error accounting for cross-arm score covariance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if either input is multi-coordinate, sample sizes differ, Jacobians
+    /// are singular, or `alpha`/`clusters` are invalid.
+    pub fn contrast(
+        apo_1: &DmlResult,
+        apo_0: &DmlResult,
+        alpha: f64,
+        clusters: Option<&[usize]>,
+    ) -> SoResult<DmlResult> {
+        if apo_1.coef.len() != 1 || apo_0.coef.len() != 1 {
+            return Err(SoError::InvalidInput(
+                "DmlApo::contrast requires two scalar DmlResult estimates (coef.len() == 1)"
+                    .to_owned(),
+            ));
+        }
+        let n = apo_1.n_obs;
+        validate_vec_len("DmlApo::contrast apo_0 n_obs", apo_0.n_obs, n)?;
+        if n < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "DmlApo::contrast".to_owned(),
+                required: 2,
+                actual: n,
+            });
+        }
+        validate_alpha("DmlApo::contrast", alpha)?;
+        if let Some(cl) = clusters {
+            validate_vec_len("DmlApo::contrast clusters", cl.len(), n)?;
+        }
+        validate_vec_len("DmlApo::contrast apo_1 psi", apo_1.psi[0].len(), n)?;
+        validate_vec_len("DmlApo::contrast apo_1 psi_a", apo_1.psi_a[0].len(), n)?;
+        validate_vec_len("DmlApo::contrast apo_0 psi", apo_0.psi[0].len(), n)?;
+        validate_vec_len("DmlApo::contrast apo_0 psi_a", apo_0.psi_a[0].len(), n)?;
+
+        let nf = n as f64;
+        let j1 = apo_1.psi_a[0].iter().sum::<f64>() / nf;
+        let j0 = apo_0.psi_a[0].iter().sum::<f64>() / nf;
+        if !j1.is_finite() || j1.abs() <= 1e-12 || !j0.is_finite() || j0.abs() <= 1e-12 {
+            return Err(SoError::SingularMatrix(
+                "DmlApo::contrast: singular orthogonal score Jacobian in input APO result"
+                    .to_owned(),
+            ));
+        }
+
+        let delta = apo_1.estimate() - apo_0.estimate();
+        let psi_a = vec![-1.0_f64; n];
+        let psi_b: Vec<f64> = apo_1.psi[0]
+            .iter()
+            .zip(apo_0.psi[0].iter())
+            .map(|(&p1, &p0)| delta + (p0 / j0 - p1 / j1))
+            .collect();
+
+        let rep = solve_scalar_score("DmlApo::contrast", psi_a, psi_b, clusters)?;
+        aggregate_dml_reps(vec![rep], alpha)
+    }
+
+    /// Estimate the pairwise contrast ATE $\theta(d_1) - \theta(d_0) = \mathbb{E}[Y(d_1) - Y(d_0)]$
+    /// directly across shared cross-fitting folds and `n_rep` repetitions with exact
+    /// influence-function SEs and Chernozhukov et al. (2022) sensitivity elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `treatment_level_1 == treatment_level_0`, inputs are invalid,
+    /// either arm has insufficient observations, or nuisance fitting fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Canonical multi-arm contrast signature accepting y, d, x, treatment_level_1, treatment_level_0, learners, and config"
+    )]
+    pub fn fit_contrast(
+        y: &[f64],
+        d: &[usize],
+        x: MatRef<'_, f64>,
+        treatment_level_1: usize,
+        treatment_level_0: usize,
+        ml_g: &dyn RegressorFactory,
+        ml_m: &dyn ClassifierFactory,
+        config: &DmlApoConfig,
+    ) -> SoResult<DmlResult> {
+        let (n, _) = validate_x_and_y("DmlApo::fit_contrast", x, y)?;
+        validate_vec_len("DmlApo::fit_contrast d", d.len(), n)?;
+        config.validate("DmlApo::fit_contrast", n)?;
+        if treatment_level_1 == treatment_level_0 {
+            return Err(SoError::InvalidInput(format!(
+                "DmlApo::fit_contrast requires distinct treatment levels, got {treatment_level_1} vs {treatment_level_0}"
+            )));
+        }
+        validate_apo_level("DmlApo::fit_contrast", d, treatment_level_1)?;
+        validate_apo_level("DmlApo::fit_contrast", d, treatment_level_0)?;
+
+        let strata = discrete_strata(d);
+        let other_mask: Vec<bool> = d
+            .iter()
+            .map(|&di| di != treatment_level_1 && di != treatment_level_0)
+            .collect();
+        let has_other = other_mask.iter().any(|&b| b);
+
+        let rep_streams = SoRng::seed(config.seed).split_streams(config.n_rep);
+        let mut reps = Vec::with_capacity(config.n_rep);
+
+        for mut rep_rng in rep_streams {
+            let folds = build_folds(
+                n,
+                config.n_folds,
+                Some(&strata),
+                config.clusters.as_deref(),
+                &mut rep_rng,
+            )?;
+            let ctx = ApoArmContext {
+                y,
+                d,
+                x,
+                folds: &folds,
+                ml_g,
+                ml_m,
+                config,
+            };
+            let arm1 = fit_apo_arm_in_rep(&ctx, treatment_level_1, 1, &rep_rng)?;
+            let arm0 = fit_apo_arm_in_rep(&ctx, treatment_level_0, 10, &rep_rng)?;
+
+            let psi_a = vec![-1.0_f64; n];
+            let psi_b: Vec<f64> = arm1
+                .psi_b
+                .iter()
+                .zip(arm0.psi_b.iter())
+                .map(|(&b1, &b0)| b1 - b0)
+                .collect();
+            let mut rep_out = solve_scalar_score(
+                "DmlApo::fit_contrast",
+                psi_a,
+                psi_b,
+                config.clusters.as_deref(),
+            )?;
+
+            let g_other_opt = if has_other {
+                cross_fit_subset_regressor(
+                    x,
+                    y,
+                    Some(&other_mask),
+                    &folds,
+                    ml_g,
+                    rep_rng.split_stream(20).seed_value(),
+                )
+                .ok()
+            } else {
+                Some(Vec::new())
+            };
+            if let Some(g_other) = g_other_opt {
+                let u_resid: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let g_i = if d[i] == treatment_level_1 {
+                            arm1.g1_hat[i]
+                        } else if d[i] == treatment_level_0 {
+                            arm0.g1_hat[i]
+                        } else {
+                            g_other[i]
+                        };
+                        y[i] - g_i
+                    })
+                    .collect();
+                let m_alpha: Vec<f64> = arm1
+                    .m_hat_adj
+                    .iter()
+                    .zip(arm0.m_hat_adj.iter())
+                    .map(|(&m1, &m0)| 1.0 / m1 + 1.0 / m0)
+                    .collect();
+                let riesz_rep: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let t1 = if d[i] == treatment_level_1 { 1.0 } else { 0.0 };
+                        let t0 = if d[i] == treatment_level_0 { 1.0 } else { 0.0 };
+                        t1 / arm1.m_hat_adj[i] - t0 / arm0.m_hat_adj[i]
+                    })
+                    .collect();
+                rep_out.sensitivity_elements = Some(vec![sensitivity_from_residuals_and_riesz(
+                    &u_resid, &m_alpha, riesz_rep,
+                )]);
+            }
+            reps.push(rep_out);
+        }
+
+        aggregate_dml_reps(reps, config.alpha)
+    }
+
+    /// Jointly estimate Average Potential Outcomes $\bigl(\theta(d_1), \dots, \theta(d_M)\bigr)$
+    /// across multiple discrete `treatment_levels` on shared cross-fitting folds, returning a
+    /// multi-coordinate [`DmlResult`] with exact joint asymptotic covariance matrix `vcov`
+    /// supporting [`DmlResult::multiplier_bootstrap`] and [`DmlResult::sensitivity_analysis`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `treatment_levels` is empty or contains duplicates, inputs are
+    /// invalid, any arm has insufficient observations, or nuisance fitting fails.
+    pub fn fit_all(
+        y: &[f64],
+        d: &[usize],
+        x: MatRef<'_, f64>,
+        treatment_levels: &[usize],
+        ml_g: &dyn RegressorFactory,
+        ml_m: &dyn ClassifierFactory,
+        config: &DmlApoConfig,
+    ) -> SoResult<DmlResult> {
+        let (n, _) = validate_x_and_y("DmlApo::fit_all", x, y)?;
+        validate_vec_len("DmlApo::fit_all d", d.len(), n)?;
+        config.validate("DmlApo::fit_all", n)?;
+        let k_levels = treatment_levels.len();
+        if k_levels == 0 {
+            return Err(SoError::InvalidInput(
+                "DmlApo::fit_all requires at least 1 treatment level".to_owned(),
+            ));
+        }
+        for (idx, &lvl) in treatment_levels.iter().enumerate() {
+            if treatment_levels[..idx].contains(&lvl) {
+                return Err(SoError::InvalidInput(format!(
+                    "DmlApo::fit_all received duplicate treatment level {lvl}"
+                )));
+            }
+            validate_apo_level("DmlApo::fit_all", d, lvl)?;
+        }
+
+        let strata = discrete_strata(d);
+        let nf = n as f64;
+        let rep_streams = SoRng::seed(config.seed).split_streams(config.n_rep);
+        let mut reps = Vec::with_capacity(config.n_rep);
+
+        for mut rep_rng in rep_streams {
+            let folds = build_folds(
+                n,
+                config.n_folds,
+                Some(&strata),
+                config.clusters.as_deref(),
+                &mut rep_rng,
+            )?;
+            let ctx = ApoArmContext {
+                y,
+                d,
+                x,
+                folds: &folds,
+                ml_g,
+                ml_m,
+                config,
+            };
+
+            let mut coef = Vec::with_capacity(k_levels);
+            let mut psi = Vec::with_capacity(k_levels);
+            let psi_a = vec![vec![-1.0_f64; n]; k_levels];
+            let mut psi_b = Vec::with_capacity(k_levels);
+            let mut sens_vec = Vec::with_capacity(k_levels);
+            let mut all_sens_ok = true;
+
+            for (arm_idx, &lvl) in treatment_levels.iter().enumerate() {
+                let offset = 1 + 4 * (arm_idx as u64);
+                let arm = fit_apo_arm_in_rep(&ctx, lvl, offset, &rep_rng)?;
+                let theta_k = arm.psi_b.iter().sum::<f64>() / nf;
+                let psi_k: Vec<f64> = arm.psi_b.iter().map(|&b| b - theta_k).collect();
+                coef.push(theta_k);
+                psi.push(psi_k);
+                psi_b.push(arm.psi_b);
+                match arm.sensitivity {
+                    Some(s) => sens_vec.push(s),
+                    None => all_sens_ok = false,
+                }
+            }
+
+            let mut vcov = Mat::<f64>::zeros(k_levels, k_levels);
+            match config.clusters.as_deref() {
+                None => {
+                    let inv_n2 = 1.0 / (nf * nf);
+                    for r in 0..k_levels {
+                        for c in r..k_levels {
+                            let cov = psi[r]
+                                .iter()
+                                .zip(psi[c].iter())
+                                .map(|(&a, &b)| a * b)
+                                .sum::<f64>()
+                                * inv_n2;
+                            vcov[(r, c)] = cov;
+                            vcov[(c, r)] = cov;
+                        }
+                    }
+                }
+                Some(cl) => {
+                    let mut grouped: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+                    for (i, &gid) in cl.iter().enumerate() {
+                        let entry = grouped
+                            .entry(gid)
+                            .or_insert_with(|| vec![0.0_f64; k_levels]);
+                        for (slot, psi_k) in entry.iter_mut().zip(psi.iter()) {
+                            *slot += psi_k[i];
+                        }
+                    }
+                    let g = grouped.len();
+                    if g < 2 {
+                        return Err(SoError::InsufficientObservations {
+                            context: "DmlApo::fit_all clustered variance".to_owned(),
+                            required: 2,
+                            actual: g,
+                        });
+                    }
+                    let gf = g as f64;
+                    let scale = (gf / (gf - 1.0)) / (nf * nf);
+                    for s_vec in grouped.values() {
+                        for r in 0..k_levels {
+                            for c in r..k_levels {
+                                let contrib = scale * s_vec[r] * s_vec[c];
+                                vcov[(r, c)] += contrib;
+                                if r != c {
+                                    vcov[(c, r)] += contrib;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let std_error: Vec<f64> = (0..k_levels)
+                .map(|k| vcov[(k, k)].max(0.0).sqrt())
+                .collect();
+            reps.push(SingleRepOutput {
+                coef,
+                std_error,
+                vcov,
+                psi,
+                psi_a,
+                psi_b,
+                sensitivity_elements: if all_sens_ok { Some(sens_vec) } else { None },
+            });
+        }
+
+        aggregate_dml_reps(reps, config.alpha)
+    }
 }

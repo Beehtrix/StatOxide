@@ -62,6 +62,7 @@ pub use competing_risks::{
 pub use cox::{
     CoxConfig, CoxPhFit, CoxPhModel, CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult,
     StratumBaseline, TieMethod, ZphCovariateRow, ZphTransform, cox_zph_test,
+    cox_zph_test_with_coef,
 };
 pub use metrics::{
     ConcordanceResult, concordance_index, concordance_index_details, integrated_brier_score,
@@ -71,7 +72,9 @@ pub use nonparametric::{
     FlemingHarrington, FlemingHarringtonFit, KaplanMeier, KaplanMeierFit, KmCiMethod, LifeTableRow,
     MedianSurvival, NelsonAalen, NelsonAalenFit, RmstResult,
 };
-pub use tests_surv::{LogRankTestResult, LogRankWeight, logrank_test, weighted_logrank_test};
+pub use tests_surv::{
+    LogRankTestResult, LogRankWeight, logrank_test, logrank_trend_test, weighted_logrank_test,
+};
 
 #[cfg(test)]
 mod tests;

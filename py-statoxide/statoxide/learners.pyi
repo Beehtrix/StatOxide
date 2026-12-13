@@ -142,6 +142,98 @@ class GrfIvForest:
     @property
     def global_late(self) -> float: ...
 
+class RidgeLearnerModel:
+    """Fitted SVD closed-form Ridge regression learner."""
+
+    def predict(self, x_new: Any) -> npt.NDArray[np.float64]: ...
+    @property
+    def coef(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def intercept(self) -> float: ...
+    @property
+    def lam(self) -> float: ...
+    @property
+    def effective_df(self) -> float: ...
+    @property
+    def gcv(self) -> float: ...
+    @property
+    def loocv(self) -> float: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class ElasticNetLearnerModel:
+    """Fitted penalized ElasticNet / Lasso regression learner."""
+
+    def predict(self, x_new: Any) -> npt.NDArray[np.float64]: ...
+    @property
+    def coef(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def intercept(self) -> float: ...
+    @property
+    def lam(self) -> float: ...
+    @property
+    def alpha(self) -> float: ...
+    @property
+    def objective(self) -> float: ...
+    @property
+    def max_kkt_violation(self) -> float: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def converged(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class PenalizedLogitLearnerModel:
+    """Fitted L1/L2 penalized logistic binary classifier learner."""
+
+    def predict_proba(self, x_new: Any) -> npt.NDArray[np.float64]: ...
+    def predict(self, x_new: Any, threshold: float = 0.5) -> npt.NDArray[np.int64]: ...
+    @property
+    def coef(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def intercept(self) -> float: ...
+    @property
+    def lam(self) -> float: ...
+    @property
+    def alpha(self) -> float: ...
+    @property
+    def objective(self) -> float: ...
+    @property
+    def log_likelihood(self) -> float: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def converged(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class SplineGamRegressorModel:
+    """Fitted additive B-spline / natural cubic spline GAM regressor."""
+
+    def predict(self, x_new: Any) -> npt.NDArray[np.float64]: ...
+    @property
+    def basis_kind(self) -> str: ...
+    @property
+    def n_basis(self) -> int: ...
+    @property
+    def degree(self) -> int: ...
+    @property
+    def n_features(self) -> int: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class SplineGamClassifierModel:
+    """Fitted additive B-spline / natural cubic spline GAM binary classifier."""
+
+    def predict_proba(self, x_new: Any) -> npt.NDArray[np.float64]: ...
+    def predict(self, x_new: Any, threshold: float = 0.5) -> npt.NDArray[np.int64]: ...
+    @property
+    def basis_kind(self) -> str: ...
+    @property
+    def n_basis(self) -> int: ...
+    @property
+    def degree(self) -> int: ...
+    @property
+    def n_features(self) -> int: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
 # CART Decision Trees
 def fit_decision_tree_regressor(
     x: Any,
@@ -314,25 +406,96 @@ def fit_grf_iv_forest(
     seed: int = 42,
 ) -> GrfIvForest: ...
 
+# Penalized linear, logistic, and spline-GAM learners
+def fit_ridge_learner(
+    x: Any,
+    y: Any,
+    lam: float | None = None,
+    lambdas: Any | None = None,
+    criterion: str = "gcv",
+    fit_intercept: bool = True,
+    weights: Any | None = None,
+) -> RidgeLearnerModel: ...
+def fit_elastic_net_learner(
+    x: Any,
+    y: Any,
+    alpha: float = 0.5,
+    lam: float | None = None,
+    lambdas: Any | None = None,
+    n_folds: int = 5,
+    use_1se: bool = False,
+    fit_intercept: bool = True,
+    max_iter: int = 10000,
+    tol: float = 1e-8,
+    weights: Any | None = None,
+    seed: int = 42,
+) -> ElasticNetLearnerModel: ...
+def fit_penalized_logit_learner(
+    x: Any,
+    y: Any,
+    lam: float | None = None,
+    lambdas: Any | None = None,
+    alpha: float = 0.0,
+    n_folds: int = 5,
+    fit_intercept: bool = True,
+    max_iter: int = 100,
+    tol: float = 1e-7,
+    weights: Any | None = None,
+    seed: int = 42,
+) -> PenalizedLogitLearnerModel: ...
+def fit_spline_gam_regressor(
+    x: Any,
+    y: Any,
+    basis_kind: str = "bspline",
+    n_basis: int = 6,
+    degree: int = 3,
+    lambdas: Any | None = None,
+    max_iter: int = 100,
+    tol: float = 1e-7,
+    weights: Any | None = None,
+) -> SplineGamRegressorModel: ...
+def fit_spline_gam_classifier(
+    x: Any,
+    y: Any,
+    basis_kind: str = "bspline",
+    n_basis: int = 6,
+    degree: int = 3,
+    lambdas: Any | None = None,
+    max_iter: int = 100,
+    tol: float = 1e-7,
+    weights: Any | None = None,
+    seed: int = 42,
+) -> SplineGamClassifierModel: ...
+
 __all__ = [
     "DecisionTreeClassifier",
     "DecisionTreeRegressor",
+    "ElasticNetLearnerModel",
     "GrfCausalForest",
     "GrfIvForest",
     "GrfQuantileForest",
     "GrfRegressionForest",
     "HistGbdtClassifier",
     "HistGbdtRegressor",
+    "PenalizedLogitLearnerModel",
     "RandomForestClassifier",
     "RandomForestRegressor",
+    "RidgeLearnerModel",
+    "SplineGamClassifierModel",
+    "SplineGamRegressorModel",
     "fit_decision_tree_classifier",
     "fit_decision_tree_regressor",
+    "fit_elastic_net_learner",
     "fit_grf_causal_forest",
     "fit_grf_iv_forest",
     "fit_grf_quantile_forest",
     "fit_grf_regression_forest",
     "fit_hist_gbdt_classifier",
     "fit_hist_gbdt_regressor",
+    "fit_penalized_logit_learner",
     "fit_random_forest_classifier",
     "fit_random_forest_regressor",
+    "fit_ridge_learner",
+    "fit_spline_gam_classifier",
+    "fit_spline_gam_regressor",
 ]

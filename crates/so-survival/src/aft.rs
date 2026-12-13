@@ -25,11 +25,12 @@ use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
 use so_formula::NaturalSplineBasis;
 use so_linalg::{Col, ColPivQrSolver, Mat, MatRef, validate_finite_mat};
 use so_optim::{
-    DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_bfgs, minimize_lbfgs,
+    Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_bfgs,
+    minimize_lbfgs, minimize_lbfgs_b,
 };
 use so_special::{
-    expit, gammainc, gammaincc, gammaincinv, lgamma, log_ndtr, log_norm_sf, logsubexp, norm_ppf,
-    norm_sf, softplus,
+    digamma, expit, gammainc, gammaincc, gammaincinv, lgamma, log_ndtr, log_norm_sf, logsubexp,
+    norm_ppf, norm_sf, softplus,
 };
 
 use crate::nonparametric::KaplanMeier;
@@ -281,6 +282,9 @@ fn std_log_sf_and_deriv(kind: LocScaleKind, z: f64, q: f64) -> SoResult<(f64, f6
         LocScaleKind::LogNormal => Ok((log_norm_sf(z), log_norm_sf_deriv(z))),
         LocScaleKind::LogLogistic => Ok((-softplus(z), -expit(z))),
         LocScaleKind::GeneralizedGamma => {
+            if q < 0.0 && q * z > 40.0 {
+                return Ok((0.0, 0.0));
+            }
             let ls = gengamma_log_sf(z, q)?;
             let (lf, _) = gengamma_log_pdf_and_deriv(z, q)?;
             let gs = if (lf - ls) > 500.0 {
@@ -324,6 +328,9 @@ fn std_log_cdf_and_deriv(kind: LocScaleKind, z: f64, q: f64) -> SoResult<(f64, f
         LocScaleKind::LogNormal => Ok((log_ndtr(z), log_norm_cdf_deriv(z))),
         LocScaleKind::LogLogistic => Ok((-softplus(-z), expit(-z))),
         LocScaleKind::GeneralizedGamma => {
+            if q > 0.0 && q * z > 40.0 {
+                return Ok((0.0, 0.0));
+            }
             let lc = gengamma_log_cdf(z, q)?;
             let (lf, _) = gengamma_log_pdf_and_deriv(z, q)?;
             let gc = if (lf - lc) > 500.0 {
@@ -338,50 +345,251 @@ fn std_log_cdf_and_deriv(kind: LocScaleKind, z: f64, q: f64) -> SoResult<(f64, f
     }
 }
 
-/// Smooth Prentice (1974) Generalized Gamma log-density and $z$-derivative across all $q \in \mathbb{R}$.
-fn gengamma_log_pdf_and_deriv(z: f64, q: f64) -> SoResult<(f64, f64)> {
+/// Temme uniform asymptotic polynomials $d_0(\eta) \dots d_4(\eta)$ for smooth
+/// Generalized Gamma survival/CDF evaluation across $q \to 0$ (Log-Normal limit).
+const GG_TEMME_D0: [f64; 14] = [
+    -0.3333333333333333,
+    0.08333333333333333,
+    -0.014814814814814815,
+    0.0011574074074074073,
+    0.0003527336860670194,
+    -0.0001787551440329218,
+    3.919263178522438e-5,
+    -2.185448510679992e-6,
+    -1.85406221071516e-6,
+    8.296711340953087e-7,
+    -1.7665952736826078e-7,
+    6.707853543401498e-9,
+    1.0261809784240309e-8,
+    -4.382036018453353e-9,
+];
+const GG_TEMME_D1: [f64; 12] = [
+    -0.02962962962962963,
+    0.003472222222222222,
+    0.0014109347442680777,
+    -0.000893775720164609,
+    0.00023515579071134627,
+    -1.5298139574759944e-5,
+    -1.483249768572128e-5,
+    7.467040206857778e-6,
+    -1.766595273682608e-6,
+    7.378638897741648e-8,
+    1.231417174108837e-7,
+    -5.696646823989359e-8,
+];
+const GG_TEMME_D2: [f64; 10] = [
+    0.0028218694885361554,
+    -0.0026813271604938273,
+    0.0009406231628453851,
+    -7.649069787379973e-5,
+    -8.899498611432768e-5,
+    5.226928144800444e-5,
+    -1.4132762189460864e-5,
+    6.640775007967483e-7,
+    1.231417174108837e-6,
+    -6.266311506388295e-7,
+];
+const GG_TEMME_D3: [f64; 8] = [
+    0.0018812463256907702,
+    -0.00022947209362139917,
+    -0.0003559799444573107,
+    0.0002613464072400222,
+    -8.479657313676519e-5,
+    4.6485425055772385e-6,
+    9.851337392870696e-6,
+    -5.639680355749465e-6,
+];
+const GG_TEMME_D4: [f64; 6] = [
+    -0.0007119598889146215,
+    0.0007840392217200666,
+    -0.00033918629254706074,
+    2.3242712527886193e-5,
+    5.9108024357224175e-5,
+    -3.947776249024626e-5,
+];
+
+/// Evaluate polynomial $\sum_i c_i x^i$ via Horner's scheme.
+#[inline]
+fn horner_eval(coeffs: &[f64], x: f64) -> f64 {
+    let mut acc = 0.0_f64;
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+/// Cancellation-free Prentice Generalized Gamma log-normalizing constant
+/// $\ln C(q) = \ln|q| + k\ln k - k - \ln\Gamma(k)$ ($k = 1/q^2$) and its exact
+/// derivative $\frac{d}{dq} \ln C(q)$.
+///
+/// Uses the exact Bernoulli–Stirling series whenever $k \ge 10$ ($|q| \le 1/\sqrt{10}$)
+/// to eliminate catastrophic cancellation as $q \to 0$.
+fn gengamma_log_const_and_dq(q: f64) -> (f64, f64) {
+    let q2 = q * q;
+    // q^2 <= 0.1 <=> k = 1 / q^2 >= 10
+    if q2 <= 0.1 {
+        let q4 = q2 * q2;
+        let stirling = q2
+            * (-1.0 / 12.0
+                + q4 * (1.0 / 360.0
+                    + q4 * (-1.0 / 1260.0
+                        + q4 * (1.0 / 1680.0 + q4 * (-1.0 / 1188.0 + q4 * (691.0 / 360_360.0))))));
+        let d_stirling = q
+            * (-1.0 / 6.0
+                + q4 * (1.0 / 60.0
+                    + q4 * (-1.0 / 126.0
+                        + q4 * (1.0 / 120.0 + q4 * (-1.0 / 66.0 + q4 * (691.0 / 16_380.0))))));
+        return (-HALF_LN_2PI + stirling, d_stirling);
+    }
+    let aq = q.abs();
+    let k = 1.0 / q2;
+    let ln_k = k.ln();
+    if k < 1.0 {
+        // Shift recurrence: lgamma(k) = lgamma(k + 1) - ln(k), digamma(k) = digamma(k + 1) - 1/k
+        let lc = -aq.ln() + k * ln_k - k - lgamma(k + 1.0);
+        let dlc = (-1.0 - 2.0 * k * (ln_k - digamma(k + 1.0))) / q;
+        (lc, dlc)
+    } else {
+        let lc = aq.ln() + k * ln_k - k - lgamma(k);
+        let dlc = (1.0 - 2.0 * k * (ln_k - digamma(k))) / q;
+        (lc, dlc)
+    }
+}
+
+/// Smooth Prentice (1974) Generalized Gamma log-density, $z$-derivative, and exact analytic
+/// $q$-derivative $(\ln f_\varepsilon, \partial_z \ln f_\varepsilon, \partial_q \ln f_\varepsilon)$
+/// across all $q \in [-50, 50]$ including $q = 0$.
+fn gengamma_log_pdf_and_derivs(z: f64, q: f64) -> SoResult<(f64, f64, f64)> {
     if !q.is_finite() || q.abs() > 50.0 {
         return Err(SoError::NumericalInstability(
             "GeneralizedGamma shape parameter q out of safe range".to_owned(),
         ));
     }
-    let aq = q.abs();
-    if aq < 1e-3 {
-        let x = q * z;
-        if x.abs() > 500.0 {
-            return Err(SoError::NumericalInstability(
-                "GeneralizedGamma q*z overflow".to_owned(),
-            ));
-        }
-        let q2 = q * q;
-        let stirling = -HALF_LN_2PI - q2 / 12.0 + (q2 * q2 * q2) / 360.0;
-        let (quad_term, gf) = if x.abs() < 1e-2 {
-            let t = 0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x / 720.0)));
-            let g = -z * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x / 120.0))));
-            (-z * z * t, g)
-        } else {
-            let k = 1.0 / q2;
-            (-k * (x.exp_m1() - x), -x.exp_m1() / q)
-        };
-        return Ok((stirling + quad_term, gf));
-    }
-
-    let x = q * z;
-    if x > 500.0 || x < -500.0 {
+    if !z.is_finite() {
         return Err(SoError::NumericalInstability(
-            "GeneralizedGamma q*z exceeded safe range".to_owned(),
+            "GeneralizedGamma standardized residual became non-finite".to_owned(),
         ));
     }
-    let k = 1.0 / (q * q);
-    let log_const = aq.ln() + k * k.ln() - k - lgamma(k);
-    let lf = log_const - k * (x.exp_m1() - x);
-    let gf = -x.exp_m1() / q;
-    if !lf.is_finite() || !gf.is_finite() {
+    let (log_const, d_log_const) = gengamma_log_const_and_dq(q);
+    let x = q * z;
+    if !x.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma q*z became non-finite".to_owned(),
+        ));
+    }
+
+    let (lf, gf, df_dq) = if x.abs() < 0.1 {
+        // Cancellation-free Taylor expansions valid smoothly across q = 0:
+        //   s1(x) = (e^x - 1) / x = sum_{m>=0} x^m / (m+1)!
+        //   s2(x) = (e^x - 1 - x) / x^2 = sum_{m>=0} x^m / (m+2)!
+        //   s3(x) = (x (e^x - 1) - 2 (e^x - 1 - x)) / x^3 = sum_{m>=0} (m+1) x^m / (m+3)!
+        let mut s1 = 1.0_f64;
+        let mut t1 = 1.0_f64;
+        let mut s2 = 0.5_f64;
+        let mut t2 = 0.5_f64;
+        let mut s3 = 1.0 / 6.0;
+        let mut t3 = 1.0 / 6.0;
+        for m in 1..=12 {
+            let mf = m as f64;
+            t1 *= x / (mf + 1.0);
+            s1 += t1;
+            t2 *= x / (mf + 2.0);
+            s2 += t2;
+            t3 *= x / (mf + 3.0);
+            s3 += (mf + 1.0) * t3;
+        }
+        (
+            log_const - z * z * s2,
+            -z * s1,
+            d_log_const - z * z * z * s3,
+        )
+    } else {
+        if x > 500.0 {
+            return Err(SoError::NumericalInstability(
+                "GeneralizedGamma q*z exceeded safe range".to_owned(),
+            ));
+        }
+        // For any negative x (including x < -500), x.exp_m1() cleanly evaluates to -1.0 without overflow.
+        let k = 1.0 / (q * q);
+        let em1 = x.exp_m1();
+        let lf_val = log_const - k * (em1 - x);
+        let gf_val = -em1 / q;
+        let df_dq_val = d_log_const + (2.0 * (em1 - x) - x * em1) / (q * q * q);
+        (lf_val, gf_val, df_dq_val)
+    };
+
+    if !lf.is_finite() || !gf.is_finite() || !df_dq.is_finite() {
         return Err(SoError::NumericalInstability(
             "GeneralizedGamma log-density became non-finite".to_owned(),
         ));
     }
+    Ok((lf, gf, df_dq))
+}
+
+/// Smooth Prentice (1974) Generalized Gamma log-density and $z$-derivative across all $q \in \mathbb{R}$.
+fn gengamma_log_pdf_and_deriv(z: f64, q: f64) -> SoResult<(f64, f64)> {
+    let (lf, gf, _) = gengamma_log_pdf_and_derivs(z, q)?;
     Ok((lf, gf))
+}
+
+/// $C^\infty$-smooth Temme uniform asymptotic evaluation of $(\ln S_\varepsilon(z; q), \ln F_\varepsilon(z; q))$
+/// for small $|q| \le 0.03$ and $|q z| \le 0.25$, eliminating any branch kink across $q = 0$.
+fn temme_gg_log_sf_cdf(z: f64, q: f64) -> Option<(f64, f64)> {
+    let x = q * z;
+    let s2_2 = if x.abs() < 0.1 {
+        // 2 * (e^x - 1 - x) / x^2 = sum_{m>=0} 2 x^m / (m+2)!
+        let mut sum = 1.0_f64;
+        let mut term = 1.0_f64;
+        for m in 1..=13 {
+            term *= x / ((m + 2) as f64);
+            sum += term;
+        }
+        sum
+    } else {
+        2.0 * (x.exp_m1() - x) / (x * x)
+    };
+    if !s2_2.is_finite() || s2_2 <= 0.0 {
+        return None;
+    }
+    let sq = s2_2.sqrt();
+    let eta = x * sq;
+    let z_t = z * sq;
+    let q2 = q * q;
+    let q4 = q2 * q2;
+    let delta = q2 * (1.0 / 12.0 - q4 * (1.0 / 360.0 - q4 * (1.0 / 1260.0 - q4 / 1680.0)));
+    let r = horner_eval(&GG_TEMME_D0, eta)
+        + q2 * (horner_eval(&GG_TEMME_D1, eta)
+            + q2 * (horner_eval(&GG_TEMME_D2, eta)
+                + q2 * (horner_eval(&GG_TEMME_D3, eta) + q2 * horner_eval(&GG_TEMME_D4, eta))));
+    let log_phi = -HALF_LN_2PI - 0.5 * z_t * z_t - delta;
+    let ls0 = log_norm_sf(z_t);
+    let lc0 = log_ndtr(z_t);
+    let c_sf = (log_phi - ls0).exp() * q * r;
+    let c_cf = -(log_phi - lc0).exp() * q * r;
+    if c_sf.is_finite() && c_cf.is_finite() && c_sf > -0.9 && c_cf > -0.9 {
+        Some(((ls0 + c_sf.ln_1p()).min(0.0), (lc0 + c_cf.ln_1p()).min(0.0)))
+    } else {
+        None
+    }
+}
+
+/// Exact power-series log-incomplete-gamma pair $(\ln P(k, w), \ln Q(k, w))$ when
+/// $\ln w = \ln k + x < -30$ (handles arbitrarily negative $x = q z$ without underflow).
+fn small_w_log_pq(k: f64, ln_w: f64) -> (f64, f64) {
+    let w = if ln_w > -700.0 { ln_w.exp() } else { 0.0 };
+    let log_p = (k * ln_w - lgamma(k + 1.0) + (-k * w / (k + 1.0)).ln_1p()).min(0.0);
+    let log_q = if log_p >= -1e-15 {
+        -700.0
+    } else if log_p < -LN_2 {
+        if log_p > -700.0 {
+            (-log_p.exp()).ln_1p()
+        } else {
+            0.0
+        }
+    } else {
+        (-log_p.exp_m1()).ln()
+    };
+    (log_p, log_q)
 }
 
 /// Smooth Prentice (1974) Generalized Gamma log-survival function $\ln S_\varepsilon(z; q)$.
@@ -391,17 +599,35 @@ fn gengamma_log_sf(z: f64, q: f64) -> SoResult<f64> {
             "GeneralizedGamma shape parameter q out of safe range".to_owned(),
         ));
     }
-    if q.abs() < 1e-3 {
-        let z_eff = z + (q / 6.0) * (z * z + 2.0);
-        return Ok(log_norm_sf(z_eff));
+    if !z.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma standardized residual became non-finite".to_owned(),
+        ));
     }
     let x = q * z;
-    if x > 500.0 || x < -500.0 {
+    if q.abs() <= 0.03
+        && x.abs() <= 0.25
+        && let Some((ls, _)) = temme_gg_log_sf_cdf(z, q)
+    {
+        return Ok(ls);
+    }
+    if q == 0.0 {
+        return Ok(log_norm_sf(z));
+    }
+    let k = 1.0 / (q * q);
+    let ln_w = k.ln() + x;
+    if ln_w < -30.0 {
+        let (log_p, log_q) = small_w_log_pq(k, ln_w);
+        return Ok(if q > 0.0 { log_q } else { log_p });
+    }
+    if x > 40.0 && q < 0.0 {
+        return Ok(0.0);
+    }
+    if x > 500.0 {
         return Err(SoError::NumericalInstability(
             "GeneralizedGamma q*z exceeded safe range".to_owned(),
         ));
     }
-    let k = 1.0 / (q * q);
     let w = k * x.exp();
     let (s_val, f_val) = if q > 0.0 {
         (gammaincc(k, w), gammainc(k, w))
@@ -431,17 +657,35 @@ fn gengamma_log_cdf(z: f64, q: f64) -> SoResult<f64> {
             "GeneralizedGamma shape parameter q out of safe range".to_owned(),
         ));
     }
-    if q.abs() < 1e-3 {
-        let z_eff = z + (q / 6.0) * (z * z + 2.0);
-        return Ok(log_ndtr(z_eff));
+    if !z.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "GeneralizedGamma standardized residual became non-finite".to_owned(),
+        ));
     }
     let x = q * z;
-    if x > 500.0 || x < -500.0 {
+    if q.abs() <= 0.03
+        && x.abs() <= 0.25
+        && let Some((_, lc)) = temme_gg_log_sf_cdf(z, q)
+    {
+        return Ok(lc);
+    }
+    if q == 0.0 {
+        return Ok(log_ndtr(z));
+    }
+    let k = 1.0 / (q * q);
+    let ln_w = k.ln() + x;
+    if ln_w < -30.0 {
+        let (log_p, log_q) = small_w_log_pq(k, ln_w);
+        return Ok(if q > 0.0 { log_p } else { log_q });
+    }
+    if x > 40.0 && q > 0.0 {
+        return Ok(0.0);
+    }
+    if x > 500.0 {
         return Err(SoError::NumericalInstability(
             "GeneralizedGamma q*z exceeded safe range".to_owned(),
         ));
     }
-    let k = 1.0 / (q * q);
     let w = k * x.exp();
     let (f_val, s_val) = if q > 0.0 {
         (gammainc(k, w), gammaincc(k, w))
@@ -539,6 +783,18 @@ fn obs_loc_scale_eval(
         CensorObs::Interval(lo, hi) => {
             let zl = (lo.ln() - mu) * inv_sig;
             let zu = (hi.ln() - mu) * inv_sig;
+            if matches!(kind, LocScaleKind::GeneralizedGamma) {
+                if q > 0.0 && q * zu > 40.0 && q * zl <= 40.0 {
+                    // S(zu) = 0, f(zu) = 0 to machine precision => P(lo <= T <= hi) = S(zl)
+                    let (ls, gs) = std_log_sf_and_deriv(kind, zl, q)?;
+                    return Ok((ls, -inv_sig * gs, -zl * gs));
+                }
+                if q < 0.0 && q * zl > 40.0 && q * zu <= 40.0 {
+                    // F(zl) = 0, f(zl) = 0 to machine precision => P(lo <= T <= hi) = F(zu)
+                    let (lc, gc) = std_log_cdf_and_deriv(kind, zu, q)?;
+                    return Ok((lc, -inv_sig * gc, -zu * gc));
+                }
+            }
             let lp = std_interval_log_prob(kind, zl, zu, q)?;
             let (lfl, _) = std_log_pdf_and_deriv(kind, zl, q)?;
             let (lfu, _) = std_log_pdf_and_deriv(kind, zu, q)?;
@@ -620,6 +876,29 @@ impl LocScaleAftObj<'_> {
         }
         Ok(ll)
     }
+    fn eval_censored_ll(&self, intercept: f64, beta: &[f64], sigma: f64, q: f64) -> SoResult<f64> {
+        let n = self.x.nrows();
+        let p = self.x.ncols();
+        let mut ll = 0.0_f64;
+        for i in 0..n {
+            let wi = self.weights[i];
+            if wi == 0.0 || matches!(self.obs[i], CensorObs::Exact(_)) {
+                continue;
+            }
+            let mut mu = intercept;
+            for (j, &bj) in beta.iter().enumerate().take(p) {
+                mu += self.x[(i, j)] * bj;
+            }
+            let (lli, _, _) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+            ll += wi * lli;
+        }
+        if !ll.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "AFT censored log-likelihood became non-finite".to_owned(),
+            ));
+        }
+        Ok(ll)
+    }
 }
 
 impl ScalarObjective for LocScaleAftObj<'_> {
@@ -642,8 +921,12 @@ impl DiffObjective for LocScaleAftObj<'_> {
         let has_shape = self.has_shape_param();
         let scale_idx = beta_offset + p;
         let shape_idx = scale_idx + usize::from(has_scale);
+        let inv_sig = 1.0 / sigma;
+        let log_sig = sigma.ln();
 
         let mut ll = 0.0_f64;
+        let mut ll_censored = 0.0_f64;
+        let mut has_censored = false;
         for i in 0..n {
             let wi = self.weights[i];
             if wi == 0.0 {
@@ -653,7 +936,22 @@ impl DiffObjective for LocScaleAftObj<'_> {
             for (j, &bj) in beta.iter().enumerate().take(p) {
                 mu += self.x[(i, j)] * bj;
             }
-            let (lli, d_mu, d_psi) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+            let (lli, d_mu, d_psi) = if has_shape && let CensorObs::Exact(t) = self.obs[i] {
+                let y = t.ln();
+                let z = (y - mu) * inv_sig;
+                let (lf, gf, df_dq) = gengamma_log_pdf_and_derivs(z, q)?;
+                grad[shape_idx] -= wi * df_dq;
+                (lf - y - log_sig, -inv_sig * gf, -1.0 - z * gf)
+            } else {
+                if !matches!(self.obs[i], CensorObs::Exact(_)) {
+                    has_censored = true;
+                }
+                let res = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+                if !matches!(self.obs[i], CensorObs::Exact(_)) {
+                    ll_censored += wi * res.0;
+                }
+                res
+            };
             ll += wi * lli;
             if self.fit_intercept {
                 grad[0] -= wi * d_mu;
@@ -666,17 +964,20 @@ impl DiffObjective for LocScaleAftObj<'_> {
             }
         }
 
-        // Central difference in the single scalar Prentice shape parameter q for 11-digit accuracy
-        // across both uncensored and censored observations and smoothly across q = 0.
-        if has_shape {
-            let h = 1e-5 * q.abs().max(1.0);
-            let mut tp = theta.to_vec();
-            let mut tm = theta.to_vec();
-            tp[shape_idx] = q + h;
-            tm[shape_idx] = q - h;
-            let ll_p = self.eval_unpenalized_ll(&tp)?;
-            let ll_m = self.eval_unpenalized_ll(&tm)?;
-            grad[shape_idx] = -(ll_p - ll_m) / (2.0 * h);
+        // Exact observations already contributed analytic d/dq; apply smooth central difference
+        // in q solely to censored observations (with one-sided fallback near domain boundaries).
+        if has_shape && has_censored {
+            let h = 6e-6 * q.abs().max(1.0);
+            let dq_cens = match (
+                self.eval_censored_ll(intercept, beta, sigma, q + h),
+                self.eval_censored_ll(intercept, beta, sigma, q - h),
+            ) {
+                (Ok(ll_p), Ok(ll_m)) => (ll_p - ll_m) / (2.0 * h),
+                (Ok(ll_p), Err(_)) => (ll_p - ll_censored) / h,
+                (Err(_), Ok(ll_m)) => (ll_censored - ll_m) / h,
+                (Err(e), Err(_)) => return Err(e),
+            };
+            grad[shape_idx] -= dq_cens;
         }
 
         let mut pen = 0.0_f64;
@@ -914,11 +1215,14 @@ impl DiffObjective for PiecewiseExpObj<'_> {
 }
 
 /// Compute the symmetric observed Hessian of a differentiable negative log-likelihood via
-/// central finite differences of its exact analytic gradient ($O(d)$ gradient evaluations, $O(\varepsilon^{2/3})$ accuracy).
+/// central finite differences of its exact analytic gradient ($O(d)$ gradient evaluations, $O(\varepsilon^{2/3})$ accuracy),
+/// with one-sided fallback if a perturbation crosses a domain boundary.
 fn hessian_from_grad<F: DiffObjective>(obj: &F, theta: &[f64]) -> SoResult<Mat<f64>> {
     let d = theta.len();
     let mut h_mat = Mat::<f64>::zeros(d, d);
     let mut work = theta.to_vec();
+    let mut g_base = vec![0.0_f64; d];
+    let _ = obj.value_and_grad(theta, &mut g_base)?;
     let mut g_plus = vec![0.0_f64; d];
     let mut g_minus = vec![0.0_f64; d];
     let eps = f64::EPSILON.cbrt();
@@ -927,14 +1231,29 @@ fn hessian_from_grad<F: DiffObjective>(obj: &F, theta: &[f64]) -> SoResult<Mat<f
         let xj = theta[j];
         let step = eps * xj.abs().max(1.0);
         work[j] = xj + step;
-        obj.value_and_grad(&work, &mut g_plus)?;
+        let ok_p = obj.value_and_grad(&work, &mut g_plus);
         work[j] = xj - step;
-        obj.value_and_grad(&work, &mut g_minus)?;
+        let ok_m = obj.value_and_grad(&work, &mut g_minus);
         work[j] = xj;
 
-        let span = 2.0 * step;
-        for i in 0..d {
-            h_mat[(i, j)] = (g_plus[i] - g_minus[i]) / span;
+        match (ok_p, ok_m) {
+            (Ok(_), Ok(_)) => {
+                let span = 2.0 * step;
+                for i in 0..d {
+                    h_mat[(i, j)] = (g_plus[i] - g_minus[i]) / span;
+                }
+            }
+            (Ok(_), Err(_)) => {
+                for i in 0..d {
+                    h_mat[(i, j)] = (g_plus[i] - g_base[i]) / step;
+                }
+            }
+            (Err(_), Ok(_)) => {
+                for i in 0..d {
+                    h_mat[(i, j)] = (g_base[i] - g_minus[i]) / step;
+                }
+            }
+            (Err(e), Err(_)) => return Err(e),
         }
     }
     symmetrize(&mut h_mat);
@@ -957,6 +1276,42 @@ fn solve_mle<F: DiffObjective>(
     }
     if let Ok(bfgs_res) = minimize_bfgs(obj, &res.x, optim)
         && bfgs_res.value <= res.value
+    {
+        return Ok(bfgs_res);
+    }
+    Ok(res)
+}
+
+/// Run box-constrained L-BFGS-B for Generalized Gamma MLE, falling back to dense BFGS
+/// only when the iterate lies strictly in the interior of the box.
+fn solve_mle_bounded<F: DiffObjective>(
+    obj: &F,
+    x0: &[f64],
+    bounds: &Bounds,
+    optim: &OptimConfig,
+) -> SoResult<so_optim::OptimResult> {
+    let lbfgs_cfg = LbfgsConfig {
+        optim: optim.clone(),
+        ..LbfgsConfig::default()
+    };
+    let res = minimize_lbfgs_b(obj, x0, bounds, &lbfgs_cfg)?;
+    if res.converged {
+        return Ok(res);
+    }
+    let strictly_interior = res.x.iter().enumerate().all(|(i, &xi)| {
+        let lo_ok = bounds.lower(i).is_none_or(|l| xi > l + 1e-2);
+        let hi_ok = bounds.upper(i).is_none_or(|u| xi < u - 1e-2);
+        lo_ok && hi_ok
+    });
+    if strictly_interior
+        && let Ok(bfgs_res) = minimize_bfgs(obj, &res.x, optim)
+        && bfgs_res.x.iter().enumerate().all(|(i, &xi)| {
+            let lo_ok = bounds.lower(i).is_none_or(|l| xi >= l);
+            let hi_ok = bounds.upper(i).is_none_or(|u| xi <= u);
+            lo_ok && hi_ok
+        })
+        && (bfgs_res.value <= res.value
+            || (bfgs_res.converged && bfgs_res.value <= res.value + 1e-8))
     {
         return Ok(bfgs_res);
     }
@@ -1204,7 +1559,18 @@ impl AftModel {
             obj.has_scale_param(),
             obj.has_shape_param(),
         );
-        let opt = solve_mle(&obj, &x0, &config.optim)?;
+        let opt = if obj.has_shape_param() {
+            let d_lin = p + usize::from(config.fit_intercept);
+            let mut box_spec = vec![(None, None); d_lin];
+            // Bound log(sigma) in [-12, 12] and Prentice shape q in [-20, 20] so small-sample
+            // boundary-degenerate likelihoods converge cleanly with exact KKT projected gradient.
+            box_spec.push((Some(-12.0), Some(12.0)));
+            box_spec.push((Some(-20.0), Some(20.0)));
+            let bounds = Bounds::new(box_spec)?;
+            solve_mle_bounded(&obj, &x0, &bounds, &config.optim)?
+        } else {
+            solve_mle(&obj, &x0, &config.optim)?
+        };
         let theta = opt.x;
         let ll = obj.eval_unpenalized_ll(&theta)?;
 

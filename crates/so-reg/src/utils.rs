@@ -43,6 +43,33 @@ pub(crate) mod serde_mat {
     }
 }
 
+/// Serde helper for optional owned [`Mat<f64>`] fields.
+pub(crate) mod serde_opt_mat {
+    use super::*;
+
+    pub(crate) fn serialize<S>(mat: &Option<Mat<f64>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let payload = mat
+            .as_ref()
+            .map(|m| (m.nrows(), m.ncols(), mat_to_row_major(m.as_ref())));
+        payload.serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Mat<f64>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let payload = Option::<(usize, usize, Vec<f64>)>::deserialize(deserializer)?;
+        payload
+            .map(|(nrows, ncols, data)| {
+                mat_from_row_major(&data, nrows, ncols).map_err(serde::de::Error::custom)
+            })
+            .transpose()
+    }
+}
+
 /// Standard normal density $\phi(z)$.
 #[inline]
 pub(crate) fn norm_pdf(z: f64) -> f64 {

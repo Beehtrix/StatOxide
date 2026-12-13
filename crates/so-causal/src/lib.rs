@@ -10,9 +10,10 @@
 //!   Abadie–Imbens (2006, 2011) bias-corrected nearest-$k$ matching, Horvitz–Thompson &
 //!   stabilized Hajek IPW, cross-fitted Doubly Robust AIPW, and van der Laan & Rubin (2006) TMLE.
 //! - [`doubleml`]: Chernozhukov et al. (2018) Double/Debiased ML suite (`DmlPlr`, `DmlPliv`,
-//!   `DmlIrm`, `DmlIivm`, `DmlDid`, `DmlDidCs`, `DmlSsm`) with repeated cross-fitting median
-//!   aggregation, cluster-grouped cross-fitting, and simultaneous multiplier bootstrap with
-//!   uniform confidence bands & Romano–Wolf stepdown adjusted $p$-values.
+//!   `DmlIrm`, `DmlIivm`, `DmlDid`, `DmlDidCs`, `DmlSsm`, `DmlApo`) with repeated cross-fitting
+//!   median aggregation, cluster-grouped cross-fitting, Chernozhukov et al. (2022) sensitivity
+//!   bounds (`dml_sensitivity_bounds`), and simultaneous multiplier bootstrap with uniform
+//!   confidence bands & Romano–Wolf stepdown adjusted $p$-values.
 //! - [`econml`]: Heterogeneous treatment effect (CATE) estimators (`LinearDml`, `SparseLinearDml`,
 //!   `NonParamDml`, `CausalForestDml`, `DrLearner`, `SLearner`, `TLearner`, `XLearner`,
 //!   `RLearner`), heterogeneity diagnostics (`blp_test`, `gates_test`, `uplift_qini_autoc`),
@@ -46,8 +47,10 @@ pub use classical::{
     TmleConfig, TmleEstimator, TmleResult, covariate_balance_smd, crump_overlap_mask,
 };
 pub use doubleml::{
-    DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm, DmlPliv, DmlPlr, DmlResult, DmlSsm, IrmScore,
-    MultiplierBootMethod, MultiplierBootstrapResult, PlrScore, multiplier_bootstrap,
+    DmlApo, DmlApoConfig, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm, DmlPliv, DmlPlr, DmlResult,
+    DmlSensitivityConfig, DmlSensitivityElements, DmlSensitivityResult, DmlSsm, IrmScore,
+    MultiplierBootMethod, MultiplierBootstrapResult, PlrScore, dml_sensitivity_bounds,
+    multiplier_bootstrap,
 };
 pub use econml::{
     BlpTestResult, CatePrediction, CausalForestDml, CausalForestDmlConfig, DrFinalKind, DrLearner,

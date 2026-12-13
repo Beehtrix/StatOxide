@@ -1727,17 +1727,20 @@ fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
     let mut pos = 0usize;
     let alpha = params[pos];
     pos += 1;
+    // Smooth box-constrained reparameterization:
+    //   beta  = alpha * u_beta       with u_beta  in [eps, 1 - eps] => 0 < beta < alpha
+    //   gamma = (1 - alpha) * u_gamma with u_gamma in [eps, 1 - eps] => 0 < gamma < 1 - alpha
     let beta = if has_trend {
-        let v = params[pos];
+        let u_beta = params[pos];
         pos += 1;
-        v
+        alpha * u_beta
     } else {
         0.0
     };
     let gamma = if has_seas {
-        let v = params[pos];
+        let u_gamma = params[pos];
         pos += 1;
-        v
+        (1.0 - alpha) * u_gamma
     } else {
         0.0
     };
@@ -1783,10 +1786,7 @@ fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
         Vec::new()
     };
 
-    if !(0.0..=1.0).contains(&alpha)
-        || (has_trend && (beta < 0.0 || beta > alpha + 1e-9))
-        || (has_seas && (gamma < 0.0 || gamma > 1.0 - alpha + 1e-9))
-    {
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
         return None;
     }
 
@@ -1951,7 +1951,11 @@ impl EtsModel {
             (first_mean, b0, s_vec)
         } else {
             let k_init = y.len().min(10);
-            let x_lin = Mat::from_fn(k_init, 2, |i, col| if col == 0 { 1.0 } else { i as f64 });
+            let x_lin = Mat::from_fn(
+                k_init,
+                2,
+                |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
+            );
             match OlsModel::fit(x_lin.as_ref(), &y[..k_init], None) {
                 Ok(fit) => (fit.coefficients[0], fit.coefficients[1], Vec::new()),
                 Err(_) => (y[0], 0.0, Vec::new()),
@@ -1960,18 +1964,18 @@ impl EtsModel {
 
         let mut x0 = Vec::new();
         let mut bounds_vec: Vec<(Option<f64>, Option<f64>)> = Vec::new();
-        // alpha
+        // alpha in [1e-4, 0.9999]
         x0.push(0.2);
         bounds_vec.push((Some(1e-4), Some(0.9999)));
-        // beta
+        // u_beta in [1e-5, 0.9999] where beta = alpha * u_beta
         if has_trend {
-            x0.push(0.05);
-            bounds_vec.push((Some(1e-5), Some(0.999)));
+            x0.push(0.25);
+            bounds_vec.push((Some(1e-5), Some(0.9999)));
         }
-        // gamma
+        // u_gamma in [1e-5, 0.9999] where gamma = (1 - alpha) * u_gamma
         if has_seas {
-            x0.push(0.1);
-            bounds_vec.push((Some(1e-5), Some(0.999)));
+            x0.push(0.125);
+            bounds_vec.push((Some(1e-5), Some(0.9999)));
         }
         // phi
         if is_damped {
@@ -2028,31 +2032,112 @@ impl EtsModel {
             },
             ..LbfgsConfig::default()
         };
-        let opt = minimize_lbfgs_b(&fd, &x0, &bounds, &lbfgs_cfg)?;
-        let (p_vec, best) = if let Some(ev) = eval_ets(y, spec, &opt.x) {
-            (opt.x, ev)
-        } else if let Some(ev) = eval_ets(y, spec, &x0) {
-            (x0, ev)
-        } else {
-            return Err(SoError::NumericalInstability(
+
+        // Multi-start over smoothing fractions (alpha, u_beta, u_gamma) to avoid local optima,
+        // including a low-smoothing deterministic-component basin (anchored by global OLS for
+        // non-seasonal models so near-deterministic linear trends do not stall on the beta=alpha ridge).
+        let mut starts = vec![x0.clone()];
+        if has_trend || has_seas {
+            let mut s1 = x0.clone();
+            s1[0] = 0.1;
+            let mut idx = 1usize;
+            if has_trend {
+                s1[idx] = 0.1;
+                idx += 1;
+            }
+            if has_seas {
+                s1[idx] = 0.1;
+            }
+            starts.push(s1);
+
+            let mut s_low = x0.clone();
+            s_low[0] = 0.005;
+            let mut idx_low = 1usize;
+            if has_trend {
+                s_low[idx_low] = 0.01;
+                idx_low += 1;
+            }
+            if has_seas {
+                s_low[idx_low] = 0.01;
+                idx_low += 1;
+            }
+            if is_damped {
+                idx_low += 1;
+            }
+            if !has_seas {
+                let x_full = Mat::from_fn(
+                    y.len(),
+                    2,
+                    |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
+                );
+                if has_trend {
+                    if let Ok(fit) = OlsModel::fit(x_full.as_ref(), y, None) {
+                        let l_full = if spec.error == EtsError::Multiplicative {
+                            fit.coefficients[0].max(1e-4)
+                        } else {
+                            fit.coefficients[0]
+                        };
+                        s_low[idx_low] = l_full;
+                        s_low[idx_low + 1] = fit.coefficients[1];
+                    }
+                } else {
+                    let m_full = mean_slice(y);
+                    s_low[idx_low] = if spec.error == EtsError::Multiplicative {
+                        m_full.max(1e-4)
+                    } else {
+                        m_full
+                    };
+                }
+            }
+            starts.push(s_low);
+        }
+        if has_seas {
+            let mut s2 = x0.clone();
+            s2[0] = 0.3;
+            let mut idx = 1usize;
+            if has_trend {
+                s2[idx] = 0.1;
+                idx += 1;
+            }
+            s2[idx] = 0.2;
+            starts.push(s2);
+        }
+
+        let mut best_pair: Option<(Vec<f64>, EtsEvalOut)> =
+            eval_ets(y, spec, &x0).map(|ev| (x0.clone(), ev));
+        for start in &starts {
+            if let Ok(opt) = minimize_lbfgs_b(&fd, start, &bounds, &lbfgs_cfg)
+                && let Some(ev) = eval_ets(y, spec, &opt.x)
+            {
+                let replace = match &best_pair {
+                    Some((_, cur)) => ev.nll < cur.nll,
+                    None => true,
+                };
+                if replace {
+                    best_pair = Some((opt.x, ev));
+                }
+            }
+        }
+        let (p_vec, best) = best_pair.ok_or_else(|| {
+            SoError::NumericalInstability(
                 "EtsModel::fit failed to evaluate valid state recursion".to_owned(),
-            ));
-        };
+            )
+        })?;
 
         let mut pos = 0usize;
         let alpha = p_vec[pos];
         pos += 1;
         let beta = if has_trend {
-            let v = p_vec[pos];
+            let u_beta = p_vec[pos];
             pos += 1;
-            Some(v)
+            Some(alpha * u_beta)
         } else {
             None
         };
         let gamma = if has_seas {
-            let v = p_vec[pos];
+            let u_gamma = p_vec[pos];
             pos += 1;
-            Some(v)
+            Some((1.0 - alpha) * u_gamma)
         } else {
             None
         };

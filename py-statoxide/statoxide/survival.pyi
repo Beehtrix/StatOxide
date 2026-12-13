@@ -35,6 +35,16 @@ def logrank_test(
     gamma: float = 0.0,
     strata: Any | None = None,
 ) -> dict[str, Any]: ...
+def logrank_trend_test(
+    durations: Any,
+    events: Any,
+    groups: Any,
+    scores: Any | None = None,
+    strata: Any | None = None,
+    weight: str = "logrank",
+    rho: float = 0.0,
+    gamma: float = 0.0,
+) -> dict[str, Any]: ...
 
 # Semi-parametric Cox PH, time-varying Cox, and ZPH test
 def fit_cox_ph(
@@ -70,6 +80,8 @@ def fit_cox_ph_formula(
     alpha: float = 0.05,
     max_iter: int = 100,
     tol: float = 1e-9,
+    predict_x: Any | None = None,
+    predict_times: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_cox_time_varying(
     start: Any,
@@ -204,6 +216,7 @@ __all__ = [
     "ipcw_brier_score",
     "kaplan_meier",
     "logrank_test",
+    "logrank_trend_test",
     "nelson_aalen",
     "time_dependent_auc",
     "uno_c_index",

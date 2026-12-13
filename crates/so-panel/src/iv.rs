@@ -1,10 +1,13 @@
 //! Instrumental Variables econometrics (`linearmodels.iv` & Stata `ivreg2` parity):
-//! 2SLS, LIML, Fuller($\alpha$), 1-step/2-step/iterated IV-GMM, and Continuously Updating
-//! Estimator (IV-CUE), with optional multi-way HDFE absorption via [`so_linalg::HdfeSpec`],
-//! econometric formula support (`y ~ x_exog | fe | (endog ~ z1 + z2)`), and complete
-//! weak-instrument / overidentification / endogeneity diagnostics (first-stage $F$,
-//! Cragg–Donald $F$, Kleibergen–Paap $rk$ Wald $F$, Anderson–Rubin test & 1D CI,
-//! Sargan / Hansen $J$, and Wu–Hausman).
+//! 2SLS, LIML, Fuller($\alpha$), JIVE1, Kolesár (2013) UJIVE, 1-step/2-step/iterated
+//! IV-GMM, and Continuously Updating Estimator (IV-CUE), with optional multi-way HDFE
+//! absorption via [`so_linalg::HdfeSpec`], econometric formula support
+//! (`y ~ x_exog | fe | (endog ~ z1 + z2)`), and complete weak-instrument /
+//! overidentification / endogeneity diagnostics (first-stage $F$, Cragg–Donald $F$,
+//! Kleibergen–Paap $rk$ Wald $F$, Anderson–Rubin test & 1D CI, Sargan / Hansen $J$ /
+//! centered Hansen $J$, GMM C-statistic, and Wu–Hausman).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use so_core::{
@@ -14,11 +17,12 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    ColPivQrSolver, HdfeSpec, Mat, MatRef, SvdSolver, SymEigSolver, col_ref_from_slice, col_to_vec,
-    gram_xtx, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
+    col_ref_from_slice, col_to_vec, gram_xtx, validate_finite_mat,
 };
 use so_optim::{
-    FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, brent_root_try, minimize_lbfgs,
+    DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, brent_root_try, minimize_bfgs,
+    minimize_lbfgs,
 };
 
 use crate::panel::PanelVcovSpec;
@@ -48,6 +52,11 @@ pub enum IvEstimator {
     },
     /// Hansen–Heaton–Yaron (1996) Continuously Updating Estimator (CUE).
     Cue,
+    /// Angrist–Imbens–Krueger (1999) Jackknife Instrumental Variables Estimator (JIVE1).
+    Jive,
+    /// Kolesár (2013) Unbiased Jackknife Instrumental Variables Estimator (UJIVE) with
+    /// leave-one-out partialling of exogenous controls.
+    Ujive,
 }
 
 /// Configuration for [`IvModel`].
@@ -149,6 +158,8 @@ pub struct IvDiagnostics {
     pub anderson_rubin_ci_unbounded: bool,
     /// Sargan (homoskedastic) or Hansen $J$ (robust/GMM/CUE) overidentification test (`None` if just-identified).
     pub overid_test: Option<HypothesisTest>,
+    /// Centered Hansen $J$ overidentification test using demeaned moment scores $\tilde{g}_i = z_i e_i - \bar{g}$ (`None` if just-identified).
+    pub centered_j_test: Option<HypothesisTest>,
     /// Wu–Hausman / Wooldridge robust control-function endogeneity test.
     pub endogeneity_test: HypothesisTest,
 }
@@ -373,6 +384,46 @@ impl IvModel {
             &cfg,
             Some(dm.encoding),
         )
+    }
+
+    /// GMM C-statistic (Difference-in-Sargan / Difference-in-Hansen $J$ test) testing the
+    /// validity (orthogonality) of the subset of excluded instruments indexed by `suspect_indices`.
+    ///
+    /// Uses the full-model moment covariance matrix $\hat{S}_{\text{full}}$ and its principal
+    /// submatrix $\hat{S}_{\text{sub}}$ so $C = J_{\text{full}} - J_{\text{restricted}} \ge 0$
+    /// is algebraically guaranteed (Hayashi 2000; Baum, Schaffer & Stillman 2003).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `suspect_indices` is empty, contains duplicates or out-of-range
+    /// column indices, leaves an underidentified restricted model, or encounters singular matrices.
+    pub fn c_statistic(
+        y: &[f64],
+        x_exog: Option<MatRef<'_, f64>>,
+        x_endog: MatRef<'_, f64>,
+        z_excl: MatRef<'_, f64>,
+        suspect_indices: &[usize],
+        config: &IvConfig,
+    ) -> SoResult<HypothesisTest> {
+        c_statistic(y, x_exog, x_endog, z_excl, suspect_indices, config)
+    }
+
+    /// GMM C-statistic endogeneity test (`linearmodels.iv.IVGMMResults.c_stat` parity) testing
+    /// whether the specified endogenous regressor columns (`tested_endog_indices`, or all
+    /// endogenous regressors if `None`) can be treated as exogenous.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid indices, dimension mismatches, or singular moment covariance.
+    pub fn endogeneity_c_statistic(
+        y: &[f64],
+        x_exog: Option<MatRef<'_, f64>>,
+        x_endog: MatRef<'_, f64>,
+        z_excl: MatRef<'_, f64>,
+        tested_endog_indices: Option<&[usize]>,
+        config: &IvConfig,
+    ) -> SoResult<HypothesisTest> {
+        endogeneity_c_statistic(y, x_exog, x_endog, z_excl, tested_endog_indices, config)
     }
 
     fn fit_inner(
@@ -656,6 +707,22 @@ impl IvModel {
                 };
                 let (beta_cue, v_cue, df_t, q_obj) = solve_iv_cue(&ctx)?;
                 (beta_cue, v_cue, df_t, None, Some(q_obj))
+            }
+            IvEstimator::Jive | IvEstimator::Ujive => {
+                let (beta_j, v_j, df_t) = solve_iv_jive(&JiveSolveCtx {
+                    y: &y_w,
+                    x: x_mat.as_ref(),
+                    x_exog: x_exog_w.as_ref().map(Mat::as_ref),
+                    x_endog: x_endog_w.as_ref(),
+                    x_hat: x_hat.as_ref(),
+                    qr_z: &qr_z,
+                    vcov_spec: &active_vcov,
+                    small_sample: config.small_sample,
+                    df_resid,
+                    df_resid_vcov,
+                    is_ujive: matches!(config.estimator, IvEstimator::Ujive),
+                })?;
+                (beta_j, v_j, df_t, None, None)
             }
         };
 
@@ -972,9 +1039,47 @@ fn compute_moment_cov(
     spec: &PanelVcovSpec,
     df_resid: f64,
 ) -> SoResult<(Mat<f64>, Option<f64>)> {
+    compute_moment_cov_ext(z, resid, spec, df_resid, false)
+}
+
+/// Compute uncentered (`centered == false`) or centered (`centered == true`) moment covariance
+/// matrix $\hat{S} \in \mathbb{R}^{L \times L}$ using scores $g_i = z_i e_i$ (or $g_i - \bar{g}$).
+fn compute_moment_cov_ext(
+    z: MatRef<'_, f64>,
+    resid: &[f64],
+    spec: &PanelVcovSpec,
+    df_resid: f64,
+    centered: bool,
+) -> SoResult<(Mat<f64>, Option<f64>)> {
     let n = z.nrows();
     let l = z.ncols();
     let eye = Mat::<f64>::identity(l, l);
+
+    if centered {
+        let nf = n.max(1) as f64;
+        let g_sum = mat_t_vec_mul(z, resid);
+        let g_mean: Vec<f64> = g_sum.iter().map(|&v| v / nf).collect();
+        let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i] - g_mean[j]);
+        return match spec {
+            PanelVcovSpec::Homoskedastic
+            | PanelVcovSpec::HC0
+            | PanelVcovSpec::HC2
+            | PanelVcovSpec::HC3
+            | PanelVcovSpec::HC4 => {
+                let mut s = gram_xtx(scores.as_ref());
+                symmetrize(&mut s);
+                Ok((s, Some(df_resid)))
+            }
+            _ => compute_panel_vcov(&SandwichInputs {
+                bread: eye.as_ref(),
+                scores: scores.as_ref(),
+                spec,
+                df_resid,
+                sigma2: None,
+                hat_diag: None,
+            }),
+        };
+    }
 
     match spec {
         PanelVcovSpec::Homoskedastic => {
@@ -986,7 +1091,7 @@ fn compute_moment_cov(
             Ok((s, Some(df_resid)))
         }
         PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4 => {
-            // Use HC0/HC1 on instrument moments (leverage of Z may equal 1 on dummies).
+            // Use HC0 on instrument moments (leverage of Z may equal 1 on dummies).
             let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i]);
             let mut s = gram_xtx(scores.as_ref());
             symmetrize(&mut s);
@@ -1004,6 +1109,144 @@ fn compute_moment_cov(
             })
         }
     }
+}
+
+/// Invert a general (possibly non-symmetric) non-empty square matrix via LU with SVD fallback.
+fn invert_general(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    if a.nrows() != a.ncols() || a.nrows() == 0 {
+        return Err(SoError::InvalidInput(
+            "invert_general requires a non-empty square matrix".to_owned(),
+        ));
+    }
+    validate_finite_mat("matrix", a)?;
+    if let Ok(lu) = LuSolver::factor(a) {
+        return Ok(lu.inverse());
+    }
+    let svd = SvdSolver::factor_thin(a)?;
+    Ok(svd.pinv(None))
+}
+
+struct JiveSolveCtx<'a> {
+    y: &'a [f64],
+    x: MatRef<'a, f64>,
+    x_exog: Option<MatRef<'a, f64>>,
+    x_endog: MatRef<'a, f64>,
+    x_hat: MatRef<'a, f64>,
+    qr_z: &'a ColPivQrSolver,
+    vcov_spec: &'a PanelVcovSpec,
+    small_sample: bool,
+    df_resid: f64,
+    df_resid_vcov: f64,
+    is_ujive: bool,
+}
+
+/// Angrist–Imbens–Krueger (1999) JIVE1 and Kolesár (2013) UJIVE estimators with exact
+/// homoskedastic / heteroskedasticity- / HAC- / cluster-robust covariance.
+fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option<f64>)> {
+    let n = ctx.y.len();
+    let k = ctx.x.ncols();
+    let k1 = ctx.x_exog.map_or(0, |m| m.ncols());
+
+    let h_z = ctx.qr_z.hat_diag();
+    for (i, &hi) in h_z.iter().enumerate() {
+        if 1.0 - hi <= 1e-10 {
+            return Err(SoError::SingularMatrix(format!(
+                "JIVE/UJIVE: instrument leverage h_ii = {hi:.6} at observation {i} leaves singular leave-one-out projection"
+            )));
+        }
+    }
+
+    // Build leave-one-out instrument matrix W (n x k).
+    let w_mat = if ctx.is_ujive
+        && let Some(xe) = ctx.x_exog
+        && k1 > 0
+    {
+        let qr_x1 = ColPivQrSolver::factor(xe, None)?;
+        let h_x1 = qr_x1.hat_diag();
+        for (i, &hi) in h_x1.iter().enumerate() {
+            if 1.0 - hi <= 1e-10 {
+                return Err(SoError::SingularMatrix(format!(
+                    "UJIVE: exogenous control leverage h_ii = {hi:.6} at observation {i} leaves singular leave-one-out projection"
+                )));
+            }
+        }
+        let coef_x1 = qr_x1.solve_ls_mat(ctx.x_endog)?;
+        let px1_x2 = mat_mul(xe, coef_x1.as_ref());
+
+        Mat::from_fn(n, k, |i, j| {
+            if j < k1 {
+                ctx.x[(i, j)]
+            } else {
+                let c = j - k1;
+                let x2_ij = ctx.x_endog[(i, c)];
+                let loo_z = (ctx.x_hat[(i, j)] - h_z[i] * x2_ij) / (1.0 - h_z[i]);
+                let loo_x1 = (px1_x2[(i, c)] - h_x1[i] * x2_ij) / (1.0 - h_x1[i]);
+                loo_z - loo_x1
+            }
+        })
+    } else {
+        // JIVE1 (or UJIVE with no exogenous controls): exogenous columns are preserved exactly.
+        Mat::from_fn(n, k, |i, j| {
+            if j < k1 {
+                ctx.x[(i, j)]
+            } else {
+                let x_ij = ctx.x[(i, j)];
+                (ctx.x_hat[(i, j)] - h_z[i] * x_ij) / (1.0 - h_z[i])
+            }
+        })
+    };
+
+    // Solve (W' X) beta = W' y; note W' X is generally asymmetric so use LU / SVD.
+    let wtx = mat_t_mul(w_mat.as_ref(), ctx.x);
+    let wty = mat_t_vec_mul(w_mat.as_ref(), ctx.y);
+    let a_inv = invert_general(wtx.as_ref())?;
+    let beta = mat_vec_mul(a_inv.as_ref(), &wty);
+
+    let resid = compute_resid(ctx.y, ctx.x, &beta);
+    let rss: f64 = resid.iter().map(|&e| e * e).sum();
+    let sigma2 = if ctx.small_sample {
+        rss / ctx.df_resid
+    } else {
+        rss / (n as f64)
+    };
+
+    if matches!(ctx.vcov_spec, PanelVcovSpec::Homoskedastic) {
+        // Exact JIVE homoskedastic covariance: sigma^2 * (W'X)^{-1} (W'W) (X'W)^{-1}.
+        let wtw = gram_xtx(w_mat.as_ref());
+        let meat = Mat::from_fn(k, k, |i, j| sigma2 * wtw[(i, j)]);
+        let am = mat_mul(a_inv.as_ref(), meat.as_ref());
+        let mut vcov = mat_mul_t(am.as_ref(), a_inv.as_ref());
+        symmetrize(&mut vcov);
+        let df_t = if ctx.df_resid.is_finite() && ctx.df_resid > 0.0 {
+            Some(ctx.df_resid)
+        } else {
+            None
+        };
+        return Ok((beta, vcov, df_t));
+    }
+
+    let scores = Mat::from_fn(n, k, |i, j| w_mat[(i, j)] * resid[i]);
+    let hat_w = if matches!(
+        ctx.vcov_spec,
+        PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
+    ) {
+        Some(ColPivQrSolver::factor(w_mat.as_ref(), None)?.hat_diag())
+    } else {
+        None
+    };
+    let (vcov, df_t) = compute_panel_vcov(&SandwichInputs {
+        bread: a_inv.as_ref(),
+        scores: scores.as_ref(),
+        spec: ctx.vcov_spec,
+        df_resid: if ctx.small_sample {
+            ctx.df_resid_vcov
+        } else {
+            n as f64
+        },
+        sigma2: Some(sigma2),
+        hat_diag: hat_w.as_deref(),
+    })?;
+    Ok((beta, vcov, df_t))
 }
 
 struct GmmSolveCtx<'a> {
@@ -1074,67 +1317,270 @@ struct CueObjective<'a> {
     y: &'a [f64],
     x: MatRef<'a, f64>,
     z: MatRef<'a, f64>,
+    ztx: Mat<f64>,
     vcov_spec: &'a PanelVcovSpec,
     df_resid: f64,
 }
 
-impl ScalarObjective for CueObjective<'_> {
-    fn value(&self, beta: &[f64]) -> SoResult<f64> {
+impl CueObjective<'_> {
+    fn eval_core(&self, beta: &[f64]) -> SoResult<(f64, Vec<f64>, Vec<f64>)> {
         let resid = compute_resid(self.y, self.x, beta);
         let g = mat_t_vec_mul(self.z, &resid);
         let (mut s_mat, _) = compute_moment_cov(self.z, &resid, self.vcov_spec, self.df_resid)?;
-        let l = s_mat.nrows();
-        let mut tr = 0.0_f64;
-        for i in 0..l {
-            tr += s_mat[(i, i)].abs();
-        }
-        let ridge = 1e-12 * (tr / (l as f64)).max(1.0);
-        for i in 0..l {
-            s_mat[(i, i)] += ridge;
-        }
-        let s_inv = invert_symmetric(s_mat.as_ref())?;
-        Ok(quad_form(&g, s_inv.as_ref()).max(0.0))
+        // Use exact Cholesky inverse when SPD; add diagonal-relative jitter only if singular.
+        let s_inv = if let Ok(chol) = CholeskySolver::factor(s_mat.as_ref()) {
+            let mut inv = chol.inverse();
+            symmetrize(&mut inv);
+            inv
+        } else {
+            let l = s_mat.nrows();
+            for i in 0..l {
+                let diag_scale = s_mat[(i, i)].abs().max(1.0);
+                s_mat[(i, i)] += 1e-12 * diag_scale;
+            }
+            invert_symmetric(s_mat.as_ref())?
+        };
+        let w = mat_vec_mul(s_inv.as_ref(), &g);
+        let q: f64 = g.iter().zip(w.iter()).map(|(&gi, &wi)| gi * wi).sum();
+        Ok((q.max(0.0), resid, w))
     }
 }
 
-fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
-    // Warm-start CUE from 2-step GMM for rapid convergence.
-    let (beta_init, _, _, _) = solve_iv_gmm(ctx, 2)?;
+impl ScalarObjective for CueObjective<'_> {
+    fn value(&self, beta: &[f64]) -> SoResult<f64> {
+        let (q, _, _) = self.eval_core(beta)?;
+        Ok(q)
+    }
+}
 
+impl DiffObjective for CueObjective<'_> {
+    fn value_and_grad(&self, beta: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        let k = self.x.ncols();
+        if beta.len() != k || grad.len() != k {
+            return Err(SoError::DimensionMismatch {
+                context: "CueObjective::value_and_grad".to_owned(),
+                expected: k,
+                actual: if beta.len() != k {
+                    beta.len()
+                } else {
+                    grad.len()
+                },
+            });
+        }
+
+        let (q, resid, w) = self.eval_core(beta)?;
+        let n = self.y.len();
+
+        match self.vcov_spec {
+            PanelVcovSpec::Homoskedastic => {
+                let dg_term = mat_t_vec_mul(self.ztx.as_ref(), &w);
+                let zw = mat_vec_mul(self.z, &w);
+                let zw_sq: f64 = zw.iter().map(|&v| v * v).sum();
+                let rss: f64 = resid.iter().map(|&e| e * e).sum();
+                let nf = n as f64;
+                let s_factor = if rss / nf > 1e-24 {
+                    (2.0 / nf) * zw_sq
+                } else {
+                    0.0
+                };
+                let x_t_e = mat_t_vec_mul(self.x, &resid);
+                for j in 0..k {
+                    grad[j] = -2.0 * dg_term[j] + s_factor * x_t_e[j];
+                }
+            }
+            PanelVcovSpec::HC0
+            | PanelVcovSpec::HC1
+            | PanelVcovSpec::HC2
+            | PanelVcovSpec::HC3
+            | PanelVcovSpec::HC4 => {
+                let dg_term = mat_t_vec_mul(self.ztx.as_ref(), &w);
+                let zw = mat_vec_mul(self.z, &w);
+                let scale = if matches!(self.vcov_spec, PanelVcovSpec::HC1) {
+                    (n as f64) / self.df_resid
+                } else {
+                    1.0
+                };
+                let weight_i: Vec<f64> = resid
+                    .iter()
+                    .zip(zw.iter())
+                    .map(|(&ei, &zwi)| 2.0 * scale * ei * zwi * zwi)
+                    .collect();
+                let ds_term = mat_t_vec_mul(self.x, &weight_i);
+                for j in 0..k {
+                    grad[j] = -2.0 * dg_term[j] + ds_term[j];
+                }
+            }
+            PanelVcovSpec::OneWayCluster {
+                clusters,
+                small_sample_correction,
+            } => {
+                let dg_term = mat_t_vec_mul(self.ztx.as_ref(), &w);
+                let zw = mat_vec_mul(self.z, &w);
+                let mut cl_sum: BTreeMap<usize, f64> = BTreeMap::new();
+                for (i, &cid) in clusters.iter().enumerate() {
+                    *cl_sum.entry(cid).or_insert(0.0) += resid[i] * zw[i];
+                }
+                let g_cnt = cl_sum.len();
+                let ssc = if *small_sample_correction && g_cnt >= 2 {
+                    let gf = g_cnt as f64;
+                    let nf = n as f64;
+                    (gf / (gf - 1.0)) * ((nf - 1.0) / self.df_resid)
+                } else {
+                    1.0
+                };
+                let weight_i: Vec<f64> = clusters
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &cid)| {
+                        let ac = cl_sum.get(&cid).copied().unwrap_or(0.0);
+                        2.0 * ssc * ac * zw[i]
+                    })
+                    .collect();
+                let ds_term = mat_t_vec_mul(self.x, &weight_i);
+                for j in 0..k {
+                    grad[j] = -2.0 * dg_term[j] + ds_term[j];
+                }
+            }
+            PanelVcovSpec::Hac { .. }
+            | PanelVcovSpec::MultiWayCluster { .. }
+            | PanelVcovSpec::DriscollKraay { .. } => {
+                // Unit-scaled standardized parameters make central FD well-conditioned.
+                let mut x_pert = beta.to_vec();
+                for j in 0..k {
+                    let h = 1e-6 * (1.0 + beta[j].abs());
+                    let orig = x_pert[j];
+                    x_pert[j] = orig + h;
+                    let fp = self.value(&x_pert)?;
+                    x_pert[j] = orig - h;
+                    let fm = self.value(&x_pert)?;
+                    x_pert[j] = orig;
+                    grad[j] = (fp - fm) / (2.0 * h);
+                }
+            }
+        }
+        Ok(q)
+    }
+}
+
+/// Column RMS scaling factors for a matrix (safe `1.0` fallback on near-zero columns).
+fn col_rms_scales(m: MatRef<'_, f64>) -> Vec<f64> {
+    let n = m.nrows().max(1) as f64;
+    let p = m.ncols();
+    let mut scales = Vec::with_capacity(p);
+    for j in 0..p {
+        let mut ss = 0.0_f64;
+        for i in 0..m.nrows() {
+            let v = m[(i, j)];
+            ss += v * v;
+        }
+        let rms = (ss / n).sqrt();
+        scales.push(if rms > 1e-12 && rms.is_finite() {
+            rms
+        } else {
+            1.0
+        });
+    }
+    scales
+}
+
+fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
+    let n = ctx.y.len();
+    let k = ctx.x.ncols();
+    let l = ctx.z.ncols();
+
+    // Standardize y, X, and Z by column RMS so CUE is strictly scale-invariant and
+    // well-conditioned even when regressors/instruments span many orders of magnitude.
+    let sy_rms = (ctx.y.iter().map(|&v| v * v).sum::<f64>() / (n.max(1) as f64)).sqrt();
+    let sy = if sy_rms > 1e-12 && sy_rms.is_finite() {
+        sy_rms
+    } else {
+        1.0
+    };
+    let sx = col_rms_scales(ctx.x);
+    let sz = col_rms_scales(ctx.z);
+
+    let y_std: Vec<f64> = ctx.y.iter().map(|&v| v / sy).collect();
+    let x_std = Mat::from_fn(n, k, |i, j| ctx.x[(i, j)] / sx[j]);
+    let z_std = Mat::from_fn(n, l, |i, j| ctx.z[(i, j)] / sz[j]);
+    let beta_2sls_std: Vec<f64> = ctx
+        .beta_init
+        .iter()
+        .zip(sx.iter())
+        .map(|(&b, &s)| b * s / sy)
+        .collect();
+
+    // Warm-start CUE from 2-step GMM computed directly in standardized space.
+    let std_ctx = GmmSolveCtx {
+        y: &y_std,
+        x: x_std.as_ref(),
+        z: z_std.as_ref(),
+        beta_init: &beta_2sls_std,
+        vcov_spec: ctx.vcov_spec,
+        config: ctx.config,
+        df_resid_vcov: ctx.df_resid_vcov,
+    };
+    let (beta_init_std, _, _, _) = solve_iv_gmm(&std_ctx, 2)?;
+
+    let ztx_std = mat_t_mul(z_std.as_ref(), x_std.as_ref());
     let obj = CueObjective {
-        y: ctx.y,
-        x: ctx.x,
-        z: ctx.z,
+        y: &y_std,
+        x: x_std.as_ref(),
+        z: z_std.as_ref(),
+        ztx: ztx_std.clone(),
         vcov_spec: ctx.vcov_spec,
         df_resid: ctx.df_resid_vcov,
     };
-    let init_val = obj.value(&beta_init)?;
-    let fd_obj = FiniteDiffObjective::new(&obj);
+    let init_val = obj.value(&beta_init_std)?;
+    let opt_cfg = OptimConfig {
+        max_iter: ctx.config.max_iter.max(100),
+        grad_tol: ctx.config.tol.min(1e-10),
+        f_tol: 1e-15,
+        x_tol: 1e-13,
+    };
+
+    let mut best_x = beta_init_std.clone();
+    let mut best_val = init_val;
+
+    if k <= 64
+        && let Ok(res) = minimize_bfgs(&obj, &beta_init_std, &opt_cfg)
+        && res.value.is_finite()
+        && res.value < best_val
+    {
+        best_x = res.x;
+        best_val = res.value;
+    }
+
     let lbfgs_cfg = LbfgsConfig {
-        optim: OptimConfig {
-            max_iter: ctx.config.max_iter,
-            grad_tol: ctx.config.tol.max(1e-9),
-            f_tol: 1e-13,
-            x_tol: 1e-12,
-        },
+        optim: opt_cfg,
         ..LbfgsConfig::default()
     };
+    if let Ok(res) = minimize_lbfgs(&obj, &best_x, &lbfgs_cfg)
+        && res.value.is_finite()
+        && res.value < best_val
+    {
+        best_x = res.x;
+        best_val = res.value;
+    }
 
-    let (beta_cue, q_obj) = match minimize_lbfgs(&fd_obj, &beta_init, &lbfgs_cfg) {
-        Ok(res) if res.value.is_finite() && res.value <= init_val + 1e-9 => (res.x, res.value),
-        _ => (beta_init, init_val),
-    };
+    // Map parameter vector and covariance cleanly back to original scale.
+    let beta_cue: Vec<f64> = best_x
+        .iter()
+        .zip(sx.iter())
+        .map(|(&b, &s)| b * sy / s)
+        .collect();
 
-    let resid = compute_resid(ctx.y, ctx.x, &beta_cue);
-    let (s_final, df_t) = compute_moment_cov(ctx.z, &resid, ctx.vcov_spec, ctx.df_resid_vcov)?;
-    let w_final = invert_symmetric(s_final.as_ref())?;
-    let ztx = mat_t_mul(ctx.z, ctx.x);
-    let wztx = mat_mul(w_final.as_ref(), ztx.as_ref());
-    let mut denom = mat_t_mul(ztx.as_ref(), wztx.as_ref());
-    symmetrize(&mut denom);
-    let vcov = invert_symmetric(denom.as_ref())?;
+    let resid_std = compute_resid(&y_std, x_std.as_ref(), &best_x);
+    let (s_final_std, df_t) =
+        compute_moment_cov(z_std.as_ref(), &resid_std, ctx.vcov_spec, ctx.df_resid_vcov)?;
+    let w_final_std = invert_symmetric(s_final_std.as_ref())?;
+    let wztx_std = mat_mul(w_final_std.as_ref(), ztx_std.as_ref());
+    let mut denom_std = mat_t_mul(ztx_std.as_ref(), wztx_std.as_ref());
+    symmetrize(&mut denom_std);
+    let vcov_std = invert_symmetric(denom_std.as_ref())?;
+    let mut vcov = Mat::from_fn(k, k, |i, j| vcov_std[(i, j)] * (sy * sy) / (sx[i] * sx[j]));
+    symmetrize(&mut vcov);
 
-    Ok((beta_cue, vcov, df_t, q_obj))
+    Ok((beta_cue, vcov, df_t, best_val))
 }
 
 struct IvDiagInputs<'a> {
@@ -1345,6 +1791,34 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         None
     };
 
+    // 5b. Centered Hansen J overidentification test using demeaned moment scores g_i - g_bar.
+    let centered_j_test = if l2 > k2 {
+        let df_overid = (l2 - k2) as f64;
+        let (s_cent, _) = compute_moment_cov_ext(
+            inp.z_full,
+            inp.resid,
+            inp.vcov_spec,
+            inp.df_resid_vcov,
+            true,
+        )?;
+        let (s_cent_pinv, _) = psd_pinv_with_rank(s_cent.as_ref(), 1e-10)?;
+        let g_vec = mat_t_vec_mul(inp.z_full, inp.resid);
+        let j_cent = quad_form(&g_vec, s_cent_pinv.as_ref()).max(0.0);
+        let p_val = chi2_sf(j_cent, df_overid)?;
+        Some(HypothesisTest {
+            test_name: "Centered Hansen J overidentification test".to_owned(),
+            statistic: j_cent,
+            p_value: p_val,
+            df: Some(df_overid),
+            alternative: Alternative::Greater,
+            estimate: None,
+            null_value: Some(0.0),
+            conf_int: None,
+        })
+    } else {
+        None
+    };
+
     // 6. Wu-Hausman / Wooldridge control-function endogeneity test.
     // Regress y on [x_exog, x_endog, v_hat] where v_hat = x_endog - x_hat_endog.
     let v_endog = Mat::from_fn(n, k2, |i, j| inp.x_endog[(i, j)] - inp.x_hat[(i, k1 + j)]);
@@ -1410,6 +1884,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         anderson_rubin_ci,
         anderson_rubin_ci_unbounded,
         overid_test,
+        centered_j_test,
         endogeneity_test,
     })
 }
@@ -1664,4 +2139,387 @@ fn compute_anderson_rubin_ci_1d(
     } else {
         Ok((None, false))
     }
+}
+
+/// Core GMM C-statistic (Difference-in-Sargan / Difference-in-Hansen $J$) computation using
+/// the full-model moment covariance $\hat{S}_{\text{full}}$ and its principal submatrix
+/// $\hat{S}_{\text{sub}} = \hat{S}_{\text{full}}[\text{kept}, \text{kept}]$.
+fn compute_gmm_c_stat_core(
+    y: &[f64],
+    x: MatRef<'_, f64>,
+    z_full: MatRef<'_, f64>,
+    kept_cols: &[usize],
+    vcov_spec: &PanelVcovSpec,
+    df_resid_vcov: f64,
+    test_name: &str,
+) -> SoResult<HypothesisTest> {
+    let n = y.len();
+    let k = x.ncols();
+    let l_full = z_full.ncols();
+    let l_sub = kept_cols.len();
+    if l_sub >= l_full {
+        return Err(SoError::InvalidInput(
+            "C-statistic requires at least one tested orthogonality restriction".to_owned(),
+        ));
+    }
+    if l_sub < k {
+        return Err(SoError::InvalidInput(format!(
+            "C-statistic restricted model is underidentified: {l_sub} remaining instrument(s) < {k} regressor(s)"
+        )));
+    }
+    let q = l_full - l_sub;
+
+    // Step 1: 1st-stage 2SLS on full instrument matrix Z_full to form consistent S_full.
+    let qr_zf = ColPivQrSolver::factor(z_full, None)?;
+    if qr_zf.rank() < k {
+        return Err(SoError::SingularMatrix(format!(
+            "C-statistic full instrument matrix has rank {} < {k} regressors",
+            qr_zf.rank()
+        )));
+    }
+    let pi_full = qr_zf.solve_ls_mat(x)?;
+    let x_hat_full = mat_mul(z_full, pi_full.as_ref());
+    let qr_xh = ColPivQrSolver::factor(x_hat_full.as_ref(), None)?;
+    let beta_1 = col_to_vec(qr_xh.solve_ls(col_ref_from_slice(y))?.as_ref());
+    let resid_1 = compute_resid(y, x, &beta_1);
+
+    // Step 2: 2-step GMM on full moment set using W_full = S_full^{-1}.
+    let (s_full, _) = compute_moment_cov(z_full, &resid_1, vcov_spec, df_resid_vcov)?;
+    let w_full = invert_symmetric(s_full.as_ref())?;
+    let ztx_full = mat_t_mul(z_full, x);
+    let zty_full = mat_t_vec_mul(z_full, y);
+    let wztx_f = mat_mul(w_full.as_ref(), ztx_full.as_ref());
+    let mut denom_f = mat_t_mul(ztx_full.as_ref(), wztx_f.as_ref());
+    symmetrize(&mut denom_f);
+    let bread_f = invert_symmetric(denom_f.as_ref())?;
+    let wzty_f = mat_vec_mul(w_full.as_ref(), &zty_full);
+    let rhs_f = mat_t_vec_mul(ztx_full.as_ref(), &wzty_f);
+    let beta_full = mat_vec_mul(bread_f.as_ref(), &rhs_f);
+    let resid_full = compute_resid(y, x, &beta_full);
+    let g_full = mat_t_vec_mul(z_full, &resid_full);
+    let j_full = quad_form(&g_full, w_full.as_ref()).max(0.0);
+
+    // Step 3: Restricted GMM using W_sub = (S_full[kept, kept])^{-1} (guarantees J_full >= J_sub).
+    let z_sub = Mat::from_fn(n, l_sub, |i, j| z_full[(i, kept_cols[j])]);
+    let mut s_sub = Mat::from_fn(l_sub, l_sub, |r, c| s_full[(kept_cols[r], kept_cols[c])]);
+    symmetrize(&mut s_sub);
+    let w_sub = invert_symmetric(s_sub.as_ref())?;
+    let ztx_sub = mat_t_mul(z_sub.as_ref(), x);
+    let zty_sub = mat_t_vec_mul(z_sub.as_ref(), y);
+    let wztx_s = mat_mul(w_sub.as_ref(), ztx_sub.as_ref());
+    let mut denom_s = mat_t_mul(ztx_sub.as_ref(), wztx_s.as_ref());
+    symmetrize(&mut denom_s);
+    let bread_s = invert_symmetric(denom_s.as_ref())?;
+    let wzty_s = mat_vec_mul(w_sub.as_ref(), &zty_sub);
+    let rhs_s = mat_t_vec_mul(ztx_sub.as_ref(), &wzty_s);
+    let beta_sub = mat_vec_mul(bread_s.as_ref(), &rhs_s);
+    let resid_sub = compute_resid(y, x, &beta_sub);
+    let g_sub = mat_t_vec_mul(z_sub.as_ref(), &resid_sub);
+    let j_sub = quad_form(&g_sub, w_sub.as_ref()).max(0.0);
+
+    let stat = (j_full - j_sub).max(0.0);
+    let df = q as f64;
+    let p_value = chi2_sf(stat, df)?;
+    Ok(HypothesisTest {
+        test_name: test_name.to_owned(),
+        statistic: stat,
+        p_value,
+        df: Some(df),
+        alternative: Alternative::Greater,
+        estimate: None,
+        null_value: Some(0.0),
+        conf_int: None,
+    })
+}
+
+/// Prepare whitened IV matrices and active VCOV / degrees of freedom for standalone C-statistic tests.
+type CStatPrepared = (
+    Vec<f64>,
+    Option<Mat<f64>>,
+    Mat<f64>,
+    Mat<f64>,
+    PanelVcovSpec,
+    f64,
+);
+
+fn prepare_c_stat_inputs(
+    y: &[f64],
+    x_exog: Option<MatRef<'_, f64>>,
+    x_endog: MatRef<'_, f64>,
+    z_excl: MatRef<'_, f64>,
+    config: &IvConfig,
+) -> SoResult<CStatPrepared> {
+    config.validate()?;
+    let n_input = y.len();
+    if n_input == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "c_statistic".to_owned(),
+            required: 2,
+            actual: 0,
+        });
+    }
+    validate_finite_slice("y", y)?;
+    if x_endog.nrows() != n_input || x_endog.ncols() == 0 {
+        return Err(SoError::DimensionMismatch {
+            context: "c_statistic x_endog".to_owned(),
+            expected: n_input,
+            actual: x_endog.nrows(),
+        });
+    }
+    if z_excl.nrows() != n_input || z_excl.ncols() == 0 {
+        return Err(SoError::DimensionMismatch {
+            context: "c_statistic z_excl".to_owned(),
+            expected: n_input,
+            actual: z_excl.nrows(),
+        });
+    }
+    validate_finite_mat("x_endog", x_endog)?;
+    validate_finite_mat("z_excl", z_excl)?;
+    if let Some(xe) = x_exog {
+        if xe.nrows() != n_input {
+            return Err(SoError::DimensionMismatch {
+                context: "c_statistic x_exog rows".to_owned(),
+                expected: n_input,
+                actual: xe.nrows(),
+            });
+        }
+        validate_finite_mat("x_exog", xe)?;
+    }
+    if let Some(ref w) = config.weights {
+        if w.len() != n_input {
+            return Err(SoError::DimensionMismatch {
+                context: "c_statistic weights".to_owned(),
+                expected: n_input,
+                actual: w.len(),
+            });
+        }
+        validate_finite_slice("weights", w)?;
+        for (i, &wi) in w.iter().enumerate() {
+            if wi < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "c_statistic weight at index {i} must be non-negative, got {wi}"
+                )));
+            }
+        }
+    }
+
+    let fe_vecs = config.fe_groups.as_deref().unwrap_or(&[]);
+    let (
+        y_act,
+        x_exog_act,
+        x_endog_act,
+        z_excl_act,
+        active_indices,
+        active_weights,
+        absorbed_dof,
+        _,
+    ) = prepare_iv_matrices(y, x_exog, x_endog, z_excl, fe_vecs, config)?;
+
+    let n = y_act.len();
+    let k = x_exog_act.as_ref().map_or(0, Mat::ncols) + x_endog_act.ncols();
+    if n <= k + absorbed_dof {
+        return Err(SoError::InsufficientObservations {
+            context: "c_statistic residual degrees of freedom".to_owned(),
+            required: k + absorbed_dof + 1,
+            actual: n,
+        });
+    }
+    let active_vcov = config.vcov.subset(&active_indices, n_input)?;
+    let fe_refs_orig: Vec<&[usize]> = fe_vecs.iter().map(Vec::as_slice).collect();
+
+    let sqrt_w: Option<Vec<f64>> = active_weights
+        .as_ref()
+        .map(|w| w.iter().map(|&wi| wi.sqrt()).collect());
+    let y_w: Vec<f64> = match &sqrt_w {
+        Some(sw) => y_act
+            .iter()
+            .zip(sw.iter())
+            .map(|(&yi, &s)| s * yi)
+            .collect(),
+        None => y_act,
+    };
+    let x_exog_w = x_exog_act.map(|m| scale_rows(m.as_ref(), sqrt_w.as_deref()));
+    let x_endog_w = scale_rows(x_endog_act.as_ref(), sqrt_w.as_deref());
+    let z_excl_w = scale_rows(z_excl_act.as_ref(), sqrt_w.as_deref());
+
+    let df_resid_vcov = compute_iv_vcov_df(
+        n,
+        k,
+        absorbed_dof,
+        &fe_refs_orig,
+        &active_indices,
+        &active_vcov,
+        config.nested_fe_dof_adjust,
+    )?;
+
+    Ok((
+        y_w,
+        x_exog_w,
+        x_endog_w,
+        z_excl_w,
+        active_vcov,
+        df_resid_vcov,
+    ))
+}
+
+/// GMM C-statistic (Difference-in-Sargan / Difference-in-Hansen $J$ test) testing the
+/// exogeneity of a suspect subset of excluded instruments `suspect_indices` (indices into
+/// `0..z_excl.ncols()`).
+///
+/// Computes $C = J_{\text{full}} - J_{\text{restricted}} \sim \chi^2_{q}$ using the
+/// full-model moment covariance matrix $\hat{S}_{\text{full}}$ and its principal submatrix
+/// $\hat{S}_{\text{sub}}$, guaranteeing $C \ge 0$ in finite samples.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if `suspect_indices` is empty, has duplicate or out-of-range indices,
+/// leaves fewer remaining excluded instruments than endogenous regressors, or fails matrix inversion.
+pub fn c_statistic(
+    y: &[f64],
+    x_exog: Option<MatRef<'_, f64>>,
+    x_endog: MatRef<'_, f64>,
+    z_excl: MatRef<'_, f64>,
+    suspect_indices: &[usize],
+    config: &IvConfig,
+) -> SoResult<HypothesisTest> {
+    let l2 = z_excl.ncols();
+    let k2 = x_endog.ncols();
+    if suspect_indices.is_empty() {
+        return Err(SoError::InvalidInput(
+            "c_statistic requires at least one suspect instrument index".to_owned(),
+        ));
+    }
+    let mut suspect_set = BTreeSet::new();
+    for &idx in suspect_indices {
+        if idx >= l2 {
+            return Err(SoError::InvalidInput(format!(
+                "c_statistic suspect index {idx} out of range for z_excl with {l2} column(s)"
+            )));
+        }
+        if !suspect_set.insert(idx) {
+            return Err(SoError::InvalidInput(format!(
+                "c_statistic contains duplicate suspect instrument index {idx}"
+            )));
+        }
+    }
+    if l2 - suspect_set.len() < k2 {
+        return Err(SoError::InvalidInput(format!(
+            "c_statistic restricted model underidentified: {} remaining excluded instrument(s) < {k2} endogenous regressor(s)",
+            l2 - suspect_set.len()
+        )));
+    }
+
+    let (y_w, x_exog_w, x_endog_w, z_excl_w, active_vcov, df_resid_vcov) =
+        prepare_c_stat_inputs(y, x_exog, x_endog, z_excl, config)?;
+    let k1 = x_exog_w.as_ref().map_or(0, Mat::ncols);
+    let x_mat = hcat_opt(x_exog_w.as_ref().map(Mat::as_ref), x_endog_w.as_ref());
+    let z_full = hcat_opt(x_exog_w.as_ref().map(Mat::as_ref), z_excl_w.as_ref());
+
+    let mut kept_cols = Vec::with_capacity(k1 + l2 - suspect_set.len());
+    for j in 0..k1 {
+        kept_cols.push(j);
+    }
+    for j in 0..l2 {
+        if !suspect_set.contains(&j) {
+            kept_cols.push(k1 + j);
+        }
+    }
+
+    compute_gmm_c_stat_core(
+        &y_w,
+        x_mat.as_ref(),
+        z_full.as_ref(),
+        &kept_cols,
+        &active_vcov,
+        df_resid_vcov,
+        "GMM C-statistic (instrument exogeneity)",
+    )
+}
+
+/// GMM C-statistic endogeneity test (`linearmodels.iv.IVGMMResults.c_stat` parity) testing
+/// whether the endogenous regressors indexed by `tested_endog_indices` (or all endogenous
+/// regressors if `None`) can be treated as exogenous.
+///
+/// Forms the full moment set $Z_{\text{full}} = [X_{\text{exog}}, X_{\text{tested}}, Z_{\text{excl}}]$
+/// and compares $J_{\text{full}}$ against $J_{\text{original}}$ on $[X_{\text{exog}}, Z_{\text{excl}}]$
+/// using the shared full-model moment covariance $\hat{S}_{\text{full}}$.
+///
+/// # Errors
+///
+/// Returns [`SoError`] on invalid indices, underidentification, or singular moment covariance.
+pub fn endogeneity_c_statistic(
+    y: &[f64],
+    x_exog: Option<MatRef<'_, f64>>,
+    x_endog: MatRef<'_, f64>,
+    z_excl: MatRef<'_, f64>,
+    tested_endog_indices: Option<&[usize]>,
+    config: &IvConfig,
+) -> SoResult<HypothesisTest> {
+    let k2 = x_endog.ncols();
+    let l2 = z_excl.ncols();
+    if l2 < k2 {
+        return Err(SoError::InvalidInput(format!(
+            "endogeneity_c_statistic order condition violated: {l2} excluded instrument(s) < {k2} endogenous regressor(s)"
+        )));
+    }
+    let tested: Vec<usize> = match tested_endog_indices {
+        Some(idxs) => {
+            if idxs.is_empty() {
+                return Err(SoError::InvalidInput(
+                    "endogeneity_c_statistic requires at least one tested endogenous index"
+                        .to_owned(),
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for &idx in idxs {
+                if idx >= k2 {
+                    return Err(SoError::InvalidInput(format!(
+                        "endogeneity_c_statistic index {idx} out of range for x_endog with {k2} column(s)"
+                    )));
+                }
+                if !seen.insert(idx) {
+                    return Err(SoError::InvalidInput(format!(
+                        "endogeneity_c_statistic contains duplicate index {idx}"
+                    )));
+                }
+            }
+            idxs.to_vec()
+        }
+        None => (0..k2).collect(),
+    };
+
+    let (y_w, x_exog_w, x_endog_w, z_excl_w, active_vcov, df_resid_vcov) =
+        prepare_c_stat_inputs(y, x_exog, x_endog, z_excl, config)?;
+    let n = y_w.len();
+    let k1 = x_exog_w.as_ref().map_or(0, Mat::ncols);
+    let n_tested = tested.len();
+
+    let x_mat = hcat_opt(x_exog_w.as_ref().map(Mat::as_ref), x_endog_w.as_ref());
+    // Z_full = [x_exog, tested_endog, z_excl]
+    let z_full = Mat::from_fn(n, k1 + n_tested + l2, |i, j| {
+        if j < k1 {
+            x_exog_w.as_ref().map_or(0.0, |m| m[(i, j)])
+        } else if j < k1 + n_tested {
+            x_endog_w[(i, tested[j - k1])]
+        } else {
+            z_excl_w[(i, j - k1 - n_tested)]
+        }
+    });
+    let mut kept_cols = Vec::with_capacity(k1 + l2);
+    for j in 0..k1 {
+        kept_cols.push(j);
+    }
+    for j in 0..l2 {
+        kept_cols.push(k1 + n_tested + j);
+    }
+
+    compute_gmm_c_stat_core(
+        &y_w,
+        x_mat.as_ref(),
+        z_full.as_ref(),
+        &kept_cols,
+        &active_vcov,
+        df_resid_vcov,
+        "GMM C-statistic (regressor endogeneity)",
+    )
 }

@@ -14,7 +14,9 @@ use so_linalg::{
 use so_optim::brent_min;
 
 use crate::glm::{GlmFamily, GlmLink};
-use crate::utils::{invert_symmetric_matrix, mat_vec_mul, median, norm_pdf, symmetrize};
+use crate::utils::{
+    invert_symmetric_matrix, mat_mul, mat_t_mul, mat_vec_mul, median, norm_pdf, symmetrize,
+};
 
 // ============================================================================
 // 1. Cleveland (1979) LOWESS (Locally Weighted Scatterplot Smoothing)
@@ -176,7 +178,7 @@ pub fn lowess(
     let xs: Vec<f64> = order.iter().map(|&i| x[i]).collect();
     let ys: Vec<f64> = order.iter().map(|&i| y[i]).collect();
 
-    let span = (((frac * (n as f64)).ceil() as usize).max(degree + 1)).min(n);
+    let span = (((frac * (n as f64) + 1e-10).floor() as usize).max(degree + 1)).min(n);
 
     // Precompute O(n) sliding nearest-neighbor window [left_i, right_i] for each sorted x_i.
     let mut windows = Vec::with_capacity(n);
@@ -1074,6 +1076,29 @@ impl GamFit {
     }
 }
 
+/// Construct the exact orthonormal $k \times (k - 1)$ Householder nullspace basis $Z$
+/// satisfying `col_means^T Z = 0` (Wood / `mgcv` sum-to-zero smooth identifiability constraint).
+///
+/// Projecting each smooth block $B_s \mapsto B_s Z_s$ and penalty $S_s \mapsto Z_s^\top S_s Z_s$
+/// removes the constant vector $\mathbf{1}_k$ from the smooth basis span without ridge drift.
+fn sum_to_zero_nullspace(col_means: &[f64]) -> Mat<f64> {
+    let k = col_means.len();
+    let km1 = k.saturating_sub(1);
+    let norm = col_means.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    if norm <= 1e-15 || km1 == 0 {
+        return Mat::from_fn(k, km1, |i, j| if i == j + 1 { 1.0 } else { 0.0 });
+    }
+    let mut v = col_means.to_vec();
+    v[0] += norm.copysign(col_means[0]);
+    let v_norm2: f64 = v.iter().map(|&x| x * x).sum();
+    let beta = 2.0 / v_norm2;
+    Mat::from_fn(k, km1, |i, j| {
+        let col = j + 1;
+        let delta = if i == col { 1.0 } else { 0.0 };
+        delta - beta * v[i] * v[col]
+    })
+}
+
 /// Build the $k \times k$ 2nd-order difference roughness penalty $P = D_2^\top D_2$.
 fn second_diff_penalty(k: usize) -> Mat<f64> {
     let mut p_mat = Mat::<f64>::zeros(k, k);
@@ -1127,13 +1152,14 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
     let p_tot = design.ncols();
     let nf = n as f64;
 
-    // Assemble block-diagonal penalty matrix P_tot = diag(0, lambda_s * P_s) + tiny ridge on smooth blocks for rank safety.
+    // Assemble block-diagonal penalty matrix P_tot = diag(0, lambda_s * Z_s^T S_s Z_s).
+    // The exact Householder sum-to-zero projection removes the constant nullspace cleanly
+    // without requiring an artificial ridge that would introduce PIRLS drift.
     let mut p_tot_mat = Mat::<f64>::zeros(p_tot, p_tot);
     for (s_idx, (p_s, &off)) in penalties.iter().zip(offsets.iter()).enumerate() {
         let k = p_s.nrows();
         let lam = lambdas[s_idx];
         for i in 0..k {
-            p_tot_mat[(off + i, off + i)] += 1e-9;
             for j in 0..k {
                 p_tot_mat[(off + i, off + j)] += lam * p_s[(i, j)];
             }
@@ -1360,11 +1386,12 @@ impl GamModel {
             validate_finite_slice("x_smooth", xs)?;
         }
 
-        // Fit centered B-spline bases and 2nd-order difference penalties for each smooth term.
+        // Fit B-spline bases and exact Householder sum-to-zero projected blocks/penalties.
         let nf = n as f64;
         let mut bases = Vec::with_capacity(s_count);
         let mut basis_col_means = Vec::with_capacity(s_count);
-        let mut raw_mats = Vec::with_capacity(s_count);
+        let mut z_bases = Vec::with_capacity(s_count);
+        let mut proj_mats = Vec::with_capacity(s_count);
         let mut penalties = Vec::with_capacity(s_count);
         let mut offsets = Vec::with_capacity(s_count);
         let mut p_tot = 1usize;
@@ -1381,26 +1408,34 @@ impl GamModel {
                 }
                 *slot = sum / nf;
             }
+            let z_s = sum_to_zero_nullspace(&means);
+            let b_proj = mat_mul(mat.as_ref(), z_s.as_ref());
+            let s_raw = second_diff_penalty(k);
+            let sz = mat_mul(s_raw.as_ref(), z_s.as_ref());
+            let mut s_proj = mat_t_mul(z_s.as_ref(), sz.as_ref());
+            symmetrize(&mut s_proj);
+
+            let km1 = z_s.ncols();
             offsets.push(p_tot);
-            p_tot += k;
-            penalties.push(second_diff_penalty(k));
+            p_tot += km1;
+            penalties.push(s_proj);
             bases.push(basis);
             basis_col_means.push(means);
-            raw_mats.push(mat);
+            z_bases.push(z_s);
+            proj_mats.push(b_proj);
         }
 
-        // Assemble full design matrix [1, B_1 - mean_1, ..., B_S - mean_S].
+        // Assemble full reduced design matrix [1, B_1 Z_1, ..., B_S Z_S].
         let mut design = Mat::<f64>::zeros(n, p_tot);
         for i in 0..n {
             design[(i, 0)] = 1.0;
         }
-        for (s_idx, mat) in raw_mats.iter().enumerate() {
+        for (s_idx, b_proj) in proj_mats.iter().enumerate() {
             let off = offsets[s_idx];
-            let means = &basis_col_means[s_idx];
-            let k = means.len();
-            for i in 0..n {
-                for (j, &mj) in means.iter().enumerate().take(k) {
-                    design[(i, off + j)] = mat[(i, j)] - mj;
+            let km1 = b_proj.ncols();
+            for j in 0..km1 {
+                for i in 0..n {
+                    design[(i, off + j)] = b_proj[(i, j)];
                 }
             }
         }
@@ -1490,9 +1525,10 @@ impl GamModel {
 
         let intercept = sol.beta[0];
         let mut smooth_coefs = Vec::with_capacity(s_count);
-        for (p_s, &off) in penalties.iter().zip(offsets.iter()) {
-            let k = p_s.nrows();
-            smooth_coefs.push(sol.beta[off..off + k].to_vec());
+        for (z_s, &off) in z_bases.iter().zip(offsets.iter()) {
+            let km1 = z_s.ncols();
+            let gamma_full = mat_vec_mul(z_s.as_ref(), &sol.beta[off..off + km1]);
+            smooth_coefs.push(gamma_full);
         }
 
         Ok(GamFit {

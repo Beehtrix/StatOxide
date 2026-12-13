@@ -19,13 +19,13 @@ use so_core::{ColumnView, SoRng, Table};
 use so_linalg::Mat;
 use so_multivar::{
     BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
-    FactorAnalysis, FactorMethod, FactorRotation, FactorScoreMethod, GaussianCopula,
-    GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, GraphicalLassoResult,
-    HenzeZirklerResult, HotellingResult, LdaModel, ManovaResult, ManovaStat, MardiaTestResult,
-    MeanResidualLifePoint, Pca, ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult,
-    SemConfig, SemEstimator, SemFit, SemModel, SemModelSpec, SemOperator, SemSeKind,
-    ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate, VineCopula, VineCriterion,
-    VineStructure,
+    FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod, FastIca,
+    FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit,
+    GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun, LdaModel,
+    ManovaResult, ManovaStat, MardiaTestResult, MeanResidualLifePoint, Pca, PlsRegression,
+    ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator, SemFit,
+    SemModel, SemModelSpec, SemOperator, SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula,
+    TailIndexEstimate, VineCopula, VineCriterion, VineStructure,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -262,6 +262,42 @@ fn evt_method_label(m: EvtMethod) -> &'static str {
     }
 }
 
+fn parse_ica_algorithm(name: &str) -> PyResult<IcaAlgorithm> {
+    match name.to_ascii_lowercase().as_str() {
+        "parallel" | "symmetric" => Ok(IcaAlgorithm::Parallel),
+        "deflation" | "sequential" => Ok(IcaAlgorithm::Deflation),
+        other => Err(PyValueError::new_err(format!(
+            "invalid FastICA algorithm `{other}` (expected 'parallel' or 'deflation')"
+        ))),
+    }
+}
+
+fn ica_algorithm_label(a: IcaAlgorithm) -> &'static str {
+    match a {
+        IcaAlgorithm::Parallel => "parallel",
+        IcaAlgorithm::Deflation => "deflation",
+    }
+}
+
+fn parse_ica_fun(name: &str) -> PyResult<IcaFun> {
+    match name.to_ascii_lowercase().as_str() {
+        "logcosh" | "log_cosh" | "tanh" => Ok(IcaFun::Logcosh),
+        "exp" | "gauss" | "gaussian" => Ok(IcaFun::Exp),
+        "cube" | "cubic" | "kurtosis" => Ok(IcaFun::Cube),
+        other => Err(PyValueError::new_err(format!(
+            "invalid FastICA fun `{other}` (expected 'logcosh', 'exp', or 'cube')"
+        ))),
+    }
+}
+
+fn ica_fun_label(f: IcaFun) -> &'static str {
+    match f {
+        IcaFun::Logcosh => "logcosh",
+        IcaFun::Exp => "exp",
+        IcaFun::Cube => "cube",
+    }
+}
+
 fn table_to_sem_matrix(table: &Table, spec: &SemModelSpec) -> PyResult<(Mat<f64>, Vec<String>)> {
     let view = table.as_view();
     let n = view.nrows();
@@ -445,13 +481,15 @@ fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyD
 
 /// Fit exact thin-SVD Principal Component Analysis.
 #[pyfunction]
-#[pyo3(signature = (x, n_components = None, center = true, scale = false))]
+#[pyo3(signature = (x, n_components = None, center = true, scale = false, x_new = None, scores_new = None))]
 fn fit_pca<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
     n_components: Option<usize>,
     center: bool,
     scale: bool,
+    x_new: Option<&Bound<'py, PyAny>>,
+    scores_new: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !center {
         return Err(PyValueError::new_err(
@@ -460,9 +498,40 @@ fn fit_pca<'py>(
     }
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
+    let xnh = match x_new {
+        Some(xn) => Some(Array2F64::extract(xn)?),
+        None => None,
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let snh = match scores_new {
+        Some(sn) => Some(extract_design_2d(sn)?),
+        None => None,
+    };
+    let snref = match &snh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
     let k = n_components.unwrap_or_else(|| xref.nrows().min(xref.ncols()));
-    let fit: Pca = py
-        .detach(|| Pca::fit(xref, k, scale))
+    let (fit, transformed, reconstructed, inv_transformed) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = Pca::fit(xref, k, scale)?;
+            let (tr, rec) = match xnref {
+                Some(xn) => {
+                    let tr = fit.transform(xn)?;
+                    let rec = fit.inverse_transform(tr.as_ref())?;
+                    (Some(tr), Some(rec))
+                }
+                None => (None, None),
+            };
+            let inv = match snref {
+                Some(sn) => Some(fit.inverse_transform(sn)?),
+                None => None,
+            };
+            Ok((fit, tr, rec, inv))
+        })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
@@ -488,12 +557,28 @@ fn fit_pca<'py>(
     out.set_item("loadings", mat_to_pyarray2(py, fit.loadings.as_ref())?)?;
     out.set_item("mean", vec_f64_to_pyarray1(py, fit.mean))?;
     out.set_item("scale", vec_f64_to_pyarray1(py, fit.scale))?;
+    match transformed {
+        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed", py.None())?,
+    }
+    match reconstructed {
+        Some(m) => out.set_item("reconstructed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("reconstructed", py.None())?,
+    }
+    match inv_transformed {
+        Some(m) => out.set_item("inverse_transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("inverse_transformed", py.None())?,
+    }
     Ok(out)
 }
 
 /// Fit Halko–Martinsson–Tropp (2011) Randomized PCA.
 #[pyfunction]
-#[pyo3(signature = (x, n_components, n_oversamples = 10, n_iter = 4, seed = 42))]
+#[pyo3(signature = (x, n_components, n_oversamples = 10, n_iter = 4, seed = 42, x_new = None, scores_new = None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches RandomizedPca parameters plus optional out-of-sample transform and reconstruction"
+)]
 fn fit_randomized_pca<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
@@ -501,11 +586,44 @@ fn fit_randomized_pca<'py>(
     n_oversamples: usize,
     n_iter: usize,
     seed: u64,
+    x_new: Option<&Bound<'py, PyAny>>,
+    scores_new: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
-    let fit: RandomizedPca = py
-        .detach(|| RandomizedPca::fit(xref, n_components, n_oversamples, n_iter, seed))
+    let xnh = match x_new {
+        Some(xn) => Some(Array2F64::extract(xn)?),
+        None => None,
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let snh = match scores_new {
+        Some(sn) => Some(extract_design_2d(sn)?),
+        None => None,
+    };
+    let snref = match &snh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let (fit, transformed, reconstructed, inv_transformed) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = RandomizedPca::fit(xref, n_components, n_oversamples, n_iter, seed)?;
+            let (tr, rec) = match xnref {
+                Some(xn) => {
+                    let tr = fit.transform(xn)?;
+                    let rec = fit.inverse_transform(tr.as_ref())?;
+                    (Some(tr), Some(rec))
+                }
+                None => (None, None),
+            };
+            let inv = match snref {
+                Some(sn) => Some(fit.inverse_transform(sn)?),
+                None => None,
+            };
+            Ok((fit, tr, rec, inv))
+        })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
@@ -529,18 +647,31 @@ fn fit_randomized_pca<'py>(
     out.set_item("scores", mat_to_pyarray2(py, fit.scores.as_ref())?)?;
     out.set_item("loadings", mat_to_pyarray2(py, fit.loadings.as_ref())?)?;
     out.set_item("mean", vec_f64_to_pyarray1(py, fit.mean))?;
+    match transformed {
+        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed", py.None())?,
+    }
+    match reconstructed {
+        Some(m) => out.set_item("reconstructed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("reconstructed", py.None())?,
+    }
+    match inv_transformed {
+        Some(m) => out.set_item("inverse_transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("inverse_transformed", py.None())?,
+    }
     Ok(out)
 }
 
 /// Fit Probabilistic PCA (Tipping & Bishop 1999 closed-form MLE).
 #[pyfunction]
-#[pyo3(signature = (x, n_components, max_iter = 200, tol = 1e-6))]
+#[pyo3(signature = (x, n_components, max_iter = 200, tol = 1e-6, x_new = None))]
 fn fit_probabilistic_pca<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
     n_components: usize,
     max_iter: usize,
     tol: f64,
+    x_new: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if max_iter == 0 {
         return Err(PyValueError::new_err("max_iter must be at least 1"));
@@ -550,11 +681,23 @@ fn fit_probabilistic_pca<'py>(
     }
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
-    let (fit, cov): (ProbabilisticPca, Mat<f64>) = py
+    let xnh = match x_new {
+        Some(xn) => Some(Array2F64::extract(xn)?),
+        None => None,
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let (fit, cov, transformed) = py
         .detach(|| -> so_core::SoResult<_> {
             let fit = ProbabilisticPca::fit(xref, n_components)?;
             let cov = fit.covariance();
-            Ok((fit, cov))
+            let tr = match xnref {
+                Some(xn) => Some(fit.transform(xn)?),
+                None => None,
+            };
+            Ok((fit, cov, tr))
         })
         .map_err(so_err_to_py)?;
 
@@ -570,12 +713,16 @@ fn fit_probabilistic_pca<'py>(
     out.set_item("aic", fit.aic)?;
     out.set_item("bic", fit.bic)?;
     out.set_item("scores", mat_to_pyarray2(py, fit.scores.as_ref())?)?;
+    match transformed {
+        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed", py.None())?,
+    }
     Ok(out)
 }
 
 /// Fit Sparse PCA (Zou–Hastie–Tibshirani 2006).
 #[pyfunction]
-#[pyo3(signature = (x, n_components, alpha = 0.1, max_iter = 100, tol = 1e-5))]
+#[pyo3(signature = (x, n_components, alpha = 0.1, max_iter = 100, tol = 1e-5, x_new = None))]
 fn fit_sparse_pca<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
@@ -583,14 +730,30 @@ fn fit_sparse_pca<'py>(
     alpha: f64,
     max_iter: usize,
     tol: f64,
+    x_new: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !tol.is_finite() || tol <= 0.0 {
         return Err(PyValueError::new_err("tol must be finite and positive"));
     }
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
-    let fit: SparsePca = py
-        .detach(|| SparsePca::fit(xref, n_components, alpha, max_iter))
+    let xnh = match x_new {
+        Some(xn) => Some(Array2F64::extract(xn)?),
+        None => None,
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let (fit, transformed) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = SparsePca::fit_with_tol(xref, n_components, alpha, max_iter, tol)?;
+            let tr = match xnref {
+                Some(xn) => Some(fit.transform(xn)?),
+                None => None,
+            };
+            Ok((fit, tr))
+        })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
@@ -611,6 +774,10 @@ fn fit_sparse_pca<'py>(
     )?;
     out.set_item("iterations", fit.iterations)?;
     out.set_item("converged", fit.converged)?;
+    match transformed {
+        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed", py.None())?,
+    }
     Ok(out)
 }
 
@@ -651,10 +818,17 @@ fn fit_factor_analysis<'py>(
     let fm = parse_factor_method(method)?;
     let fr = parse_factor_rotation(rotation)?;
     let fsm = parse_factor_score_method(score_method)?;
+    let cfg = FactorAnalysisConfig {
+        n_factors,
+        method: fm,
+        rotation: fr,
+        max_iter,
+        tol,
+    };
 
     let (fit, scores): (FactorAnalysis, Mat<f64>) = py
         .detach(|| -> so_core::SoResult<_> {
-            let fit = FactorAnalysis::fit(xref, n_factors, fm, fr)?;
+            let fit = FactorAnalysis::fit_with_config(xref, &cfg)?;
             let scores = fit.scores(xref, fsm)?;
             Ok((fit, scores))
         })
@@ -697,7 +871,11 @@ fn fit_factor_analysis<'py>(
 
 /// Fit Canonical Correlation Analysis (or Regularized CCA) with sequential Wilks' Lambda tests.
 #[pyfunction]
-#[pyo3(signature = (x, y, n_components = None, reg_x = 0.0, reg_y = 0.0))]
+#[pyo3(signature = (x, y, n_components = None, reg_x = 0.0, reg_y = 0.0, x_new = None, y_new = None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches CCA parameters plus optional out-of-sample canonical variate transformation"
+)]
 fn fit_cca<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
@@ -705,15 +883,41 @@ fn fit_cca<'py>(
     n_components: Option<usize>,
     reg_x: f64,
     reg_y: f64,
+    x_new: Option<&Bound<'py, PyAny>>,
+    y_new: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = extract_design_2d(x)?;
     let yh = extract_design_2d(y)?;
     let xref = xh.as_mat_ref()?;
     let yref = yh.as_mat_ref()?;
+    let (xnh, ynh) = match (x_new, y_new) {
+        (Some(xn), Some(yn)) => (Some(extract_design_2d(xn)?), Some(extract_design_2d(yn)?)),
+        (None, None) => (None, None),
+        _ => {
+            return Err(PyValueError::new_err(
+                "fit_cca requires both `x_new` and `y_new` to transform new observations",
+            ));
+        }
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let ynref = match &ynh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
     let k = n_components.unwrap_or_else(|| xref.ncols().min(yref.ncols()));
 
-    let fit: Cca = py
-        .detach(|| Cca::fit(xref, yref, k, reg_x, reg_y))
+    let (fit, transformed_pair) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = Cca::fit(xref, yref, k, reg_x, reg_y)?;
+            let tr = match (xnref, ynref) {
+                (Some(xn), Some(yn)) => Some(fit.transform(xn, yn)?),
+                _ => None,
+            };
+            Ok((fit, tr))
+        })
         .map_err(so_err_to_py)?;
 
     let tests = PyList::empty(py);
@@ -752,6 +956,193 @@ fn fit_cca<'py>(
     out.set_item("x_scores", mat_to_pyarray2(py, fit.x_scores.as_ref())?)?;
     out.set_item("y_scores", mat_to_pyarray2(py, fit.y_scores.as_ref())?)?;
     out.set_item("tests", tests)?;
+    match transformed_pair {
+        Some((ux, vy)) => {
+            out.set_item("transformed_x", mat_to_pyarray2(py, ux.as_ref())?)?;
+            out.set_item("transformed_y", mat_to_pyarray2(py, vy.as_ref())?)?;
+        }
+        None => {
+            out.set_item("transformed_x", py.None())?;
+            out.set_item("transformed_y", py.None())?;
+        }
+    }
+    Ok(out)
+}
+
+/// Fit Partial Least Squares (PLS1 / PLS2) regression via NIPALS Mode-A with regression deflation.
+#[pyfunction]
+#[pyo3(signature = (x, y, n_components = 2, scale = true, max_iter = 500, tol = 1e-12, x_new = None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches PlsRegression hyperparameters plus optional out-of-sample prediction/transform"
+)]
+fn fit_pls<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    n_components: usize,
+    scale: bool,
+    max_iter: usize,
+    tol: f64,
+    x_new: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = extract_design_2d(x)?;
+    let yh = extract_design_2d(y)?;
+    let xref = xh.as_mat_ref()?;
+    let yref = yh.as_mat_ref()?;
+    let xnh = match x_new {
+        Some(xn) => Some(extract_design_2d(xn)?),
+        None => None,
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+
+    let (fit, predicted, transformed) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = PlsRegression::fit(xref, yref, n_components, scale, max_iter, tol)?;
+            let (pred, tr) = match xnref {
+                Some(xn) => (Some(fit.predict(xn)?), Some(fit.transform(xn)?)),
+                None => (None, None),
+            };
+            Ok((fit, pred, tr))
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_features_x", fit.n_features_x)?;
+    out.set_item("n_features_y", fit.n_features_y)?;
+    out.set_item("n_components", fit.n_components)?;
+    out.set_item("scale", fit.scale)?;
+    out.set_item("x_mean", vec_f64_to_pyarray1(py, fit.x_mean))?;
+    out.set_item("x_std", vec_f64_to_pyarray1(py, fit.x_std))?;
+    out.set_item("y_mean", vec_f64_to_pyarray1(py, fit.y_mean))?;
+    out.set_item("y_std", vec_f64_to_pyarray1(py, fit.y_std))?;
+    out.set_item("x_weights", mat_to_pyarray2(py, fit.x_weights.as_ref())?)?;
+    out.set_item("y_weights", mat_to_pyarray2(py, fit.y_weights.as_ref())?)?;
+    out.set_item("x_loadings", mat_to_pyarray2(py, fit.x_loadings.as_ref())?)?;
+    out.set_item("y_loadings", mat_to_pyarray2(py, fit.y_loadings.as_ref())?)?;
+    out.set_item("x_scores", mat_to_pyarray2(py, fit.x_scores.as_ref())?)?;
+    out.set_item("y_scores", mat_to_pyarray2(py, fit.y_scores.as_ref())?)?;
+    out.set_item(
+        "x_rotations",
+        mat_to_pyarray2(py, fit.x_rotations.as_ref())?,
+    )?;
+    out.set_item(
+        "y_rotations",
+        mat_to_pyarray2(py, fit.y_rotations.as_ref())?,
+    )?;
+    out.set_item(
+        "coef_scaled",
+        mat_to_pyarray2(py, fit.coef_scaled.as_ref())?,
+    )?;
+    out.set_item("coef", mat_to_pyarray2(py, fit.coef.as_ref())?)?;
+    out.set_item("intercept", vec_f64_to_pyarray1(py, fit.intercept))?;
+    out.set_item("n_iter", vec_usize_to_pyarray1(py, fit.n_iter)?)?;
+    match predicted {
+        Some(m) => out.set_item("predicted", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("predicted", py.None())?,
+    }
+    match transformed {
+        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed", py.None())?,
+    }
+    Ok(out)
+}
+
+/// Fit Independent Component Analysis (FastICA) via Hyvärinen & Oja (1999, 2000).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    n_components = None,
+    algorithm = "parallel",
+    fun = "logcosh",
+    whiten = true,
+    max_iter = 200,
+    tol = 1e-4,
+    seed = 42,
+    x_new = None,
+    fun_alpha = 1.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FastIcaConfig plus optional out-of-sample transform"
+)]
+fn fit_fast_ica<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    n_components: Option<usize>,
+    algorithm: &str,
+    fun: &str,
+    whiten: bool,
+    max_iter: usize,
+    tol: f64,
+    seed: u64,
+    x_new: Option<&Bound<'py, PyAny>>,
+    fun_alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array2F64::extract(x)?;
+    let xref = xh.as_mat_ref()?;
+    let xnh = match x_new {
+        Some(xn) => Some(Array2F64::extract(xn)?),
+        None => None,
+    };
+    let xnref = match &xnh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let cfg = FastIcaConfig {
+        n_components,
+        algorithm: parse_ica_algorithm(algorithm)?,
+        fun: parse_ica_fun(fun)?,
+        fun_alpha,
+        whiten,
+        max_iter,
+        tol,
+        seed,
+    };
+
+    let (fit, transformed, reconstructed) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = FastIca::fit(xref, &cfg)?;
+            let (tr, rec) = match xnref {
+                Some(xn) => {
+                    let tr = fit.transform(xn)?;
+                    let rec = fit.inverse_transform(tr.as_ref())?;
+                    (Some(tr), Some(rec))
+                }
+                None => (None, None),
+            };
+            Ok((fit, tr, rec))
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_features", fit.n_features)?;
+    out.set_item("n_components", fit.n_components)?;
+    out.set_item("algorithm", ica_algorithm_label(fit.algorithm))?;
+    out.set_item("fun", ica_fun_label(fit.fun))?;
+    out.set_item("whiten", fit.whiten)?;
+    out.set_item("mean", vec_f64_to_pyarray1(py, fit.mean))?;
+    out.set_item("whitening", mat_to_pyarray2(py, fit.whitening.as_ref())?)?;
+    out.set_item("unmixing", mat_to_pyarray2(py, fit.unmixing.as_ref())?)?;
+    out.set_item("components", mat_to_pyarray2(py, fit.components.as_ref())?)?;
+    out.set_item("mixing", mat_to_pyarray2(py, fit.mixing.as_ref())?)?;
+    out.set_item("sources", mat_to_pyarray2(py, fit.sources.as_ref())?)?;
+    out.set_item("n_iter", fit.iterations)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("converged", fit.converged)?;
+    match transformed {
+        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed", py.None())?,
+    }
+    match reconstructed {
+        Some(m) => out.set_item("reconstructed", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("reconstructed", py.None())?,
+    }
     Ok(out)
 }
 
@@ -1353,13 +1744,15 @@ fn pseudo_observations<'py>(
 /// Fit a parametric bivariate copula (`independence`, `gaussian`, `student_t`,
 /// `clayton`, `gumbel`, `frank`, or `joe`) via MLE or Kendall-tau inversion.
 #[pyfunction]
-#[pyo3(signature = (u, v, family = "clayton", method = "mle"))]
+#[pyo3(signature = (u, v, family = "clayton", method = "mle", n_samples = None, seed = 42))]
 fn fit_bivariate_copula<'py>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     family: &str,
     method: &str,
+    n_samples: Option<usize>,
+    seed: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let uh = Array1F64::extract(u)?;
     let vh = Array1F64::extract(v)?;
@@ -1376,7 +1769,7 @@ fn fit_bivariate_copula<'py>(
         }
     };
 
-    let (cop, ll, tau, (td_lo, td_hi)) = py
+    let (cop, ll, tau, (td_lo, td_hi), samples) = py
         .detach(|| -> so_core::SoResult<_> {
             let cop = if use_itau {
                 BivariateCopula::fit_itau(fam, us, vs)?
@@ -1386,7 +1779,17 @@ fn fit_bivariate_copula<'py>(
             let ll = cop.total_log_likelihood(us, vs)?;
             let tau = cop.kendall_tau()?;
             let td = cop.tail_dependence()?;
-            Ok((cop, ll, tau, td))
+            let samp = match n_samples {
+                Some(ns) => {
+                    let mut rng = SoRng::seed(seed);
+                    let pairs = cop.sample(ns, &mut rng)?;
+                    Some(Mat::from_fn(pairs.len(), 2, |i, j| {
+                        if j == 0 { pairs[i].0 } else { pairs[i].1 }
+                    }))
+                }
+                None => None,
+            };
+            Ok((cop, ll, tau, td, samp))
         })
         .map_err(so_err_to_py)?;
 
@@ -1405,6 +1808,10 @@ fn fit_bivariate_copula<'py>(
     out.set_item("kendall_tau", tau)?;
     out.set_item("tail_dep_lower", td_lo)?;
     out.set_item("tail_dep_upper", td_hi)?;
+    match samples {
+        Some(m) => out.set_item("samples", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("samples", py.None())?,
+    }
     Ok(out)
 }
 
@@ -1574,13 +1981,14 @@ fn fit_vine_copula<'py>(
 
 /// Fit a Generalized Extreme Value (GEV) distribution to block maxima via MLE or PWM.
 #[pyfunction]
-#[pyo3(signature = (x, method = "mle", return_periods = None, alpha = 0.05))]
+#[pyo3(signature = (x, method = "mle", return_periods = None, alpha = 0.05, profile_ci = false))]
 fn fit_gev<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
     method: &str,
     return_periods: Option<&Bound<'py, PyAny>>,
     alpha: f64,
+    profile_ci: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
@@ -1601,7 +2009,12 @@ fn fit_gev<'py>(
                 Some(periods) => {
                     let mut out_rl = Vec::with_capacity(periods.len());
                     for &p in periods {
-                        out_rl.push(fit.return_level(p, alpha)?);
+                        let rl = if profile_ci {
+                            fit.profile_return_level_ci(xs, p, alpha)?
+                        } else {
+                            fit.return_level(p, alpha)?
+                        };
+                        out_rl.push(rl);
                     }
                     Some(out_rl)
                 }
@@ -1801,13 +2214,15 @@ fn pickands_estimator<'py>(
 /// Register the `multivar` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "multivar")?;
-    // PCA, Factor Analysis, CCA
+    // PCA, Factor Analysis, CCA, PLS, FastICA
     sub.add_function(wrap_pyfunction!(fit_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_randomized_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_probabilistic_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_sparse_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_factor_analysis, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_cca, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_pls, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fast_ica, &sub)?)?;
     // SEM
     sub.add_function(wrap_pyfunction!(fit_sem, &sub)?)?;
     // Multivariate hypothesis tests

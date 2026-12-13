@@ -104,8 +104,9 @@ def test_materialize_formula_parity_across_all_frontends() -> None:
         formula, tables["dict"]
     )
     assert ref_y is not None
-    # With absorbed FE (`| firm + year`), intercept is omitted so C(region) is full-rank.
-    assert ref_cols == ["x", "flag", "region[east]", "region[north]", "region[west]"]
+    # With absorbed FE (`| firm + year`), the FE span the intercept (matching `fixest::feols`),
+    # so `C(region)` drops its reference level (`east`) to remain full-rank after FE projection.
+    assert ref_cols == ["x", "flag", "region[T.north]", "region[T.west]"]
     assert list(ref_fe.keys()) == ["firm", "year"]
     assert ref_kept == [0, 1, 2, 3, 4, 5]
 

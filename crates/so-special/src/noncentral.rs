@@ -657,11 +657,30 @@ fn gamma_ratio_2_2(a1: f64, a2: f64, b1: f64, b2: f64) -> f64 {
     sign * (la1 + la2 - lb1 - lb2).exp()
 }
 
+/// Evaluates $_1F_1(-n; b; z) = M(-n, b, z)$ for non-negative integer $n$ via the stable
+/// three-term generalized Laguerre recurrence:
+/// $(b + k) M(-(k+1), b, z) = (b + 2k - z) M(-k, b, z) - k M(-(k-1), b, z)$.
+fn hyp1f1_neg_int_a(n: u64, b: f64, z: f64) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let mut m_prev = 1.0;
+    let mut m_curr = 1.0 - z / b;
+    for k in 1..n {
+        let kf = k as f64;
+        let m_next = ((b + 2.0 * kf - z) * m_curr - kf * m_prev) / (b + kf);
+        m_prev = m_curr;
+        m_curr = m_next;
+    }
+    m_curr
+}
+
 /// Computes Kummer's confluent hypergeometric function $_1F_1(a; b; z) = M(a, b, z)$.
 ///
-/// Uses terminating polynomial evaluation for non-positive integer $a$, Kummer's
-/// transformation for moderate negative $z$, large-$|z|$ asymptotic expansions, and
-/// direct power series for $z > 0$.
+/// Uses the stable three-term generalized Laguerre recurrence for non-positive integer $a$,
+/// Kummer's transformation for negative $z$ (including exact finite polynomials when
+/// $b - a \in \mathbb{Z}_{\le 0}$), large-$|z|$ asymptotic expansions, and direct power series
+/// for $z > 0$.
 #[must_use]
 pub fn hyp1f1(a: f64, b: f64, z: f64) -> f64 {
     if a.is_nan() || b.is_nan() || z.is_nan() {
@@ -669,35 +688,41 @@ pub fn hyp1f1(a: f64, b: f64, z: f64) -> f64 {
     }
     let a_neg_int = a <= 0.0 && a.fract() == 0.0;
     let b_neg_int = b <= 0.0 && b.fract() == 0.0;
-    if b_neg_int && !(a_neg_int && a > b) {
+    if b_neg_int && !(a_neg_int && (a > b || (a == b && a < 0.0))) {
         return f64::NAN;
     }
     if z == 0.0 || a == 0.0 {
         return 1.0;
     }
+
+    // Terminating generalized Laguerre polynomial when a = -n (non-positive integer).
+    // Evaluated before `a == b` so `a == b == -n` (SciPy gh-11099) returns the exact
+    // terminating polynomial sum_{k=0}^n z^k / k! rather than exp(z).
+    if a_neg_int {
+        let n = (-a) as u64;
+        return hyp1f1_neg_int_a(n, b, z);
+    }
     if a == b {
         return z.exp();
     }
 
-    // Terminating Laguerre-type polynomial when a = -n (non-positive integer).
-    if a_neg_int {
-        let n = (-a) as u64;
-        let mut sum = 1.0;
-        let mut term = 1.0;
-        for k in 1..=n {
-            let kf = k as f64;
-            term *= (a + kf - 1.0) * z / ((b + kf - 1.0) * kf);
-            sum += term;
-        }
-        return sum;
-    }
-
-    // Large negative z asymptotic expansion (avoids 0 * inf in Kummer transform):
-    // 1F1(a; b; z) ~ (Gamma(b) / Gamma(b - a)) * (-z)^(-a) * sum_k (a)_k (1 + a - b)_k / (k! (-z)^k)
+    // Large negative z:
+    // - When b - a = -m is a non-positive integer, Kummer's transformation gives the exact
+    //   finite polynomial e^z M(-m, b, -z) without asymptotic truncation to 0.
+    // - Otherwise use the large-(-z) asymptotic expansion (avoids 0 * inf in Kummer transform):
+    //   1F1(a; b; z) ~ (Gamma(b) / Gamma(b - a)) * (-z)^(-a) * sum_k (a)_k (1 + a - b)_k / (k! (-z)^k)
     if z < -45.0 {
         let ba = b - a;
         if ba <= 0.0 && ba.fract() == 0.0 {
-            return 0.0;
+            let m = (-ba) as u64;
+            let poly = hyp1f1_neg_int_a(m, b, -z);
+            if poly == 0.0 {
+                return 0.0;
+            }
+            if z < -700.0 {
+                return (z + poly.abs().ln()).exp().copysign(poly);
+            }
+            return z.exp() * poly;
         }
         let neg_z = -z;
         let (lb, sb) = lgamma_sign(b);
@@ -771,22 +796,55 @@ pub fn hyp1f1(a: f64, b: f64, z: f64) -> f64 {
     sum
 }
 
-/// Direct Gauss power series for $_2F_1(a, b; c; z)$ (used when $|z| \le 0.5$ or fallback).
-fn hyp2f1_series(a: f64, b: f64, c: f64, z: f64, max_iter: u32) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    for k in 1..=max_iter {
-        let kf = f64::from(k);
-        term *= (a + kf - 1.0) * (b + kf - 1.0) * z / ((c + kf - 1.0) * kf);
-        sum += term;
-        if term.abs() <= f64::EPSILON * sum.abs() {
-            break;
-        }
-        if !sum.is_finite() {
-            return sum;
+/// Direct Gauss power series for $_2F_1(a, b; c; z)$ returning `(sum, condition_number)`.
+///
+/// Delays early termination until `k` clears all negative-parameter sign flips and the
+/// peak-ratio threshold where $|r_k| < 1$ permanently, preventing premature truncation
+/// before a second hump when $a, b, c < 0$.
+fn hyp2f1_series_cond(a: f64, b: f64, c: f64, z: f64, max_iter: u32) -> (f64, f64) {
+    let az = z.abs();
+    let k_pole = 0.0_f64.max(1.0 - a).max(1.0 - b).max(1.0 - c);
+    let mut k_peak = 0.0_f64;
+    if az < 1.0 {
+        let qa = 1.0 - az;
+        let qb = (c - 1.0) - (a + b - 2.0) * az;
+        let qc = -(a - 1.0) * (b - 1.0) * az;
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc > 0.0 {
+            k_peak = (-qb + disc.sqrt()) / (2.0 * qa);
         }
     }
-    sum
+    let k_min = (k_pole.max(k_peak).ceil().max(0.0) as u32).saturating_add(2);
+
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let mut max_term = 1.0_f64;
+    for k in 1..=max_iter {
+        let kf = f64::from(k);
+        let denom = (c + kf - 1.0) * kf;
+        if denom == 0.0 {
+            return (f64::NAN, f64::INFINITY);
+        }
+        term *= (a + kf - 1.0) * (b + kf - 1.0) * z / denom;
+        let abs_t = term.abs();
+        if abs_t > max_term {
+            max_term = abs_t;
+        }
+        sum += term;
+        if !sum.is_finite() {
+            return (sum, f64::INFINITY);
+        }
+        if k >= k_min && abs_t <= f64::EPSILON * sum.abs() {
+            break;
+        }
+    }
+    let cond = max_term / sum.abs().max(1e-300);
+    (sum, cond)
+}
+
+/// Direct Gauss power series for $_2F_1(a, b; c; z)$ (used when $|z| \le 0.5$ or fallback).
+fn hyp2f1_series(a: f64, b: f64, c: f64, z: f64, max_iter: u32) -> f64 {
+    hyp2f1_series_cond(a, b, c, z, max_iter).0
 }
 
 /// Evaluates $_2F_1(a, b; a + b + m; 1 - u)$ for integer $m \ge 0$ and $u = 1 - z \in (0, 0.5]$
@@ -900,6 +958,9 @@ pub fn hyp2f1(a: f64, b: f64, c: f64, z: f64) -> f64 {
     if a.is_nan() || b.is_nan() || c.is_nan() || z.is_nan() || z > 1.0 {
         return f64::NAN;
     }
+    if z == 0.0 {
+        return 1.0;
+    }
 
     let a_neg_int = a <= 0.0 && a.fract() == 0.0;
     let b_neg_int = b <= 0.0 && b.fract() == 0.0;
@@ -908,7 +969,7 @@ pub fn hyp2f1(a: f64, b: f64, c: f64, z: f64) -> f64 {
     if c_neg_int && !((a_neg_int && a > c) || (b_neg_int && b > c)) {
         return f64::NAN;
     }
-    if z == 0.0 || a == 0.0 || b == 0.0 {
+    if a == 0.0 || b == 0.0 {
         return 1.0;
     }
 
@@ -941,7 +1002,15 @@ pub fn hyp2f1(a: f64, b: f64, c: f64, z: f64) -> f64 {
     }
 
     if (-0.5..=0.5).contains(&z) {
-        return hyp2f1_series(a, b, c, z, 500);
+        let (s1, c1) = hyp2f1_series_cond(a, b, c, z, 4_000);
+        if c1 > 100.0 || !s1.is_finite() {
+            let (s2, c2) = hyp2f1_series_cond(c - a, c - b, c, z, 4_000);
+            let v2 = (1.0 - z).powf(c - a - b) * s2;
+            if v2.is_finite() && (c2 < c1 || !s1.is_finite()) {
+                return v2;
+            }
+        }
+        return s1;
     }
 
     if z > 0.5 {
@@ -953,9 +1022,22 @@ pub fn hyp2f1(a: f64, b: f64, c: f64, z: f64) -> f64 {
     let om_z = 1.0 - z;
     if z >= -1.0 {
         let w = z / (z - 1.0);
-        om_z.powf(-a) * hyp2f1_series(a, c - b, c, w, 500)
+        let (s1, c1) = hyp2f1_series_cond(a, c - b, c, w, 4_000);
+        let v1 = om_z.powf(-a) * s1;
+        if c1 > 100.0 || !v1.is_finite() {
+            let (s2, c2) = hyp2f1_series_cond(b, c - a, c, w, 4_000);
+            let v2 = om_z.powf(-b) * s2;
+            if v2.is_finite() && (c2 < c1 || !v1.is_finite()) {
+                return v2;
+            }
+        }
+        v1
     } else {
         let u = 1.0 / om_z; // exact 1 - w in (0, 0.5)
-        om_z.powf(-a) * hyp2f1_near_one(a, c - b, c, u)
+        if a < 0.0 && b < 0.0 && b > a {
+            om_z.powf(-b) * hyp2f1_near_one(b, c - a, c, u)
+        } else {
+            om_z.powf(-a) * hyp2f1_near_one(a, c - b, c, u)
+        }
     }
 }

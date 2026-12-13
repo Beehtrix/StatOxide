@@ -8,15 +8,18 @@ use so_core::{
     validate_non_negative,
 };
 use so_dist::Bijector;
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec,
+    validate_finite_mat,
+};
 use so_optim::{
     Bounds, DiffObjective, FiniteDiffObjective, IrlsConfig, LbfgsConfig, OptimConfig,
     ScalarObjective, TrustRegionConfig, TwiceDiffObjective, minimize_lbfgs, minimize_lbfgs_b,
     minimize_trust_region_ncg,
 };
 use so_special::{
-    digamma, expit, lgamma, log_ndtr, log_norm_sf, logaddexp, logit, logsumexp, norm_cdf, norm_ppf,
-    softplus, trigamma,
+    digamma, expit, lgamma, log_ndtr, log_norm_sf, log1mexp, logaddexp, logit, logsumexp, norm_cdf,
+    norm_ppf, softplus, trigamma,
 };
 
 use crate::diagnostics::likelihood_ratio_test;
@@ -452,12 +455,263 @@ impl MultinomialLogitFit {
     }
 }
 
+/// Locate the first non-zero constant (intercept) column of `x`, returning `(col_idx, value)`.
+fn find_constant_column(x: MatRef<'_, f64>) -> Option<(usize, f64)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n == 0 {
+        return None;
+    }
+    for j in 0..p {
+        let first = x[(0, j)];
+        if first.abs() <= 1e-12 {
+            continue;
+        }
+        let tol = 1e-12 * first.abs().max(1.0);
+        let mut is_const = true;
+        for i in 1..n {
+            if (x[(i, j)] - first).abs() > tol {
+                is_const = false;
+                break;
+            }
+        }
+        if is_const {
+            return Some((j, first));
+        }
+    }
+    None
+}
+
+/// Standardize non-constant columns of `x`, returning `(x_std, j1, intercept_col)` such that
+/// `X * J1 = X_std` identically and unstandardized coefficients satisfy `beta_c = J1 * beta_std_c`.
+fn standardize_design_for_mnlogit(x: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Option<usize>) {
+    let n = x.nrows();
+    let p = x.ncols();
+    let nf = n as f64;
+    let mut x_std = Mat::<f64>::zeros(n, p);
+    let mut j1 = Mat::<f64>::zeros(p, p);
+
+    if let Some((ic, c_val)) = find_constant_column(x) {
+        j1[(ic, ic)] = 1.0 / c_val;
+        for i in 0..n {
+            x_std[(i, ic)] = 1.0;
+        }
+        for j in 0..p {
+            if j == ic {
+                continue;
+            }
+            let mut sum = 0.0_f64;
+            for i in 0..n {
+                sum += x[(i, j)];
+            }
+            let mean_j = sum / nf;
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let d = x[(i, j)] - mean_j;
+                ss += d * d;
+            }
+            let std_j = (ss / nf).sqrt();
+            if std_j > 1e-12 {
+                let inv_s = 1.0 / std_j;
+                for i in 0..n {
+                    x_std[(i, j)] = (x[(i, j)] - mean_j) * inv_s;
+                }
+                j1[(j, j)] = inv_s;
+                j1[(ic, j)] = -mean_j * inv_s / c_val;
+            } else {
+                for i in 0..n {
+                    x_std[(i, j)] = x[(i, j)];
+                }
+                j1[(j, j)] = 1.0;
+            }
+        }
+        (x_std, j1, Some(ic))
+    } else {
+        for j in 0..p {
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let v = x[(i, j)];
+                ss += v * v;
+            }
+            let rms_j = (ss / nf).sqrt();
+            if rms_j > 1e-12 {
+                let inv_s = 1.0 / rms_j;
+                for i in 0..n {
+                    x_std[(i, j)] = x[(i, j)] * inv_s;
+                }
+                j1[(j, j)] = inv_s;
+            } else {
+                for i in 0..n {
+                    x_std[(i, j)] = x[(i, j)];
+                }
+                j1[(j, j)] = 1.0;
+            }
+        }
+        (x_std, j1, None)
+    }
+}
+
+/// Apply block-diagonal `(I_{km1} \otimes J1) * theta_std`.
+fn apply_block_j1(j1: MatRef<'_, f64>, theta_std: &[f64], km1: usize, p: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; km1 * p];
+    for c in 0..km1 {
+        let off = c * p;
+        let mapped = mat_vec_mul(j1, &theta_std[off..off + p]);
+        out[off..off + p].copy_from_slice(&mapped);
+    }
+    out
+}
+
+/// Apply block-diagonal congruence `(I_{km1} \otimes J1) * vcov_std * (I_{km1} \otimes J1^T)`.
+fn apply_block_j1_vcov(
+    j1: MatRef<'_, f64>,
+    vcov_std: MatRef<'_, f64>,
+    km1: usize,
+    p: usize,
+) -> Mat<f64> {
+    let dim = km1 * p;
+    let mut out = Mat::<f64>::zeros(dim, dim);
+    for c in 0..km1 {
+        let rc = c * p;
+        for d in c..km1 {
+            let cd = d * p;
+            let block = Mat::from_fn(p, p, |a, b| vcov_std[(rc + a, cd + b)]);
+            let jb = mat_mul(j1, block.as_ref());
+            let jbj = mat_mul_t(jb.as_ref(), j1);
+            for a in 0..p {
+                for b in 0..p {
+                    let val = jbj[(a, b)];
+                    out[(rc + a, cd + b)] = val;
+                    if c != d {
+                        out[(cd + b, rc + a)] = val;
+                    }
+                }
+            }
+        }
+    }
+    symmetrize(&mut out);
+    out
+}
+
+/// Solve strictly convex Multinomial Logit via damped exact Newton–Raphson (with Armijo line
+/// search and adaptive Cholesky damping), falling back to Trust-Region NCG / L-BFGS if needed.
+fn solve_mnlogit_objective(
+    obj: &MnLogitObj<'_>,
+    x0: &[f64],
+    config: &DiscreteConfig,
+) -> SoResult<(Vec<f64>, bool, usize)> {
+    let dim = x0.len();
+    let mut theta = x0.to_vec();
+    let mut grad = vec![0.0_f64; dim];
+    let mut converged = false;
+    let mut iters = 0usize;
+
+    if dim <= 250 {
+        let mut f = obj.value_and_grad(&theta, &mut grad)?;
+        for iter in 0..config.optim.max_iter {
+            let gnorm = grad.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+            if gnorm <= config.optim.grad_tol {
+                converged = true;
+                iters = iter;
+                break;
+            }
+            iters = iter + 1;
+
+            let hess = obj.hessian(&theta)?;
+            let neg_grad: Vec<f64> = grad.iter().map(|&g| -g).collect();
+            let mut step_opt: Option<Vec<f64>> = None;
+            for &damp in &[0.0_f64, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1.0, 100.0] {
+                let mut h_try = hess.clone();
+                if damp > 0.0 {
+                    for k in 0..dim {
+                        h_try[(k, k)] += damp;
+                    }
+                }
+                if let Ok(chol) = CholeskySolver::factor(h_try.as_ref())
+                    && let Ok(col) = chol.solve(col_ref_from_slice(&neg_grad))
+                {
+                    let d = col_to_vec(col.as_ref());
+                    if d.iter().all(|v| v.is_finite()) {
+                        step_opt = Some(d);
+                        break;
+                    }
+                }
+            }
+            let Some(dir) = step_opt else {
+                break;
+            };
+            let g_dot_d: f64 = grad.iter().zip(dir.iter()).map(|(&g, &d)| g * d).sum();
+            if !g_dot_d.is_finite() || g_dot_d >= 0.0 {
+                break;
+            }
+
+            let mut alpha = 1.0_f64;
+            let mut accepted = None;
+            let mut cand = vec![0.0_f64; dim];
+            for _ in 0..30 {
+                for ((c_slot, &t), &d) in cand.iter_mut().zip(theta.iter()).zip(dir.iter()) {
+                    *c_slot = t + alpha * d;
+                }
+                if let Ok(f_try) = obj.value(&cand)
+                    && f_try.is_finite()
+                    && f_try <= f + 1e-4 * alpha * g_dot_d
+                {
+                    accepted = Some(f_try);
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if accepted.is_none() {
+                break;
+            }
+
+            let step_norm = dir
+                .iter()
+                .fold(0.0_f64, |acc, &d| acc.max((alpha * d).abs()));
+            theta.copy_from_slice(&cand);
+            f = obj.value_and_grad(&theta, &mut grad)?;
+            let gnorm_new = grad.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+            let theta_norm = theta.iter().fold(1.0_f64, |acc, &t| acc.max(t.abs()));
+            if gnorm_new <= config.optim.grad_tol
+                || (step_norm <= config.optim.x_tol * theta_norm
+                    && gnorm_new <= config.optim.grad_tol * 100.0)
+            {
+                converged = true;
+                break;
+            }
+        }
+    }
+
+    if converged {
+        return Ok((theta, true, iters));
+    }
+
+    // Fallback refinement from best Newton iterate via Trust-Region NCG then L-BFGS.
+    let tr_cfg = TrustRegionConfig {
+        optim: config.optim.clone(),
+        ..TrustRegionConfig::default()
+    };
+    let res = match minimize_trust_region_ncg(obj, &theta, &tr_cfg) {
+        Ok(r) if r.converged => r,
+        Ok(r) => {
+            let lbfgs = minimize_lbfgs(obj, &r.x, &config.lbfgs_config())?;
+            if lbfgs.value <= r.value { lbfgs } else { r }
+        }
+        Err(_) => minimize_lbfgs(obj, &theta, &config.lbfgs_config())?,
+    };
+    Ok((res.x, res.converged, iters + res.iterations))
+}
+
 /// Multinomial Logit (softmax) MLE with base category `0`, analytic gradient, and exact block Hessian.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MultinomialLogit;
 
 impl MultinomialLogit {
     /// Fit Multinomial Logit for integer class labels `y_classes` in `0..n_classes`.
+    ///
+    /// Internally standardizes non-constant columns, solves the convex softmax MLE via exact
+    /// damped Newton–Raphson with Trust-Region / L-BFGS fallback, and analytically maps
+    /// coefficients and observed Fisher covariance back to the original predictor scale.
     ///
     /// # Errors
     ///
@@ -501,28 +755,51 @@ impl MultinomialLogit {
 
         let km1 = n_classes - 1;
         let dim = km1 * p;
-        let obj = MnLogitObj {
-            x,
+
+        // Standardize predictor columns for scale-invariant Newton/TR/L-BFGS conditioning.
+        let (x_std, j1, intercept_col) = standardize_design_for_mnlogit(x);
+        let mut theta_std0 = vec![0.0_f64; dim];
+        if let Some(ic) = intercept_col {
+            let base_cnt = counts[0].max(1) as f64;
+            for c in 0..km1 {
+                let c_cnt = counts[c + 1].max(1) as f64;
+                theta_std0[c * p + ic] = (c_cnt / base_cnt).ln();
+            }
+        }
+
+        let std_obj = MnLogitObj {
+            x: x_std.as_ref(),
             y: y_classes,
             n_classes,
-            ridge: config.ridge,
+            ridge: 0.0,
         };
-        let x0 = vec![0.0_f64; dim];
-        let tr_cfg = TrustRegionConfig {
-            optim: config.optim.clone(),
-            ..TrustRegionConfig::default()
-        };
-        let res = match minimize_trust_region_ncg(&obj, &x0, &tr_cfg) {
-            Ok(r) if r.converged => r,
-            _ => minimize_lbfgs(&obj, &x0, &config.lbfgs_config())?,
+        let (theta_std, conv_std, iters_std) =
+            solve_mnlogit_objective(&std_obj, &theta_std0, config)?;
+        let theta_unstd = apply_block_j1(j1.as_ref(), &theta_std, km1, p);
+
+        let (theta_final, converged, iterations, vcov) = if config.ridge == 0.0 {
+            let hess_std = std_obj.hessian(&theta_std)?;
+            let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
+            let vcov_orig = apply_block_j1_vcov(j1.as_ref(), vcov_std.as_ref(), km1, p);
+            (theta_unstd, conv_std, iters_std, vcov_orig)
+        } else {
+            let pen_obj = MnLogitObj {
+                x,
+                y: y_classes,
+                n_classes,
+                ridge: config.ridge,
+            };
+            let (theta_pen, conv_pen, iters_pen) =
+                solve_mnlogit_objective(&pen_obj, &theta_unstd, config)?;
+            let hess = pen_obj.hessian(&theta_pen)?;
+            let vcov_pen = invert_symmetric_matrix(hess.as_ref())?;
+            (theta_pen, conv_pen, iters_pen, vcov_pen)
         };
 
-        let hess = obj.hessian(&res.x)?;
-        let vcov = invert_symmetric_matrix(hess.as_ref())?;
         let se_flat = std_errors_from_vcov(vcov.as_ref());
-        let (z_flat, p_flat, _) = normal_inference(&res.x, &se_flat, config.alpha)?;
+        let (z_flat, p_flat, _) = normal_inference(&theta_final, &se_flat, config.alpha)?;
 
-        let coefficients = Mat::from_fn(km1, p, |c, j| res.x[c * p + j]);
+        let coefficients = Mat::from_fn(km1, p, |c, j| theta_final[c * p + j]);
         let std_errors = Mat::from_fn(km1, p, |c, j| se_flat[c * p + j]);
         let z_values = Mat::from_fn(km1, p, |c, j| z_flat[c * p + j]);
         let p_values = Mat::from_fn(km1, p, |c, j| p_flat[c * p + j]);
@@ -534,7 +811,7 @@ impl MultinomialLogit {
             n_classes,
             ridge: 0.0,
         };
-        let ll = -unpen_obj.value(&res.x)?;
+        let ll = -unpen_obj.value(&theta_final)?;
         let nf = n as f64;
         let ll_null: f64 = counts
             .iter()
@@ -565,8 +842,8 @@ impl MultinomialLogit {
             mcfadden_r2,
             aic,
             bic,
-            converged: res.converged,
-            iterations: res.iterations,
+            converged,
+            iterations,
         })
     }
 }
@@ -1584,6 +1861,62 @@ struct TruncCountObj<'a> {
     kind: HurdleKind,
 }
 
+/// Cancellation-free NB2 log-PMF and $\ln P(Y = 0)$ for positive count $y > 0$,
+/// linear predictor $\eta = \ln\mu$, and dispersion $\alpha = 1/r > 0$.
+#[inline]
+fn nb2_log_pmf_and_ln_p0(y: f64, eta: f64, mu: f64, alpha: f64, r: f64) -> (f64, f64) {
+    let u = alpha * mu;
+    let ln1p_u = u.ln_1p();
+    let ln_p0 = -r * ln1p_u;
+    let ln_cnt = if y.fract() == 0.0 && (0.0..=10_000.0).contains(&y) {
+        let y_int = y as usize;
+        let mut sum_poch = 0.0_f64;
+        for k in 0..y_int {
+            sum_poch += (alpha * (k as f64)).ln_1p();
+        }
+        sum_poch - lgamma(y + 1.0) + y * eta - (y + r) * ln1p_u
+    } else {
+        let ln_mu_over_rp_mu = if mu >= r {
+            -(r / mu).ln_1p()
+        } else {
+            eta - r.ln() - ln1p_u
+        };
+        lgamma(y + r) - lgamma(r) - lgamma(y + 1.0) + ln_p0 + y * ln_mu_over_rp_mu
+    };
+    (ln_cnt, ln_p0)
+}
+
+/// Cancellation-free evaluation of $r^2 \partial \ell_{\text{NB}} / \partial r$ and
+/// $r^2 \partial \ln p_0 / \partial r$ (equivalently $-\partial/\partial\alpha$),
+/// remaining exact down to the Poisson limit $\alpha \to 0^+$.
+#[inline]
+fn nb2_neg_dalpha_terms(y: f64, mu: f64, alpha: f64, r: f64) -> (f64, f64) {
+    let u = alpha * mu;
+    let r2_dlnp0_dr = if u < 1e-3 {
+        let poly = 0.5
+            + u * (-2.0 / 3.0
+                + u * (0.75 + u * (-0.8 + u * (5.0 / 6.0 + u * (-6.0 / 7.0 + u * 0.875)))));
+        -(mu * mu) * poly
+    } else {
+        r * r * (-u.ln_1p() + u / (1.0 + u))
+    };
+
+    let r2_digamma_diff = if y.fract() == 0.0 && (0.0..=10_000.0).contains(&y) {
+        let y_int = y as usize;
+        let inv_1pu = 1.0 / (1.0 + u);
+        let mut acc = 0.0_f64;
+        for k in 0..y_int {
+            let kf = k as f64;
+            acc += (mu - kf) / (1.0 + alpha * kf);
+        }
+        acc * inv_1pu
+    } else {
+        r * r * (digamma(y + r) - digamma(r) - y / (r + mu))
+    };
+
+    (r2_digamma_diff + r2_dlnp0_dr, r2_dlnp0_dr)
+}
+
 impl ScalarObjective for TruncCountObj<'_> {
     fn value(&self, params: &[f64]) -> SoResult<f64> {
         let n = self.x_pos.nrows();
@@ -1600,25 +1933,17 @@ impl ScalarObjective for TruncCountObj<'_> {
             for (j, &bj) in beta.iter().enumerate() {
                 eta += self.x_pos[(i, j)] * bj;
             }
-            let mu = eta.clamp(-25.0, 25.0).exp();
+            let eta_c = eta.clamp(-25.0, 25.0);
+            let mu = eta_c.exp();
             let (ln_cnt, ln_p0) = match self.kind {
-                HurdleKind::Poisson => (yi * mu.ln() - mu - lgamma(yi + 1.0), -mu),
+                HurdleKind::Poisson => (yi * eta_c - mu - lgamma(yi + 1.0), -mu),
                 HurdleKind::NegBin => {
                     let r = 1.0 / alpha;
-                    let rp_mu = r + mu;
-                    let lc = lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                        + r * (r / rp_mu).ln()
-                        + yi * (mu / rp_mu).ln();
-                    (lc, r * (r / rp_mu).ln())
+                    nb2_log_pmf_and_ln_p0(yi, eta_c, mu, alpha, r)
                 }
             };
-            let ln_1m_p0 = (-ln_p0.exp()).ln_1p();
-            let trunc_denom = if ln_1m_p0.is_finite() {
-                ln_1m_p0
-            } else {
-                (-ln_p0).max(1e-300).ln()
-            };
-            nll -= ln_cnt - trunc_denom;
+            let ln_om_p0 = log1mexp(ln_p0);
+            nll -= ln_cnt - ln_om_p0;
         }
         Ok(nll)
     }
@@ -1641,42 +1966,38 @@ impl DiffObjective for TruncCountObj<'_> {
             for (j, &bj) in beta.iter().enumerate() {
                 eta += self.x_pos[(i, j)] * bj;
             }
-            let mu = eta.clamp(-25.0, 25.0).exp();
+            let eta_c = eta.clamp(-25.0, 25.0);
+            let mu = eta_c.exp();
 
             match self.kind {
                 HurdleKind::Poisson => {
-                    let ln_cnt = yi * mu.ln() - mu - lgamma(yi + 1.0);
-                    let p0 = (-mu).exp();
-                    let om_p0 = (-(-mu).exp_m1()).max(1e-300);
-                    nll -= ln_cnt - om_p0.ln();
+                    let ln_cnt = yi * eta_c - mu - lgamma(yi + 1.0);
+                    let ln_om_p0 = log1mexp(-mu);
+                    nll -= ln_cnt - ln_om_p0;
 
-                    let d_eta = (yi - mu) - mu * p0 / om_p0;
+                    let p0_over_om = mu.exp_m1().recip();
+                    let d_eta = (yi - mu) - mu * p0_over_om;
                     for (j, slot) in grad[..p].iter_mut().enumerate() {
                         *slot -= d_eta * self.x_pos[(i, j)];
                     }
                 }
                 HurdleKind::NegBin => {
                     let r = 1.0 / alpha;
-                    let rp_mu = r + mu;
-                    let ln_cnt = lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                        + r * (r / rp_mu).ln()
-                        + yi * (mu / rp_mu).ln();
-                    let ln_p0 = r * (r / rp_mu).ln();
-                    let p0 = ln_p0.exp();
-                    let om_p0 = (1.0 - p0).max(1e-300);
-                    nll -= ln_cnt - om_p0.ln();
+                    let (ln_cnt, ln_p0) = nb2_log_pmf_and_ln_p0(yi, eta_c, mu, alpha, r);
+                    let ln_om_p0 = log1mexp(ln_p0);
+                    nll -= ln_cnt - ln_om_p0;
 
-                    let dl_ec = (yi - mu) / (1.0 + alpha * mu);
-                    let dlnp0_ec = -mu / (1.0 + alpha * mu);
-                    let d_eta = dl_ec + (p0 / om_p0) * dlnp0_ec;
+                    let p0_over_om = (-ln_p0).exp_m1().recip();
+                    let inv_1p_amu = 1.0 / (1.0 + alpha * mu);
+                    let dl_ec = (yi - mu) * inv_1p_amu;
+                    let dlnp0_ec = -mu * inv_1p_amu;
+                    let d_eta = dl_ec + p0_over_om * dlnp0_ec;
                     for (j, slot) in grad[..p].iter_mut().enumerate() {
                         *slot -= d_eta * self.x_pos[(i, j)];
                     }
 
-                    let g_r = digamma(yi + r) - digamma(r) + (r / rp_mu).ln() + (mu - yi) / rp_mu;
-                    let dlnp0_dr = (r / rp_mu).ln() + mu / rp_mu;
-                    let total_dr = g_r + (p0 / om_p0) * dlnp0_dr;
-                    grad[p] += r * r * total_dr;
+                    let (r2_g_r, r2_dlnp0_dr) = nb2_neg_dalpha_terms(yi, mu, alpha, r);
+                    grad[p] += r2_g_r + p0_over_om * r2_dlnp0_dr;
                 }
             }
         }
@@ -1739,16 +2060,17 @@ impl HurdleFit {
 
         let mut out = Vec::with_capacity(n);
         for (&pp, &ec) in p_pos.iter().zip(eta_c.iter()) {
-            let mu = ec.clamp(-25.0, 25.0).exp();
-            let p0 = match self.kind {
-                HurdleKind::Poisson => (-mu).exp(),
+            let eta_clamped = ec.clamp(-25.0, 25.0);
+            let mu = eta_clamped.exp();
+            let ln_p0 = match self.kind {
+                HurdleKind::Poisson => -mu,
                 HurdleKind::NegBin => {
-                    let r = 1.0 / self.alpha.unwrap_or(1.0).max(1e-8);
-                    (r / (r + mu)).powf(r)
+                    let alpha = self.alpha.unwrap_or(1.0).max(1e-8);
+                    -(alpha * mu).ln_1p() / alpha
                 }
             };
-            let om_p0 = (1.0 - p0).max(1e-12);
-            out.push(pp * mu / om_p0);
+            let ln_om_p0 = log1mexp(ln_p0);
+            out.push(pp * (eta_clamped - ln_om_p0).exp());
         }
         Ok(out)
     }

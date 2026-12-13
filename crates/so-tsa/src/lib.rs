@@ -25,6 +25,7 @@
 
 pub mod arima;
 pub mod bootstrap_ts;
+pub mod coint;
 pub mod decomp;
 pub mod garch;
 pub mod regime;
@@ -41,6 +42,10 @@ pub use arima::{
 pub use bootstrap_ts::{
     McsConfig, McsResult, McsStat, SpaConfig, SpaResult, circular_block_bootstrap,
     model_confidence_set, moving_block_bootstrap, spa_test, stationary_bootstrap,
+};
+pub use coint::{
+    CointRegConfig, CointRegFit, CointTrend, PhillipsOuliarisResult, PoTestType, andrews_bandwidth,
+    fit_ccr, fit_dols, fit_fmols, phillips_ouliaris_test,
 };
 pub use decomp::{
     DecomposeKind, DecomposeResult, HamiltonFilterResult, MstlConfig, MstlResult, SpectralDensity,
@@ -59,11 +64,12 @@ pub use statespace::{
     UnobservedComponentsModel, kalman_filter, kalman_smoother, simulation_smoother,
 };
 pub use tests_ts::{
-    AcfResult, AdfResult, AdfTrend, ArchLmResult, CriticalValues, DfGlsResult, DfGlsTrend,
-    EngleGrangerResult, KpssCriticalValues, KpssResult, KpssTrend, LagSelection,
-    PhillipsPerronResult, VarianceRatioResult, ZaBreak, ZivotAndrewsResult, acf, adf_test,
-    arch_lm_test, box_pierce_test, ccf, df_gls_test, engle_granger_test, kpss_test, ljung_box_test,
-    pacf, phillips_perron_test, variance_ratio_test, zivot_andrews_test,
+    AcfResult, AdfResult, AdfTrend, ArEstimate, ArchLmResult, BdsResult, CriticalValues,
+    DfGlsResult, DfGlsTrend, EngleGrangerResult, KpssCriticalValues, KpssResult, KpssTrend,
+    LagSelection, PhillipsPerronResult, VarianceRatioResult, ZaBreak, ZivotAndrewsResult, acf,
+    adf_test, arch_lm_test, bds_test, box_pierce_test, burg, ccf, df_gls_test, engle_granger_test,
+    kpss_test, ljung_box_test, pacf, phillips_perron_test, variance_ratio_test, yule_walker,
+    zivot_andrews_test,
 };
 pub use var::{
     GrangerResult, IrfBootstrapConfig, IrfResult, JohansenDetOrder, JohansenResult,

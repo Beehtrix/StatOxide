@@ -11,7 +11,7 @@ use so_core::{
     Alternative, HypothesisTest, SoError, SoResult, validate_finite_slice, validate_positive,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_linalg::{Mat, MatRef, validate_finite_mat};
+use so_linalg::{LuSolver, Mat, MatRef, validate_finite_mat};
 use so_reg::OlsModel;
 use so_special::{
     Complex64, NeumaierSum, autocovariance_fft, fft, ifft, norm_cdf, norm_ppf, norm_sf,
@@ -833,7 +833,7 @@ pub(crate) fn mackinnon_p_value(stat: f64, n_vars: usize, trend: AdfTrend) -> f6
 }
 
 /// Fit an exact monotone quadratic normal-quantile curve through `(cv_1pct, cv_5pct, cv_10pct)`.
-fn probit_interp_from_cvs(stat: f64, cv: CriticalValues) -> f64 {
+pub(crate) fn probit_interp_from_cvs(stat: f64, cv: CriticalValues) -> f64 {
     let x0 = cv.cv_1pct;
     let x1 = cv.cv_5pct;
     let x2 = cv.cv_10pct;
@@ -1621,5 +1621,392 @@ pub fn engle_granger_test(
         n_vars,
         n_obs: resid_adf.n_obs,
         trend,
+    })
+}
+
+// ============================================================================
+// BDS Independence Test (Brock–Dechert–Scheinkman–LeBaron 1996)
+// ============================================================================
+
+/// Brock–Dechert–Scheinkman–LeBaron (1996) BDS independence test result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BdsResult {
+    /// Embedding dimensions evaluated: `[2, 3, ..., max_dim]`.
+    pub dimensions: Vec<usize>,
+    /// Standardized BDS $z$-statistics $W_m(\varepsilon)$ for each embedding dimension $m \ge 2$.
+    pub statistics: Vec<f64>,
+    /// Two-sided asymptotic standard normal p-values for each embedding dimension $m \ge 2$.
+    pub p_values: Vec<f64>,
+    /// Sample correlation integrals $C_m(\varepsilon)$ for $m = 1, \dots, \text{max\_dim}$.
+    pub correlation_integrals: Vec<f64>,
+    /// Proximity threshold $\varepsilon$ used for indicator matching.
+    pub epsilon: f64,
+    /// Sample size $N$.
+    pub n_obs: usize,
+}
+
+/// Run the Brock–Dechert–Scheinkman–LeBaron (1996) BDS test of the null hypothesis that
+/// `x` is i.i.d. against general linear or nonlinear dependence, matching
+/// `statsmodels.tsa.stattools.bds`.
+///
+/// When `epsilon` is `None`, sets $\varepsilon = \text{distance} \cdot \hat{s}_x$ where
+/// $\hat{s}_x$ is the sample standard deviation (`ddof = 1`, typical default `distance = 1.5`).
+///
+/// Runs in $O(N^2)$ time and $O(N + \text{max\_dim})$ memory without allocating an $N \times N$
+/// indicator matrix.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if `max_dim < 2`, `x` is non-finite or too short (`x.len() < max_dim + 2`),
+/// `epsilon` / `distance` is non-positive, `x` has zero variance when `epsilon` is `None`, or
+/// the asymptotic correlation-integral variance is degenerate.
+pub fn bds_test(
+    x: &[f64],
+    max_dim: usize,
+    epsilon: Option<f64>,
+    distance: f64,
+) -> SoResult<BdsResult> {
+    if max_dim < 2 {
+        return Err(SoError::InvalidInput(format!(
+            "bds_test requires max_dim >= 2, got {max_dim}"
+        )));
+    }
+    validate_series("bds_test", x, max_dim + 2)?;
+    let n = x.len();
+
+    let eps = match epsilon {
+        Some(e) => {
+            validate_positive("bds_test epsilon", e)?;
+            e
+        }
+        None => {
+            validate_positive("bds_test distance", distance)?;
+            let var = crate::utils::variance_slice(x, 1);
+            if var <= 1e-300 || !var.is_finite() {
+                return Err(SoError::InvalidInput(
+                    "bds_test cannot compute default epsilon for a constant series".to_owned(),
+                ));
+            }
+            distance * var.sqrt()
+        }
+    };
+
+    // Single O(N^2)-time, O(N + max_dim)-memory sweep over all lag separations h = 1..n.
+    let mut pair_counts = vec![0_u64; max_dim + 1]; // index m in 1..=max_dim
+    let mut first_idx_counts = vec![0_u64; max_dim]; // index min(t, max_dim - 1)
+    let mut deg = vec![0_u64; n];
+
+    for h in 1..n {
+        let limit = n - h;
+        let mut run = 0usize;
+        for t in 0..limit {
+            if (x[t] - x[t + h]).abs() < eps {
+                deg[t] += 1;
+                deg[t + h] += 1;
+                first_idx_counts[t.min(max_dim - 1)] += 1;
+                run += 1;
+                let max_m = run.min(max_dim);
+                for slot in &mut pair_counts[1..=max_m] {
+                    *slot += 1;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    // Correlation integrals C_m(eps) for m = 1..=max_dim and trailing 1D sums C_{1, N-m+1}(eps).
+    let mut correlation_integrals = Vec::with_capacity(max_dim);
+    for (m, &count) in pair_counts.iter().enumerate().take(max_dim + 1).skip(1) {
+        let nm = (n - m + 1) as f64;
+        let denom = 0.5 * nm * (nm - 1.0);
+        correlation_integrals.push((count as f64) / denom);
+    }
+
+    // Suffix sums of first_idx_counts give pair counts restricted to x[(m - 1)..n].
+    let mut c1_trailing_counts = vec![0_u64; max_dim];
+    let mut running = 0_u64;
+    for (&cnt, slot) in first_idx_counts
+        .iter()
+        .zip(c1_trailing_counts.iter_mut())
+        .rev()
+    {
+        running += cnt;
+        *slot = running;
+    }
+
+    // Triple correlation sum K = sum_i d_i (d_i - 1) / (N (N - 1) (N - 2)).
+    let nf = n as f64;
+    let mut k_num = NeumaierSum::new();
+    for &d in &deg {
+        let df = d as f64;
+        k_num.add(df * (df - 1.0));
+    }
+    let k_val = k_num.sum() / (nf * (nf - 1.0) * (nf - 2.0));
+    let c1_full = correlation_integrals[0];
+    let c1_sq = c1_full * c1_full;
+
+    let mut dimensions = Vec::with_capacity(max_dim - 1);
+    let mut statistics = Vec::with_capacity(max_dim - 1);
+    let mut p_values = Vec::with_capacity(max_dim - 1);
+
+    for m in 2..=max_dim {
+        let nm = (n - m + 1) as f64;
+        let c1_m = (c1_trailing_counts[m - 1] as f64) / (0.5 * nm * (nm - 1.0));
+        let cm = correlation_integrals[m - 1];
+
+        // BDS (1996) Theorem 1 asymptotic variance:
+        // sigma_m^2 / 4 = K^m + 2 * sum_{j=1}^{m-1} K^{m-j} C^{2j} + (m - 1)^2 C^{2m} - m^2 K C^{2m - 2}.
+        let mf = m as f64;
+        let mut cross = 0.0_f64;
+        for j in 1..m {
+            cross += k_val.powi((m - j) as i32) * c1_sq.powi(j as i32);
+        }
+        let quarter_var =
+            k_val.powi(m as i32) + 2.0 * cross + (mf - 1.0).powi(2) * c1_sq.powi(m as i32)
+                - mf * mf * k_val * c1_sq.powi((m - 1) as i32);
+
+        let var_m = 4.0 * quarter_var;
+        if !var_m.is_finite() || var_m <= 1e-24 {
+            return Err(SoError::NumericalInstability(format!(
+                "bds_test: degenerate asymptotic variance at embedding dimension {m} (adjust epsilon)"
+            )));
+        }
+
+        let z = nm.sqrt() * (cm - c1_m.powi(m as i32)) / var_m.sqrt();
+        let p = 2.0 * norm_sf(z.abs());
+
+        dimensions.push(m);
+        statistics.push(z);
+        p_values.push(p);
+    }
+
+    Ok(BdsResult {
+        dimensions,
+        statistics,
+        p_values,
+        correlation_integrals,
+        epsilon: eps,
+        n_obs: n,
+    })
+}
+
+// ============================================================================
+// Yule–Walker and Burg Autoregressive Estimators
+// ============================================================================
+
+/// Autoregressive parameter estimate returned by [`yule_walker`] or [`burg`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArEstimate {
+    /// Estimated autoregressive coefficients $[\hat{\phi}_1, \dots, \hat{\phi}_p]$.
+    pub rho: Vec<f64>,
+    /// Estimated innovation standard deviation $\hat{\sigma}$.
+    pub sigma: f64,
+    /// Sample mean subtracted when `demean` is `true` (`0.0` otherwise).
+    pub mean: f64,
+    /// Partial autocorrelation / reflection coefficients $\hat{\phi}_{kk}$ for $k = 1, \dots, p$.
+    pub pacf: Vec<f64>,
+    /// Autoregressive order $p$.
+    pub order: usize,
+    /// Sample size $n$.
+    pub n_obs: usize,
+}
+
+/// Estimate an $\mathrm{AR}(p)$ process via the Yule–Walker equations matching
+/// `statsmodels.regression.linear_model.yule_walker`.
+///
+/// When `adjusted` is `true`, uses unbiased autocovariance denominators $(n - k)$
+/// (`method="adjusted"`); when `false`, uses biased MLE denominators $n$ (`method="mle"`),
+/// which guarantees a positive-definite Toeplitz matrix and stationary AR polynomial.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if `x` is non-finite, `x.len() <= order`, `x.len() < 2`, `x` has zero
+/// variance, or the Toeplitz autocovariance matrix is singular / non-positive-definite.
+pub fn yule_walker(x: &[f64], order: usize, adjusted: bool, demean: bool) -> SoResult<ArEstimate> {
+    validate_series("yule_walker", x, order.saturating_add(1).max(2))?;
+    let n = x.len();
+    let mean = if demean { mean_slice(x) } else { 0.0 };
+    let y: Vec<f64> = x.iter().map(|&v| v - mean).collect();
+
+    let nf = n as f64;
+    let mut r = Vec::with_capacity(order + 1);
+    for k in 0..=order {
+        let mut acc = NeumaierSum::new();
+        for (&yt, &ytk) in y[..(n - k)].iter().zip(&y[k..]) {
+            acc.add(yt * ytk);
+        }
+        let denom = if adjusted { (n - k) as f64 } else { nf };
+        r.push(acc.sum() / denom);
+    }
+
+    let r0 = r[0];
+    if r0 <= 1e-300 || !r0.is_finite() {
+        return Err(SoError::InvalidInput(
+            "yule_walker is undefined for a constant (zero-variance) series".to_owned(),
+        ));
+    }
+
+    if order == 0 {
+        return Ok(ArEstimate {
+            rho: Vec::new(),
+            sigma: r0.sqrt(),
+            mean,
+            pacf: Vec::new(),
+            order: 0,
+            n_obs: n,
+        });
+    }
+
+    // Attempt exact O(p^2) Levinson–Durbin recursion first.
+    let mut phi = vec![0.0_f64; order];
+    let mut phi_prev = vec![0.0_f64; order];
+    let mut pacf_vals = Vec::with_capacity(order);
+    let mut v = r0;
+    let mut ld_ok = true;
+
+    for k in 1..=order {
+        let mut num = r[k];
+        for j in 1..k {
+            num -= phi_prev[j - 1] * r[k - j];
+        }
+        if !v.is_finite() || v <= 1e-15 * r0 {
+            ld_ok = false;
+            break;
+        }
+        let kk = num / v;
+        if !kk.is_finite() {
+            ld_ok = false;
+            break;
+        }
+        phi[k - 1] = kk;
+        for j in 1..k {
+            phi[j - 1] = phi_prev[j - 1] - kk * phi_prev[k - 1 - j];
+        }
+        v *= 1.0 - kk * kk;
+        phi_prev[..k].copy_from_slice(&phi[..k]);
+        pacf_vals.push(kk);
+    }
+
+    let rho = if ld_ok {
+        phi
+    } else {
+        // Unbiased autocovariances (adjusted=true) can occasionally be non-PD; solve Toeplitz via LU.
+        let toeplitz = Mat::from_fn(order, order, |i, j| r[i.abs_diff(j)]);
+        let lu = LuSolver::factor(toeplitz.as_ref())?;
+        let rhs = so_linalg::col_ref_from_slice(&r[1..=order]);
+        let sol = lu.solve(rhs)?;
+        pacf_vals.clear();
+        so_linalg::col_to_vec(sol.as_ref())
+    };
+
+    let mut dot_r = NeumaierSum::new();
+    for (&rk, &pk) in r[1..].iter().zip(rho.iter()) {
+        dot_r.add(rk * pk);
+    }
+    let sigma2 = r0 - dot_r.sum();
+    if !sigma2.is_finite() || sigma2 <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "yule_walker produced non-positive innovation variance (try adjusted = false)"
+                .to_owned(),
+        ));
+    }
+
+    Ok(ArEstimate {
+        rho,
+        sigma: sigma2.sqrt(),
+        mean,
+        pacf: pacf_vals,
+        order,
+        n_obs: n,
+    })
+}
+
+/// Estimate an $\mathrm{AR}(p)$ process via Burg's (1968) maximum-entropy reflection-coefficient
+/// algorithm matching `statsmodels.regression.linear_model.burg` and R `stats::ar.burg`.
+///
+/// Minimizes the sum of forward and backward one-step prediction error squares at every
+/// recursion order $k = 1, \dots, p$, guaranteeing $|k_m| \le 1$ and a strictly stationary
+/// (causal) AR polynomial.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if `x` is non-finite, `x.len() <= order`, `x.len() < 2`, or `x` has
+/// zero variance.
+pub fn burg(x: &[f64], order: usize, demean: bool) -> SoResult<ArEstimate> {
+    validate_series("burg", x, order.saturating_add(1).max(2))?;
+    let n = x.len();
+    let mean = if demean { mean_slice(x) } else { 0.0 };
+    let y: Vec<f64> = x.iter().map(|&v| v - mean).collect();
+
+    let mut ss0 = NeumaierSum::new();
+    for &v in &y {
+        ss0.add(v * v);
+    }
+    let mut sigma2 = ss0.sum() / (n as f64);
+    if sigma2 <= 1e-300 || !sigma2.is_finite() {
+        return Err(SoError::InvalidInput(
+            "burg is undefined for a constant (zero-variance) series".to_owned(),
+        ));
+    }
+
+    if order == 0 {
+        return Ok(ArEstimate {
+            rho: Vec::new(),
+            sigma: sigma2.sqrt(),
+            mean,
+            pacf: Vec::new(),
+            order: 0,
+            n_obs: n,
+        });
+    }
+
+    let mut ef = y.clone();
+    let mut eb = y;
+    let mut phi = vec![0.0_f64; order];
+    let mut phi_prev = vec![0.0_f64; order];
+    let mut pacf_vals = Vec::with_capacity(order);
+
+    for m in 1..=order {
+        let len = ef.len() - 1;
+        let mut num = NeumaierSum::new();
+        let mut den = NeumaierSum::new();
+        for (&f, &b) in ef[1..].iter().zip(eb.iter()) {
+            num.add(f * b);
+            den.add(f * f + b * b);
+        }
+        let denom = den.sum();
+        if !denom.is_finite() || denom <= 1e-300 {
+            return Err(SoError::NumericalInstability(format!(
+                "burg forward/backward prediction error energy vanished at order {m}"
+            )));
+        }
+        let km = (2.0 * num.sum() / denom).clamp(-1.0, 1.0);
+        pacf_vals.push(km);
+
+        phi[m - 1] = km;
+        for j in 1..m {
+            phi[j - 1] = phi_prev[j - 1] - km * phi_prev[m - 1 - j];
+        }
+        phi_prev[..m].copy_from_slice(&phi[..m]);
+        sigma2 *= (1.0 - km * km).max(0.0);
+
+        let mut ef_next = Vec::with_capacity(len);
+        let mut eb_next = Vec::with_capacity(len);
+        for (&f, &b) in ef[1..].iter().zip(eb.iter()) {
+            ef_next.push(f - km * b);
+            eb_next.push(b - km * f);
+        }
+        ef = ef_next;
+        eb = eb_next;
+    }
+
+    Ok(ArEstimate {
+        rho: phi,
+        sigma: sigma2.sqrt(),
+        mean,
+        pacf: pacf_vals,
+        order,
+        n_obs: n,
     })
 }

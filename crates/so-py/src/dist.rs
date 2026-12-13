@@ -1,14 +1,18 @@
 //! Python bindings (`statoxide.dist`) for `so-dist`.
 //!
-//! Exposes unified parameterized evaluators `eval_continuous`, `eval_discrete`, and
-//! `eval_multivariate` covering every Wave 1 probability distribution family with
-//! GIL release on evaluation loops.
+//! Exposes unified parameterized evaluators (`eval_continuous`, `eval_discrete`,
+//! `eval_multivariate`), deterministic samplers (`sample_continuous`, `sample_discrete`,
+//! `sample_multivariate`), unconstrained parameter bijectors (`bijector_forward`,
+//! `bijector_inverse`), and `lkj_log_normalizer` covering every Wave 1 distribution
+//! family with GIL release on evaluation and sampling loops.
 
+use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use so_core::SoRng;
 use so_dist::{
-    Bernoulli, Beta, BetaBinomial, BetaPrime, Binomial, Categorical, Cauchy, ChiSquared,
+    Bernoulli, Beta, BetaBinomial, BetaPrime, Bijector, Binomial, Categorical, Cauchy, ChiSquared,
     ContinuousDist, ConwayMaxwellPoisson, Dirichlet, DiscreteDist, DiscreteUniform, Exponential,
     FisherF, Gamma, GeneralizedError, GeneralizedExtremeValue, GeneralizedGamma, GeneralizedPareto,
     Geometric, Gompertz, Gumbel, HalfNormal, HansenSkewT, Hypergeometric, InverseGamma,
@@ -18,11 +22,11 @@ use so_dist::{
     Rayleigh, Skellam, SkewNormal, StudentT, TruncatedNormal, Uniform, VonMises, Weibull, Wishart,
     ZeroInflatedNegBin, ZeroInflatedPoisson, Zipf,
 };
-use so_linalg::mat_ref_row_major;
+use so_linalg::{Mat, mat_ref_row_major};
 
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_i64_vec, mat_to_pyarray2, vec_f64_to_pyarray1,
-    vec_i64_to_pyarray1,
+    vec_i64_to_pyarray1, vec_mat_to_pyarray3,
 };
 use crate::so_err_to_py;
 
@@ -689,6 +693,157 @@ fn eval_vector_mv<'py, D: MultivariateDist + Send + Sync>(
     Ok(out)
 }
 
+fn build_mvn(params: &Bound<'_, PyDict>, name: &str) -> PyResult<MultivariateNormal> {
+    let mean = req_vec_f64(params, &["mean", "mu", "loc"], name)?;
+    if has_key(params, "precision")? {
+        let prec = req_mat_f64(params, &["precision"], name)?;
+        MultivariateNormal::from_precision(mean, prec.as_mat_ref()?).map_err(so_err_to_py)
+    } else {
+        let cov = req_mat_f64(params, &["cov", "sigma"], name)?;
+        MultivariateNormal::new(mean, cov.as_mat_ref()?).map_err(so_err_to_py)
+    }
+}
+
+fn build_mvt(params: &Bound<'_, PyDict>, name: &str) -> PyResult<MultivariateStudentT> {
+    let loc = req_vec_f64(params, &["loc", "mean", "mu"], name)?;
+    let scale = req_mat_f64(params, &["scale", "cov", "sigma"], name)?;
+    let df = req_f64(params, &["df", "nu"], name)?;
+    MultivariateStudentT::new(loc, scale.as_mat_ref()?, df).map_err(so_err_to_py)
+}
+
+fn build_dirichlet(params: &Bound<'_, PyDict>, name: &str) -> PyResult<Dirichlet> {
+    let alpha = req_vec_f64(params, &["alpha"], name)?;
+    Dirichlet::new(alpha).map_err(so_err_to_py)
+}
+
+fn build_multinomial(params: &Bound<'_, PyDict>, name: &str) -> PyResult<Multinomial> {
+    let n = req_u64(params, &["n"], name)?;
+    let probs = req_vec_f64(params, &["probs", "p"], name)?;
+    Multinomial::new(n, probs).map_err(so_err_to_py)
+}
+
+fn build_wishart(params: &Bound<'_, PyDict>, name: &str) -> PyResult<Wishart> {
+    let df = req_f64(params, &["df", "nu"], name)?;
+    let scale = req_mat_f64(params, &["scale", "V"], name)?;
+    Wishart::new(df, scale.as_mat_ref()?).map_err(so_err_to_py)
+}
+
+fn build_invwishart(params: &Bound<'_, PyDict>, name: &str) -> PyResult<InverseWishart> {
+    let df = req_f64(params, &["df", "nu"], name)?;
+    let scale = req_mat_f64(params, &["scale", "psi"], name)?;
+    InverseWishart::new(df, scale.as_mat_ref()?).map_err(so_err_to_py)
+}
+
+fn build_lkj(params: &Bound<'_, PyDict>, name: &str) -> PyResult<LkjCorr> {
+    let dim_u64 = req_u64(params, &["dim", "n", "d"], name)?;
+    let dim =
+        usize::try_from(dim_u64).map_err(|_| PyValueError::new_err("LKJ dim exceeds usize"))?;
+    let eta = req_f64(params, &["eta"], name)?;
+    LkjCorr::new(dim, eta).map_err(so_err_to_py)
+}
+
+fn build_matrix_normal(params: &Bound<'_, PyDict>, name: &str) -> PyResult<MatrixNormal> {
+    let mean_m = req_mat_f64(params, &["mean", "M"], name)?;
+    let row_cov = req_mat_f64(params, &["row_cov", "U"], name)?;
+    let col_cov = req_mat_f64(params, &["col_cov", "V"], name)?;
+    MatrixNormal::new(
+        mean_m.as_mat_ref()?,
+        row_cov.as_mat_ref()?,
+        col_cov.as_mat_ref()?,
+    )
+    .map_err(so_err_to_py)
+}
+
+fn sample_vector_mv<'py, D: MultivariateDist + Send + Sync>(
+    py: Python<'py>,
+    dist: &D,
+    n_samples: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let d = dist.dim();
+    let flat = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        let mut out = Vec::with_capacity(n_samples * d);
+        for _ in 0..n_samples {
+            out.extend_from_slice(&dist.sample(&mut rng));
+        }
+        out
+    });
+    PyArray1::from_vec(py, flat).reshape([n_samples, d])
+}
+
+fn sample_matrix_mv<'py, F>(
+    py: Python<'py>,
+    nrows: usize,
+    ncols: usize,
+    n_samples: usize,
+    seed: u64,
+    draw: F,
+) -> PyResult<Bound<'py, PyArray3<f64>>>
+where
+    F: Fn(&mut SoRng) -> Mat<f64> + Send + Sync,
+{
+    if n_samples == 0 {
+        return PyArray1::from_vec(py, Vec::<f64>::new()).reshape([0, nrows, ncols]);
+    }
+    let mats = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        (0..n_samples).map(|_| draw(&mut rng)).collect::<Vec<_>>()
+    });
+    vec_mat_to_pyarray3(py, &mats)
+}
+
+fn build_bijector(
+    kind: &str,
+    low: Option<f64>,
+    high: Option<f64>,
+    dim: Option<usize>,
+) -> PyResult<Bijector> {
+    match kind.to_ascii_lowercase().as_str() {
+        "identity" => Ok(Bijector::Identity),
+        "exp" => Ok(Bijector::Exp),
+        "lower_bound" => {
+            let a = low.ok_or_else(|| {
+                PyValueError::new_err("bijector `lower_bound` requires `low` parameter")
+            })?;
+            Bijector::lower_bound(a).map_err(so_err_to_py)
+        }
+        "upper_bound" => {
+            let b = high.ok_or_else(|| {
+                PyValueError::new_err("bijector `upper_bound` requires `high` parameter")
+            })?;
+            Bijector::upper_bound(b).map_err(so_err_to_py)
+        }
+        "interval" => {
+            let a = low.ok_or_else(|| {
+                PyValueError::new_err("bijector `interval` requires `low` parameter")
+            })?;
+            let b = high.ok_or_else(|| {
+                PyValueError::new_err("bijector `interval` requires `high` parameter")
+            })?;
+            Bijector::interval(a, b).map_err(so_err_to_py)
+        }
+        "simplex" => Ok(Bijector::Simplex),
+        "ordered" => Ok(Bijector::Ordered),
+        "cholesky_corr" => {
+            let d = dim.ok_or_else(|| {
+                PyValueError::new_err("bijector `cholesky_corr` requires `dim` parameter")
+            })?;
+            Bijector::cholesky_corr(d).map_err(so_err_to_py)
+        }
+        "lower_cholesky_pos_diag" => {
+            let d = dim.ok_or_else(|| {
+                PyValueError::new_err("bijector `lower_cholesky_pos_diag` requires `dim` parameter")
+            })?;
+            Bijector::lower_cholesky_pos_diag(d).map_err(so_err_to_py)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown bijector `{other}` (expected 'identity', 'exp', 'lower_bound', 'upper_bound', \
+             'interval', 'simplex', 'ordered', 'cholesky_corr', or 'lower_cholesky_pos_diag')"
+        ))),
+    }
+}
+
 /// Evaluate a multivariate or matrix-variate distribution (`mvn`, `mvt`, `dirichlet`,
 /// `multinomial`, `wishart`, `invwishart`, `lkj_cholesky`, `lkj_corr`, `matrix_normal`).
 ///
@@ -702,40 +857,23 @@ fn eval_multivariate<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     match name {
         "mvn" => {
-            let mean = req_vec_f64(params, &["mean", "mu", "loc"], name)?;
-            let dist = if has_key(params, "precision")? {
-                let prec = req_mat_f64(params, &["precision"], name)?;
-                MultivariateNormal::from_precision(mean, prec.as_mat_ref()?)
-                    .map_err(so_err_to_py)?
-            } else {
-                let cov = req_mat_f64(params, &["cov", "sigma"], name)?;
-                MultivariateNormal::new(mean, cov.as_mat_ref()?).map_err(so_err_to_py)?
-            };
+            let dist = build_mvn(params, name)?;
             eval_vector_mv(py, &dist, x)
         }
         "mvt" => {
-            let loc = req_vec_f64(params, &["loc", "mean", "mu"], name)?;
-            let scale = req_mat_f64(params, &["scale", "cov", "sigma"], name)?;
-            let df = req_f64(params, &["df", "nu"], name)?;
-            let dist =
-                MultivariateStudentT::new(loc, scale.as_mat_ref()?, df).map_err(so_err_to_py)?;
+            let dist = build_mvt(params, name)?;
             eval_vector_mv(py, &dist, x)
         }
         "dirichlet" => {
-            let alpha = req_vec_f64(params, &["alpha"], name)?;
-            let dist = Dirichlet::new(alpha).map_err(so_err_to_py)?;
+            let dist = build_dirichlet(params, name)?;
             eval_vector_mv(py, &dist, x)
         }
         "multinomial" => {
-            let n = req_u64(params, &["n"], name)?;
-            let probs = req_vec_f64(params, &["probs", "p"], name)?;
-            let dist = Multinomial::new(n, probs).map_err(so_err_to_py)?;
+            let dist = build_multinomial(params, name)?;
             eval_vector_mv(py, &dist, x)
         }
         "wishart" => {
-            let df = req_f64(params, &["df", "nu"], name)?;
-            let scale = req_mat_f64(params, &["scale", "V"], name)?;
-            let dist = Wishart::new(df, scale.as_mat_ref()?).map_err(so_err_to_py)?;
+            let dist = build_wishart(params, name)?;
             let d = dist.matrix_dim();
             let lp = if let Ok(mat_holder) = Array2F64::extract(x) {
                 let x_ref = mat_holder.as_mat_ref()?;
@@ -767,9 +905,7 @@ fn eval_multivariate<'py>(
             Ok(out)
         }
         "invwishart" => {
-            let df = req_f64(params, &["df", "nu"], name)?;
-            let scale = req_mat_f64(params, &["scale", "psi"], name)?;
-            let dist = InverseWishart::new(df, scale.as_mat_ref()?).map_err(so_err_to_py)?;
+            let dist = build_invwishart(params, name)?;
             let d = dist.matrix_dim();
             let lp = if let Ok(mat_holder) = Array2F64::extract(x) {
                 let x_ref = mat_holder.as_mat_ref()?;
@@ -804,11 +940,8 @@ fn eval_multivariate<'py>(
             Ok(out)
         }
         "lkj_cholesky" | "lkj_corr" => {
-            let dim_u64 = req_u64(params, &["dim", "n", "d"], name)?;
-            let dim = usize::try_from(dim_u64)
-                .map_err(|_| PyValueError::new_err("LKJ dim exceeds usize"))?;
-            let eta = req_f64(params, &["eta"], name)?;
-            let dist = LkjCorr::new(dim, eta).map_err(so_err_to_py)?;
+            let dist = build_lkj(params, name)?;
+            let dim = dist.matrix_dim();
             let is_chol = name == "lkj_cholesky";
 
             let lp = if let Ok(mat_holder) = Array2F64::extract(x) {
@@ -855,15 +988,7 @@ fn eval_multivariate<'py>(
             Ok(out)
         }
         "matrix_normal" => {
-            let mean_m = req_mat_f64(params, &["mean", "M"], name)?;
-            let row_cov = req_mat_f64(params, &["row_cov", "U"], name)?;
-            let col_cov = req_mat_f64(params, &["col_cov", "V"], name)?;
-            let dist = MatrixNormal::new(
-                mean_m.as_mat_ref()?,
-                row_cov.as_mat_ref()?,
-                col_cov.as_mat_ref()?,
-            )
-            .map_err(so_err_to_py)?;
+            let dist = build_matrix_normal(params, name)?;
             let x_holder = Array2F64::extract(x)?;
             let x_ref = x_holder.as_mat_ref()?;
             let lp = py
@@ -891,12 +1016,174 @@ fn eval_multivariate<'py>(
     }
 }
 
+/// Draw `n_samples` deterministic variates from any continuous distribution family.
+#[pyfunction]
+#[pyo3(signature = (name, params, n_samples, seed = 42))]
+fn sample_continuous<'py>(
+    py: Python<'py>,
+    name: &str,
+    params: &Bound<'py, PyDict>,
+    n_samples: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let dist = build_continuous(name, params)?;
+    let samples = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        dist.sample_vec(&mut rng, n_samples)
+    });
+    Ok(vec_f64_to_pyarray1(py, samples))
+}
+
+/// Draw `n_samples` deterministic integer variates from any discrete distribution family.
+#[pyfunction]
+#[pyo3(signature = (name, params, n_samples, seed = 42))]
+fn sample_discrete<'py>(
+    py: Python<'py>,
+    name: &str,
+    params: &Bound<'py, PyDict>,
+    n_samples: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let dist = build_discrete(name, params)?;
+    let samples = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        dist.sample_vec(&mut rng, n_samples)
+    });
+    Ok(vec_i64_to_pyarray1(py, samples))
+}
+
+/// Draw `n_samples` deterministic realizations from any multivariate or matrix-variate
+/// distribution family (`mvn`, `mvt`, `dirichlet`, `multinomial`, `wishart`, `invwishart`,
+/// `lkj_cholesky`, `lkj_corr`, `matrix_normal`).
+///
+/// Returns a 2D array `(n_samples, dim)` for vector families and a 3D array
+/// `(n_samples, nrows, ncols)` for matrix-variate families.
+#[pyfunction]
+#[pyo3(signature = (name, params, n_samples, seed = 42))]
+fn sample_multivariate<'py>(
+    py: Python<'py>,
+    name: &str,
+    params: &Bound<'py, PyDict>,
+    n_samples: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyAny>> {
+    match name {
+        "mvn" => {
+            let dist = build_mvn(params, name)?;
+            Ok(sample_vector_mv(py, &dist, n_samples, seed)?.into_any())
+        }
+        "mvt" => {
+            let dist = build_mvt(params, name)?;
+            Ok(sample_vector_mv(py, &dist, n_samples, seed)?.into_any())
+        }
+        "dirichlet" => {
+            let dist = build_dirichlet(params, name)?;
+            Ok(sample_vector_mv(py, &dist, n_samples, seed)?.into_any())
+        }
+        "multinomial" => {
+            let dist = build_multinomial(params, name)?;
+            Ok(sample_vector_mv(py, &dist, n_samples, seed)?.into_any())
+        }
+        "wishart" => {
+            let dist = build_wishart(params, name)?;
+            let d = dist.matrix_dim();
+            Ok(sample_matrix_mv(py, d, d, n_samples, seed, |rng| dist.sample_mat(rng))?.into_any())
+        }
+        "invwishart" => {
+            let dist = build_invwishart(params, name)?;
+            let d = dist.matrix_dim();
+            Ok(sample_matrix_mv(py, d, d, n_samples, seed, |rng| dist.sample_mat(rng))?.into_any())
+        }
+        "lkj_cholesky" => {
+            let dist = build_lkj(params, name)?;
+            let d = dist.matrix_dim();
+            Ok(
+                sample_matrix_mv(py, d, d, n_samples, seed, |rng| dist.sample_cholesky(rng))?
+                    .into_any(),
+            )
+        }
+        "lkj_corr" => {
+            let dist = build_lkj(params, name)?;
+            let d = dist.matrix_dim();
+            Ok(sample_matrix_mv(py, d, d, n_samples, seed, |rng| dist.sample_mat(rng))?.into_any())
+        }
+        "matrix_normal" => {
+            let dist = build_matrix_normal(params, name)?;
+            let (nr, nc) = dist.shape();
+            Ok(
+                sample_matrix_mv(py, nr, nc, n_samples, seed, |rng| dist.sample_mat(rng))?
+                    .into_any(),
+            )
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown multivariate distribution `{other}`"
+        ))),
+    }
+}
+
+/// Apply the forward bijector transform $x = T(z)$ and return
+/// `{"constrained": x, "log_det_jacobian": ldj}`.
+#[pyfunction]
+#[pyo3(signature = (kind, z, low = None, high = None, dim = None))]
+fn bijector_forward<'py>(
+    py: Python<'py>,
+    kind: &str,
+    z: &Bound<'py, PyAny>,
+    low: Option<f64>,
+    high: Option<f64>,
+    dim: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let bij = build_bijector(kind, low, high, dim)?;
+    let z_vec = extract_f64_1d_or_scalar(z)?;
+    let (constrained, log_det_jacobian) = py
+        .detach(|| {
+            let x = bij.forward(&z_vec)?;
+            let ldj = bij.log_det_jacobian_forward(&z_vec)?;
+            Ok((x, ldj))
+        })
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("constrained", vec_f64_to_pyarray1(py, constrained))?;
+    out.set_item("log_det_jacobian", log_det_jacobian)?;
+    Ok(out)
+}
+
+/// Apply the inverse bijector transform $z = T^{-1}(x)$ back to unconstrained space.
+#[pyfunction]
+#[pyo3(signature = (kind, x, low = None, high = None, dim = None))]
+fn bijector_inverse<'py>(
+    py: Python<'py>,
+    kind: &str,
+    x: &Bound<'py, PyAny>,
+    low: Option<f64>,
+    high: Option<f64>,
+    dim: Option<usize>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let bij = build_bijector(kind, low, high, dim)?;
+    let x_vec = extract_f64_1d_or_scalar(x)?;
+    let z = py.detach(|| bij.inverse(&x_vec)).map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, z))
+}
+
+/// Exact log normalizing constant $\ln c_d(\eta)$ of the $d$-dimensional LKJ($\eta$) correlation prior.
+#[pyfunction]
+fn lkj_log_normalizer(dim: usize, eta: f64) -> PyResult<f64> {
+    let dist = LkjCorr::new(dim, eta).map_err(so_err_to_py)?;
+    Ok(dist.log_normalizer())
+}
+
 /// Register the `dist` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "dist")?;
     sub.add_function(wrap_pyfunction!(eval_continuous, &sub)?)?;
     sub.add_function(wrap_pyfunction!(eval_discrete, &sub)?)?;
     sub.add_function(wrap_pyfunction!(eval_multivariate, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_continuous, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_discrete, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_multivariate, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bijector_forward, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bijector_inverse, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(lkj_log_normalizer, &sub)?)?;
     parent.add_submodule(&sub)?;
     py.import("sys")?
         .getattr("modules")?

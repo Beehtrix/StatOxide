@@ -191,6 +191,121 @@ pub fn logaddexp(a: f64, b: f64) -> f64 {
     hi + (lo - hi).exp().ln_1p()
 }
 
+/// Computes $\ln(1 - e^x)$ for $x \le 0$ without catastrophic cancellation using
+/// Mächler's (2012) exact split at $-\ln 2$.
+///
+/// Returns `NaN` for $x > 0$ or `NaN`, $-\infty$ at $x = 0$, and $0$ at $x = -\infty$.
+#[must_use]
+pub fn log1mexp(x: f64) -> f64 {
+    if x.is_nan() || x > 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if x > -LN_2 {
+        (-x.exp_m1()).ln()
+    } else {
+        (-x.exp()).ln_1p()
+    }
+}
+
+/// Computes $x \ln y$ with the convention $0 \cdot \ln y = 0$ (even for $y = 0$ or $y < 0$),
+/// propagating `NaN` if either argument is `NaN`.
+#[must_use]
+pub fn xlogy(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    x * y.ln()
+}
+
+/// Computes $x \ln(1 + y)$ accurately for small $|y|$ with the convention
+/// $0 \cdot \ln(1 + y) = 0$, propagating `NaN` if either argument is `NaN`.
+#[must_use]
+pub fn xlog1py(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    x * y.ln_1p()
+}
+
+/// Computes the Box–Cox power transformation
+/// $\frac{x^\lambda - 1}{\lambda}$ for $\lambda \ne 0$ and $\ln x$ for $\lambda = 0$
+/// ($x \ge 0$) without cancellation as $\lambda \to 0$.
+#[must_use]
+pub fn boxcox(x: f64, lmbda: f64) -> f64 {
+    if x.is_nan() || lmbda.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return if lmbda > 0.0 {
+            -1.0 / lmbda
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if x.is_infinite() {
+        return if lmbda < 0.0 {
+            -1.0 / lmbda
+        } else {
+            f64::INFINITY
+        };
+    }
+    if lmbda == 0.0 {
+        return x.ln();
+    }
+    let lnx = x.ln();
+    let z = lmbda * lnx;
+    if z.abs() < 1e-15 {
+        lnx * (1.0 + 0.5 * z)
+    } else {
+        z.exp_m1() / lmbda
+    }
+}
+
+/// Computes the shifted Box–Cox transformation $\operatorname{boxcox}(1 + x, \lambda)$
+/// for $x \ge -1$ without cancellation for small $|x|$ or small $|\lambda|$.
+#[must_use]
+pub fn boxcox1p(x: f64, lmbda: f64) -> f64 {
+    if x.is_nan() || lmbda.is_nan() || x < -1.0 {
+        return f64::NAN;
+    }
+    if x == -1.0 {
+        return if lmbda > 0.0 {
+            -1.0 / lmbda
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if x.is_infinite() {
+        return if lmbda < 0.0 {
+            -1.0 / lmbda
+        } else {
+            f64::INFINITY
+        };
+    }
+    if lmbda == 0.0 {
+        return x.ln_1p();
+    }
+    let lnx = x.ln_1p();
+    let z = lmbda * lnx;
+    if z.abs() < 1e-15 {
+        lnx * (1.0 + 0.5 * z)
+    } else {
+        z.exp_m1() / lmbda
+    }
+}
+
 /// Computes $\ln(e^a - e^b)$ for $a \ge b$ using Mächler's cancellation-free `log1mexp`.
 ///
 /// Returns `NaN` if $a < b$, either argument is `NaN`, or $a = b = +\infty$.
@@ -212,12 +327,7 @@ pub fn logsubexp(a: f64, b: f64) -> f64 {
     if a == f64::INFINITY {
         return f64::INFINITY;
     }
-    let d = b - a;
-    if d > -LN_2 {
-        a + (-d.exp_m1()).ln()
-    } else {
-        a + (-d.exp()).ln_1p()
-    }
+    a + log1mexp(b - a)
 }
 
 /// Computes the softplus function $\ln(1 + e^x)$ without overflow or precision loss.

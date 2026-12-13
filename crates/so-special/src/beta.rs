@@ -5,10 +5,10 @@
 //! boundary $x_t = (a + 1)/(a + b + 2)$, and inverts via AS 109 initialization +
 //! safeguarded bracketed Halley-Newton refinement.
 
-use std::f64::consts::PI;
+use std::f64::consts::{LN_2, PI};
 
-use crate::erf::norm_ppf;
 use crate::gamma::{lbeta, ln1p_minus_x, stirling_delta};
+use crate::numerics::log1mexp;
 
 /// Exact $2\pi$.
 const TWO_PI: f64 = 2.0 * PI;
@@ -122,152 +122,121 @@ pub fn betaincc(a: f64, b: f64, x: f64) -> f64 {
     betainc_impl(a, b, x, 1.0 - x, true)
 }
 
-/// Solves $I_x(a, b) = p$ for $0 < p \le 0.5$ via AS 109 / asymptotic initialization
-/// and safeguarded bracketed Halley-Newton refinement.
-fn betaincinv_lower(a: f64, b: f64, p: f64) -> f64 {
+/// Evaluates $(\ln I_x(a, b), \ln I_y(b, a))$ simultaneously without overflow,
+/// underflow, or upper-tail cancellation using the continued-fraction threshold.
+fn ln_betainc_pair(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
+    let threshold = (a + 1.0) / (a + b + 2.0);
+    if x <= threshold {
+        let ln_p = ln_betainc_cf(a, b, x, y).min(0.0);
+        let ln_q = log1mexp(ln_p);
+        (ln_p, ln_q)
+    } else {
+        let ln_q = ln_betainc_cf(b, a, y, x).min(0.0);
+        let ln_p = log1mexp(ln_q);
+        (ln_p, ln_q)
+    }
+}
+
+/// Solves for $x \in (0, 0.5]$ such that $\ln I_x(a, b) = \text{ln\_p}$ and
+/// $\ln(1 - I_x(a, b)) = \text{ln\_q}$ in log-coordinate space $u = \ln x \in (-\infty, -\ln 2]$.
+///
+/// Always operating on $x \le 0.5$ guarantees $y = 1 - x \ge 0.5$ (zero cancellation near 1)
+/// and ensures geometric bracket contraction across extreme-skew parameter ratios.
+fn betaincinv_half(a: f64, b: f64, ln_p: f64, ln_q: f64) -> f64 {
     if a == 1.0 {
-        return -((-p).ln_1p() / b).exp_m1();
+        return -(ln_q / b).exp_m1();
     }
     if b == 1.0 {
-        return (p.ln() / a).exp();
+        return (ln_p / a).exp();
     }
 
     let ln_b = lbeta(a, b);
-    let ln_p = p.ln();
     let ln_x_asym = (ln_p + a.ln() + ln_b) / a;
-    if ln_x_asym < -745.0 {
-        return 0.0;
-    }
-
-    // Initial guess x0.
-    let mut x = if a >= 1.0 && b >= 1.0 {
-        // Cran-Martin-Thomas (AS 109) Cornish-Fisher approximation.
-        let yp = -norm_ppf(p);
-        let r = (yp * yp - 3.0) / 6.0;
-        let s = 1.0 / (2.0 * a - 1.0);
-        let t = 1.0 / (2.0 * b - 1.0);
-        let h = 2.0 / (s + t);
-        let w = yp * (h + r).sqrt() / h - (t - s) * (r + 5.0 / 6.0 - 2.0 / (3.0 * h));
-        let exp2w = (2.0 * w).exp();
-        if exp2w.is_finite() {
-            a / (a + b * exp2w)
+    let u_hi_max = -LN_2;
+    let mut u = ln_x_asym;
+    if !u.is_finite() || u >= u_hi_max - 1e-9 {
+        let mean = a / (a + b);
+        u = if mean > 0.0 {
+            mean.min(0.45).ln()
         } else {
-            ln_x_asym.exp()
-        }
-    } else {
-        // Small-parameter asymptotic initialization (Cephes / Boost).
-        let ab = a + b;
-        let t = (a * (a / ab).ln()).exp() / a;
-        let u = (b * (b / ab).ln()).exp() / b;
-        let w = t + u;
-        if p < t / w {
-            let x_small = ln_x_asym.exp();
-            if x_small > 0.0 && x_small < 0.5 {
-                x_small
-            } else {
-                (a * w * p).powf(1.0 / a)
-            }
-        } else {
-            1.0 - (b * w * (1.0 - p)).powf(1.0 / b)
-        }
-    };
-
-    if !x.is_finite() || x <= 0.0 || x >= 1.0 {
-        let asym = ln_x_asym.exp();
-        x = if asym.is_finite() && asym > 0.0 && asym < 1.0 {
-            asym
-        } else {
-            a / (a + b)
+            -1.0
         };
     }
 
-    let mut lo = 0.0_f64;
-    let mut hi = 1.0_f64;
-    let use_log = p < 1e-4;
-
-    for _ in 0..80 {
-        let y = 1.0 - x;
-        let (f_val, ln_ix) = if use_log {
-            let cur = betainc_impl(a, b, x, y, false);
-            let ln_v = if cur > 0.0 {
-                cur.ln()
-            } else {
-                ln_betainc_cf(a, b, x, y)
-            };
-            (ln_v - ln_p, ln_v)
+    if u < -700.0 {
+        let (ln_p_min, _) = ln_betainc_pair(a, b, (-700.0_f64).exp(), 1.0);
+        if ln_p_min > ln_p {
+            let u_est = -700.0 + (ln_p - ln_p_min) / a;
+            if u_est < -745.14 {
+                return 0.0;
+            }
+            u = u_est.max(-745.0);
         } else {
-            (betainc_impl(a, b, x, y, false) - p, 0.0)
+            u = -700.0;
+        }
+    }
+
+    let solve_q = ln_q < ln_p;
+    let mut lo = -745.14_f64;
+    let mut hi = u_hi_max;
+    u = u.clamp(lo + 1e-6, hi - 1e-12);
+
+    for _ in 0..100 {
+        let x = u.exp();
+        if x == 0.0 {
+            return 0.0;
+        }
+        let y = 1.0 - x;
+        let (ln_ix, ln_icx) = ln_betainc_pair(a, b, x, y);
+        let (f_val, ln_denom, tol_ref) = if solve_q {
+            (ln_q - ln_icx, ln_icx, ln_q.abs().max(1.0))
+        } else {
+            (ln_ix - ln_p, ln_ix, ln_p.abs().max(1.0))
         };
 
         if f_val == 0.0 {
             return x;
         }
         if f_val < 0.0 {
-            lo = lo.max(x);
+            lo = lo.max(u);
         } else {
-            hi = hi.min(x);
+            hi = hi.min(u);
         }
-
-        if use_log {
-            if f_val.abs() <= 1e-15 * ln_p.abs().max(1.0) {
-                return x;
-            }
-        } else if f_val.abs() <= 1e-15 * p {
+        if f_val.abs() <= 1e-15 * tol_ref {
             return x;
         }
 
-        let ln_y = if x < 0.5 { (-x).ln_1p() } else { y.ln() };
-        let ln_pdf = ln_beta_prefactor(a, b, x, y) - x.ln() - ln_y;
-        let mut x_next = f64::NAN;
-
-        if use_log {
-            // Multiplicative Newton in (ln x, ln I_x): d(ln I_x)/d(ln x) = x * pdf / I_x ~ a.
-            let g_t = (ln_pdf + x.ln() - ln_ix).exp();
-            if g_t > 0.0 && g_t.is_finite() {
-                let dt = -f_val / g_t;
-                if dt.abs() <= 2e-15 {
+        // Exact derivative in u = ln(x): d(ln I_x)/du = x * pdf / I_x,
+        // and d(-ln(1 - I_x))/du = x * pdf / (1 - I_x).
+        let ln_y = (-x).ln_1p();
+        let ln_gp = ln_beta_prefactor(a, b, x, y) - ln_y - ln_denom;
+        let mut u_next = f64::NAN;
+        if (-700.0..700.0).contains(&ln_gp) {
+            let gp = ln_gp.exp();
+            if gp > 0.0 && gp.is_finite() {
+                let du = -f_val / gp;
+                if du.abs() <= 1e-15 {
                     return x;
                 }
-                if dt.abs() < 50.0 {
-                    x_next = x * dt.exp();
+                if du.abs() < 100.0 {
+                    u_next = u + du;
                 }
-            }
-        } else {
-            let pdf = ln_pdf.exp();
-            if pdf > 0.0 && pdf.is_finite() {
-                let h = -f_val / pdf;
-                let r = (a - 1.0) / x - (b - 1.0) / y;
-                let denom = 1.0 + 0.5 * h * r;
-                let delta = if denom.abs() > 0.1 { h / denom } else { h };
-                if delta.abs() <= 2e-15 * x.abs().max(f64::MIN_POSITIVE) {
-                    return x;
-                }
-                x_next = x + delta;
             }
         }
 
-        if !x_next.is_finite() || x_next <= lo || x_next >= hi {
-            x_next = if lo > 0.0 && hi / lo > 16.0 {
-                (lo * hi).sqrt()
-            } else {
-                0.5 * (lo + hi)
-            };
+        if !u_next.is_finite() || u_next <= lo || u_next >= hi {
+            u_next = 0.5 * (lo + hi);
         }
-
-        if x_next == x {
+        if u_next == u {
             return x;
         }
-        let rel_change = (x_next - x).abs() / x_next.abs().max(f64::MIN_POSITIVE);
-        x = x_next;
-        if rel_change <= 1e-14 && (hi - lo) <= 1e-12 * x.max(1e-300) {
-            break;
-        }
-        if (hi - lo) <= 2.0 * f64::EPSILON * x.max(f64::MIN_POSITIVE) {
+        u = u_next;
+        if (hi - lo) <= 2e-15 * u.abs().max(1.0) {
             break;
         }
     }
 
-    x
+    u.exp()
 }
 
 /// Computes the inverse regularized incomplete Beta function:
@@ -283,10 +252,16 @@ pub fn betaincinv(a: f64, b: f64, p: f64) -> f64 {
     if p == 1.0 {
         return 1.0;
     }
-    if p <= 0.5 {
-        betaincinv_lower(a, b, p)
+    let ln_p = p.ln();
+    let ln_q = (-p).ln_1p();
+    let (ln_p_mid, _) = ln_betainc_pair(a, b, 0.5, 0.5);
+    if ln_p == ln_p_mid {
+        return 0.5;
+    }
+    if ln_p < ln_p_mid {
+        betaincinv_half(a, b, ln_p, ln_q)
     } else {
-        1.0 - betaincinv_lower(b, a, 1.0 - p)
+        1.0 - betaincinv_half(b, a, ln_q, ln_p)
     }
 }
 
@@ -303,9 +278,15 @@ pub fn betainccinv(a: f64, b: f64, q: f64) -> f64 {
     if q == 1.0 {
         return 0.0;
     }
-    if q <= 0.5 {
-        1.0 - betaincinv_lower(b, a, q)
+    let ln_q = q.ln();
+    let ln_p = (-q).ln_1p();
+    let (_, ln_q_mid) = ln_betainc_pair(a, b, 0.5, 0.5);
+    if ln_q == ln_q_mid {
+        return 0.5;
+    }
+    if ln_q < ln_q_mid {
+        1.0 - betaincinv_half(b, a, ln_q, ln_p)
     } else {
-        betaincinv_lower(a, b, 1.0 - q)
+        betaincinv_half(a, b, ln_p, ln_q)
     }
 }

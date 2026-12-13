@@ -639,7 +639,11 @@ fn bessel_ive_nonneg(nu: f64, x: f64) -> f64 {
         return bessel_i1e(x);
     }
     if nu == 0.5 {
-        return (FRAC_2_PI / x).sqrt() * 0.5 * (1.0 - (-2.0 * x).exp());
+        return if x < 1e-150 {
+            (FRAC_2_PI * x).sqrt()
+        } else {
+            (FRAC_2_PI / x).sqrt() * 0.5 * (-(-2.0 * x).exp_m1())
+        };
     }
 
     // Regime 1: Power series (all positive terms, zero cancellation) for small/moderate x.
@@ -915,5 +919,53 @@ pub fn lambert_wm1(x: f64) -> f64 {
         }
     }
 
+    w
+}
+
+/// Computes the real-valued Wright $\omega$ function $\omega(x) = W_0(e^x)$ solving
+/// $\omega + \ln \omega = x$ for all real $x \in (-\infty, +\infty)$.
+///
+/// Uses asymptotic branches in the extreme tails and Lawrence–Corless–Jeffrey (2012)
+/// fourth-order Fritsch iteration in the interior to full `f64` machine precision
+/// without intermediate $e^x$ overflow or underflow.
+#[must_use]
+pub fn wright_omega(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x == f64::NEG_INFINITY || x < -745.2 {
+        return 0.0;
+    }
+    if x == f64::INFINITY || x > 1e20 {
+        return x;
+    }
+    if x == 1.0 {
+        return 1.0;
+    }
+    if x < -38.0 {
+        return x.exp();
+    }
+
+    let mut w = if x < -2.0 {
+        let e = x.exp();
+        e * (1.0 - e * (1.0 - 1.5 * e))
+    } else if x <= 1.5 {
+        (2.0 * (x - 1.0) / 3.0).exp()
+    } else {
+        let lx = x.ln();
+        x - lx + lx / x + lx * (lx - 2.0) / (2.0 * x * x)
+    };
+
+    // Fourth-order Fritsch iteration on r = x - w - ln(w) = 0.
+    for _ in 0..8 {
+        let r = x - w - w.ln();
+        let q1 = 1.0 + w;
+        let q2 = 2.0 * q1 * (q1 + (2.0 / 3.0) * r);
+        let step = (r / q1) * ((q2 - r) / (q2 - 2.0 * r));
+        w *= 1.0 + step;
+        if step.abs() <= f64::EPSILON {
+            break;
+        }
+    }
     w
 }

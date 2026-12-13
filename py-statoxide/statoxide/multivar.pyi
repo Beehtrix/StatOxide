@@ -2,12 +2,14 @@
 
 from typing import Any
 
-# PCA, Factor Analysis, and CCA
+# PCA, Factor Analysis, CCA, PLS, and FastICA
 def fit_pca(
     x: Any,
     n_components: int | None = None,
     center: bool = True,
     scale: bool = False,
+    x_new: Any | None = None,
+    scores_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_randomized_pca(
     x: Any,
@@ -15,12 +17,15 @@ def fit_randomized_pca(
     n_oversamples: int = 10,
     n_iter: int = 4,
     seed: int = 42,
+    x_new: Any | None = None,
+    scores_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_probabilistic_pca(
     x: Any,
     n_components: int,
     max_iter: int = 200,
     tol: float = 1e-6,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_sparse_pca(
     x: Any,
@@ -28,6 +33,7 @@ def fit_sparse_pca(
     alpha: float = 0.1,
     max_iter: int = 100,
     tol: float = 1e-5,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_factor_analysis(
     x: Any,
@@ -44,6 +50,29 @@ def fit_cca(
     n_components: int | None = None,
     reg_x: float = 0.0,
     reg_y: float = 0.0,
+    x_new: Any | None = None,
+    y_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_pls(
+    x: Any,
+    y: Any,
+    n_components: int = 2,
+    scale: bool = True,
+    max_iter: int = 500,
+    tol: float = 1e-12,
+    x_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_fast_ica(
+    x: Any,
+    n_components: int | None = None,
+    algorithm: str = "parallel",
+    fun: str = "logcosh",
+    whiten: bool = True,
+    max_iter: int = 200,
+    tol: float = 1e-4,
+    seed: int = 42,
+    x_new: Any | None = None,
+    fun_alpha: float = 1.0,
 ) -> dict[str, Any]: ...
 
 # Lavaan-style Structural Equation Modeling
@@ -110,6 +139,8 @@ def fit_bivariate_copula(
     v: Any,
     family: str = "clayton",
     method: str = "mle",
+    n_samples: int | None = None,
+    seed: int = 42,
 ) -> dict[str, Any]: ...
 def fit_gaussian_copula(
     u: Any,
@@ -136,6 +167,7 @@ def fit_gev(
     method: str = "mle",
     return_periods: Any | None = None,
     alpha: float = 0.05,
+    profile_ci: bool = False,
 ) -> dict[str, Any]: ...
 def fit_gpd(
     x: Any,
@@ -157,12 +189,14 @@ __all__ = [
     "fit_bivariate_copula",
     "fit_cca",
     "fit_factor_analysis",
+    "fit_fast_ica",
     "fit_gaussian_copula",
     "fit_gev",
     "fit_gmm",
     "fit_gpd",
     "fit_lda",
     "fit_pca",
+    "fit_pls",
     "fit_probabilistic_pca",
     "fit_qda",
     "fit_randomized_pca",

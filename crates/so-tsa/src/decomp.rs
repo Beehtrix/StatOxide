@@ -216,7 +216,8 @@ fn loess_eval_point(y: &[f64], rob_weights: &[f64], span: usize, degree: usize, 
     let q = span.min(m);
     let (left, right, max_dist) = if span > m {
         let d_edge = x0.abs().max(((m - 1) as f64 - x0).abs());
-        let d = d_edge * ((span as f64) / (m as f64));
+        // Cleveland et al. (1990) est() exact unit-spaced bandwidth when span > m.
+        let d = d_edge + ((span - m) as f64) * 0.5;
         (0usize, m, d.max(1e-12))
     } else {
         // Select contiguous window of length `q` centered as closely as possible to `x0`.
@@ -238,6 +239,10 @@ fn loess_eval_point(y: &[f64], rob_weights: &[f64], span: usize, degree: usize, 
         (left_u, right_u, d)
     };
 
+    let h9 = 0.999 * max_dist;
+    let h1 = 0.001 * max_dist;
+    let range = (m - 1) as f64;
+
     let compute_fit = |use_rob: bool| -> Option<f64> {
         let mut s0 = 0.0_f64;
         let mut s1 = 0.0_f64;
@@ -246,12 +251,16 @@ fn loess_eval_point(y: &[f64], rob_weights: &[f64], span: usize, degree: usize, 
         let mut t1 = 0.0_f64;
         for i in left..right {
             let dist = ((i as f64) - x0).abs();
-            let u = dist / max_dist;
-            if u >= 1.0 {
+            if dist > h9 {
                 continue;
             }
-            let om_u3 = 1.0 - u * u * u;
-            let tricube = om_u3 * om_u3 * om_u3;
+            let tricube = if dist <= h1 {
+                1.0
+            } else {
+                let u = dist / max_dist;
+                let om_u3 = 1.0 - u * u * u;
+                om_u3 * om_u3 * om_u3
+            };
             let w = if use_rob {
                 tricube * rob_weights[i]
             } else {
@@ -276,8 +285,11 @@ fn loess_eval_point(y: &[f64], rob_weights: &[f64], span: usize, degree: usize, 
         if degree == 0 {
             return Some(t0 / s0);
         }
+        // Cleveland et al. (1990) est() local-variance guard: fall back to degree-0
+        // weighted mean when support standard deviation <= 0.001 * (m - 1).
         let det = s0 * s2 - s1 * s1;
-        if det > 1e-14 * s0 * s2.max(1e-300) {
+        let local_var = det / (s0 * s0);
+        if local_var > 0.0 && local_var.sqrt() > 0.001 * range {
             Some((s2 * t0 - s1 * t1) / det)
         } else {
             Some(t0 / s0)
@@ -443,9 +455,13 @@ pub fn stl_decompose(x: &[f64], config: &StlConfig) -> SoResult<DecomposeResult>
             if h <= 1e-12 {
                 weights.fill(1.0);
             } else {
+                let c1 = 0.001 * h;
+                let c9 = 0.999 * h;
                 for (w_slot, &r) in weights.iter_mut().zip(abs_resid.iter()) {
-                    let u = r / h;
-                    if u < 1.0 {
+                    if r <= c1 {
+                        *w_slot = 1.0;
+                    } else if r <= c9 {
+                        let u = r / h;
                         let om = 1.0 - u * u;
                         *w_slot = om * om;
                     } else {

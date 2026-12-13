@@ -1,7 +1,7 @@
 //! Error functions, scaled complementary error function, tail-accurate Normal CDF/SF/PPF,
 //! inverse error functions, and Owen's $T$ function.
 
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, LN_2, PI, SQRT_2};
 
 use crate::numerics::horner;
 
@@ -13,6 +13,9 @@ const INV_SQRT_2PI: f64 = 0.3989422804014327;
 
 /// Exact $\sqrt{\pi} / 2$.
 const SQRT_PI_OVER_2: f64 = 0.886226925452758;
+
+/// Exact $\sqrt{2 / \pi}$.
+const SQRT_2_OVER_PI: f64 = 0.7978845608028654;
 
 /// Exact $2\pi$.
 const TWO_PI: f64 = 2.0 * PI;
@@ -270,6 +273,58 @@ pub fn norm_ppf(p: f64) -> f64 {
 #[must_use]
 pub fn norm_isf(q: f64) -> f64 {
     -norm_ppf(q)
+}
+
+/// Computes the inverse of [`log_ndtr`]: finds $x \in \mathbb{R}$ such that
+/// $\ln \Phi(x) = y$ for $y \in (-\infty, 0]$ without underflow or cancellation
+/// across extreme left ($y \ll -30$) and right ($y \to 0^-$) tails.
+#[must_use]
+pub fn ndtri_exp(y: f64) -> f64 {
+    if y.is_nan() || y > 0.0 {
+        return f64::NAN;
+    }
+    if y == 0.0 {
+        return f64::INFINITY;
+    }
+    if y == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if y == -LN_2 {
+        return 0.0;
+    }
+    if y > -LN_2 {
+        // y in (-ln 2, 0): p = exp(y) > 0.5, q = 1 - p = -expm1(y) in (0, 0.5).
+        return norm_isf(-y.exp_m1());
+    }
+
+    let mut x = if y >= -30.0 {
+        norm_ppf(y.exp())
+    } else {
+        if -y > 1e30 {
+            return -(-y).sqrt() * SQRT_2;
+        }
+        let l = -2.0 * y - TWO_PI.ln();
+        -(l - l.ln()).sqrt()
+    };
+
+    // Cubic Halley refinement on g(x) = log_ndtr(x) - y = 0:
+    // g'(x) = sqrt(2 / pi) / erfcx(-x / sqrt(2)), g''(x) / g'(x) = -x - g'(x).
+    for _ in 0..8 {
+        let g = log_ndtr(x) - y;
+        let ex = erfcx(-x * FRAC_1_SQRT_2);
+        if !(ex > 0.0 && ex.is_finite()) {
+            break;
+        }
+        let gp = SQRT_2_OVER_PI / ex;
+        let u = g / gp;
+        let denom = 1.0 - 0.5 * u * (x + gp);
+        let dx = if denom.abs() > 0.1 { u / denom } else { u };
+        x -= dx;
+        if dx.abs() <= f64::EPSILON * x.abs().max(1.0) {
+            break;
+        }
+    }
+    x
 }
 
 /// Computes the inverse complementary error function $\operatorname{erfc}^{-1}(y)$

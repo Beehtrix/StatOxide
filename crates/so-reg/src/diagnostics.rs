@@ -9,6 +9,7 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
 
+use crate::linear::LinearFit;
 use crate::utils::{
     has_constant_column, mat_mul, mat_mul_t, mat_vec_mul, normal_inference, serde_mat,
     std_errors_from_vcov, symmetrize, validate_xy,
@@ -723,5 +724,278 @@ where
         z_values,
         p_values,
         conf_int,
+    })
+}
+
+/// Internally studentized (standardized) residuals
+/// $r_i = \frac{e_{\text{eff}, i}}{\hat{\sigma}\sqrt{1 - h_{ii}}}$
+/// (matching `statsmodels` `OLSInfluence.resid_studentized_internal` and R `rstandard`).
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `fit` has inconsistent internal vector lengths.
+pub fn internally_studentized_residuals(fit: &LinearFit) -> SoResult<Vec<f64>> {
+    let n = fit.n_obs;
+    if fit.residuals.len() != n || fit.hat_diag.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "internally_studentized_residuals fit vectors".to_owned(),
+            expected: n,
+            actual: fit.residuals.len().min(fit.hat_diag.len()),
+        });
+    }
+    let sigma = fit.sigma;
+    let weights = fit.weights();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let hi = fit.hat_diag[i];
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 || sigma <= 0.0 || !sigma.is_finite() {
+            out.push(0.0);
+        } else {
+            let e_eff = match weights {
+                Some(w) => w[i].max(0.0).sqrt() * fit.residuals[i],
+                None => fit.residuals[i],
+            };
+            out.push(e_eff / (sigma * om_h.sqrt()));
+        }
+    }
+    Ok(out)
+}
+
+/// Exact Belsley–Kuh–Welsch (1980) `DFBETAS` parameter influence matrix ($n \times p$)
+/// measuring the standardized shift in $\hat{\beta}_j$ when observation $i$ is deleted
+/// (matching `statsmodels` `OLSInfluence.dfbetas` and R `dfbetas`).
+///
+/// Computed in closed form in $O(n p^2)$ via the Sherman–Morrison rank-1 leave-one-out
+/// identity without refitting $n$ times:
+///
+/// $$\operatorname{DFBETAS}_{i,j} = \frac{e_{\text{eff}, i}\, (A B)_{i, j}}{(1 - h_{ii})\, s_{(-i)} \sqrt{B_{jj}}}$$
+///
+/// where $B = (A^\top A)^+$ and $s_{(-i)}$ is the leave-one-out residual standard error.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `x` shape does not match `fit`,
+/// [`SoError::NonFiniteInput`] on non-finite entries, or
+/// [`SoError::InsufficientObservations`] if `fit.df_resid <= 1.0`.
+pub fn dfbetas(x: MatRef<'_, f64>, fit: &LinearFit) -> SoResult<Mat<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n != fit.n_obs || p != fit.coefficients.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "dfbetas design matrix".to_owned(),
+            expected: fit.n_obs * fit.coefficients.len(),
+            actual: n * p,
+        });
+    }
+    validate_finite_mat("x", x)?;
+    if !fit.df_resid.is_finite() || fit.df_resid <= 1.0 {
+        return Err(SoError::InsufficientObservations {
+            context: "dfbetas requires df_resid > 1".to_owned(),
+            required: fit.rank + 2,
+            actual: n,
+        });
+    }
+
+    let bread = fit.xtx_pinv();
+    let weights = fit.weights();
+    let a_eff_storage =
+        weights.map(|w| Mat::from_fn(n, p, |i, j| w[i].max(0.0).sqrt() * x[(i, j)]));
+    let a_eff = a_eff_storage.as_ref().map_or(x, Mat::as_ref);
+    let c_mat = mat_mul(a_eff, bread);
+
+    let diag_sqrt: Vec<f64> = (0..p).map(|j| bread[(j, j)].max(0.0).sqrt()).collect();
+    let mut out = Mat::<f64>::zeros(n, p);
+
+    for i in 0..n {
+        let hi = fit.hat_diag[i];
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 {
+            continue;
+        }
+        let e_eff = match weights {
+            Some(w) => w[i].max(0.0).sqrt() * fit.residuals[i],
+            None => fit.residuals[i],
+        };
+        let rss_del = (fit.rss - e_eff * e_eff / om_h).max(0.0);
+        let s_del = (rss_del / (fit.df_resid - 1.0)).sqrt();
+        if s_del <= 0.0 || !s_del.is_finite() {
+            continue;
+        }
+        let denom_i = om_h * s_del;
+        for (j, &dj) in diag_sqrt.iter().enumerate() {
+            if dj > 0.0 {
+                out[(i, j)] = (e_eff * c_mat[(i, j)]) / (denom_i * dj);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Exact Belsley–Kuh–Welsch (1980) `COVRATIO` determinant ratio measuring the effect of
+/// deleting observation $i$ on $\det(\widehat{\operatorname{Cov}}(\hat{\beta}))$
+/// (matching `statsmodels` `OLSInfluence.cov_ratio` and R `covratio`):
+///
+/// $$\operatorname{COVRATIO}_i = \left(\frac{s_{(-i)}^2}{\hat{\sigma}^2}\right)^{r} \frac{1}{1 - h_{ii}}$$
+///
+/// where $r = \operatorname{rank}(X)$.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `fit.df_resid <= 1.0`, or
+/// [`SoError::InvalidInput`] if `fit.sigma <= 0.0`.
+pub fn covratio(fit: &LinearFit) -> SoResult<Vec<f64>> {
+    let n = fit.n_obs;
+    if !fit.df_resid.is_finite() || fit.df_resid <= 1.0 {
+        return Err(SoError::InsufficientObservations {
+            context: "covratio requires df_resid > 1".to_owned(),
+            required: fit.rank + 2,
+            actual: n,
+        });
+    }
+    let sigma2 = fit.sigma * fit.sigma;
+    if sigma2 <= 0.0 || !sigma2.is_finite() {
+        return Err(SoError::InvalidInput(
+            "covratio is undefined when residual variance is zero".to_owned(),
+        ));
+    }
+
+    let weights = fit.weights();
+    let r_exp = fit.rank as i32;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let hi = fit.hat_diag[i];
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 {
+            out.push(f64::INFINITY);
+            continue;
+        }
+        let e_eff = match weights {
+            Some(w) => w[i].max(0.0).sqrt() * fit.residuals[i],
+            None => fit.residuals[i],
+        };
+        let rss_del = (fit.rss - e_eff * e_eff / om_h).max(0.0);
+        let s_del2 = rss_del / (fit.df_resid - 1.0);
+        out.push((s_del2 / sigma2).powi(r_exp) / om_h);
+    }
+    Ok(out)
+}
+
+/// Single model row in a nested linear-model ANOVA table returned by [`anova_lm_nested`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnovaLmRow {
+    /// Residual degrees of freedom of this model.
+    pub df_resid: f64,
+    /// Residual sum of squares (RSS / SSR) of this model.
+    pub ssr: f64,
+    /// Increase in model degrees of freedom relative to the previous restricted model (`None` for row 0).
+    pub df_diff: Option<f64>,
+    /// Reduction in residual sum of squares `ssr[i - 1] - ssr[i]` (`None` for row 0).
+    pub ss_diff: Option<f64>,
+    /// Sequential nested $F$-statistic `(ss_diff / df_diff) / scale` (`None` for row 0).
+    pub f_statistic: Option<f64>,
+    /// Upper-tail $F$-test $p$-value `Pr(>F)` (`None` for row 0).
+    pub p_value: Option<f64>,
+}
+
+/// Sequential nested-model ANOVA comparison table returned by [`anova_lm_nested`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnovaLmResult {
+    /// Ordered model rows from most restricted to largest (full) model.
+    pub rows: Vec<AnovaLmRow>,
+    /// Reference residual mean square $\hat{\sigma}_{\text{full}}^2 = \mathrm{SSR}_{\text{full}} / \mathrm{df}_{\text{full}}$
+    /// from the largest model.
+    pub scale: f64,
+    /// Denominator residual degrees of freedom from the largest model.
+    pub scale_df: f64,
+}
+
+/// Sequential Analysis of Variance ($F$-test) table comparing a sequence of nested linear
+/// models ordered from most restricted to most general
+/// (matching `statsmodels.stats.anova.anova_lm` and R `anova(m1, m2, ...)`).
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if fewer than 2 models are supplied,
+/// [`SoError::DimensionMismatch`] if models were fit on different observation counts, or
+/// [`SoError::InvalidInput`] if models are not ordered with strictly decreasing `df_resid`
+/// or the largest model has non-positive residual degrees of freedom.
+pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
+    if fits.len() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "anova_lm_nested models".to_owned(),
+            required: 2,
+            actual: fits.len(),
+        });
+    }
+    let n_obs = fits[0].n_obs;
+    for (idx, fit) in fits.iter().enumerate().skip(1) {
+        if fit.n_obs != n_obs {
+            return Err(SoError::DimensionMismatch {
+                context: format!("anova_lm_nested model[{idx}] n_obs"),
+                expected: n_obs,
+                actual: fit.n_obs,
+            });
+        }
+        if fit.df_resid >= fits[idx - 1].df_resid {
+            return Err(SoError::InvalidInput(format!(
+                "anova_lm_nested requires models ordered by increasing complexity (strictly decreasing df_resid); model[{idx}] has df_resid={} >= previous {}",
+                fit.df_resid,
+                fits[idx - 1].df_resid
+            )));
+        }
+    }
+
+    let largest = fits[fits.len() - 1];
+    if !largest.df_resid.is_finite() || largest.df_resid <= 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "anova_lm_nested: largest model must have positive df_resid, got {}",
+            largest.df_resid
+        )));
+    }
+    let scale_df = largest.df_resid;
+    let scale = largest.rss / scale_df;
+
+    let mut rows = Vec::with_capacity(fits.len());
+    rows.push(AnovaLmRow {
+        df_resid: fits[0].df_resid,
+        ssr: fits[0].rss,
+        df_diff: None,
+        ss_diff: None,
+        f_statistic: None,
+        p_value: None,
+    });
+
+    for idx in 1..fits.len() {
+        let df_diff = fits[idx - 1].df_resid - fits[idx].df_resid;
+        let ss_diff = fits[idx - 1].rss - fits[idx].rss;
+        let f_stat = if scale > 0.0 {
+            (ss_diff / df_diff) / scale
+        } else if ss_diff > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        let p_val = if !f_stat.is_finite() {
+            0.0
+        } else if f_stat <= 0.0 {
+            1.0
+        } else {
+            FisherF::new(df_diff, scale_df)?.sf(f_stat).clamp(0.0, 1.0)
+        };
+        rows.push(AnovaLmRow {
+            df_resid: fits[idx].df_resid,
+            ssr: fits[idx].rss,
+            df_diff: Some(df_diff),
+            ss_diff: Some(ss_diff),
+            f_statistic: Some(f_stat),
+            p_value: Some(p_val),
+        });
+    }
+
+    Ok(AnovaLmResult {
+        rows,
+        scale,
+        scale_df,
     })
 }

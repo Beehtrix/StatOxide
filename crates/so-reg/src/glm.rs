@@ -20,7 +20,7 @@ use crate::utils::{
     mat_vec_mul, norm_pdf, normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov,
     symmetrize, validate_xy,
 };
-use crate::vcov::{VcovRequest, compute_sandwich_vcov};
+use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
 
 /// Exponential-dispersion or quasi-likelihood GLM family.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -643,8 +643,15 @@ pub struct GlmConfig {
     pub offset: Option<Vec<f64>>,
     /// Optional non-negative prior observation weights.
     pub prior_weights: Option<Vec<f64>>,
-    /// Covariance estimator kind (default `Homoskedastic`; supports `HC0`–`HC4`, `HAC`, etc.).
+    /// Covariance estimator kind (default `Homoskedastic`; supports `HC0`–`HC4`, `HAC`, `Clustered`, `DriscollKraay`).
     pub vcov_kind: VcovKind,
+    /// Optional one-way or multi-way cluster identifiers (each vector of length `n`)
+    /// used when `vcov_kind` is [`VcovKind::Clustered`].
+    #[serde(default)]
+    pub clusters: Option<Vec<Vec<usize>>>,
+    /// Optional panel time identifiers (length `n`) used when `vcov_kind` is [`VcovKind::DriscollKraay`].
+    #[serde(default)]
+    pub time_ids: Option<Vec<usize>>,
     /// Dispersion scale estimation method (default `Auto`).
     pub scale_method: ScaleMethod,
     /// Underlying QR step-halving IRLS configuration.
@@ -663,6 +670,8 @@ impl GlmConfig {
             offset: None,
             prior_weights: None,
             vcov_kind: VcovKind::Homoskedastic,
+            clusters: None,
+            time_ids: None,
             scale_method: ScaleMethod::Auto,
             irls: IrlsConfig::default(),
             alpha: 0.05,
@@ -694,6 +703,27 @@ impl GlmConfig {
     #[must_use]
     pub fn with_vcov_kind(mut self, vcov_kind: VcovKind) -> Self {
         self.vcov_kind = vcov_kind;
+        self
+    }
+
+    /// Attach one-way or multi-way cluster identifier vectors (each of length `n`).
+    #[must_use]
+    pub fn with_clusters(mut self, clusters: Vec<Vec<usize>>) -> Self {
+        self.clusters = Some(clusters);
+        self
+    }
+
+    /// Attach a single one-way cluster identifier vector of length `n`.
+    #[must_use]
+    pub fn with_one_way_clusters(mut self, clusters: Vec<usize>) -> Self {
+        self.clusters = Some(vec![clusters]);
+        self
+    }
+
+    /// Attach panel time identifiers of length `n` for Driscoll–Kraay covariance.
+    #[must_use]
+    pub fn with_time_ids(mut self, time_ids: Vec<usize>) -> Self {
+        self.time_ids = Some(time_ids);
         self
     }
 }
@@ -1827,6 +1857,23 @@ impl GlmModel {
             let mut req = VcovRequest::new(config.vcov_kind, df_resid).with_sigma2(scale);
             if let Some(ref h) = hat_diag {
                 req = req.with_hat_diag(h);
+            }
+            if let Some(ref ways) = config.clusters {
+                if ways.len() == 1 {
+                    req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
+                } else if !ways.is_empty() {
+                    let refs: Vec<&[usize]> = ways.iter().map(Vec::as_slice).collect();
+                    req = req.with_cluster(ClusterSpec::MultiWay(refs));
+                }
+            } else if let Some(ref tids) = config.time_ids {
+                let lags = match config.vcov_kind {
+                    VcovKind::DriscollKraay { lags } => lags,
+                    _ => None,
+                };
+                req = req.with_cluster(ClusterSpec::DriscollKraay {
+                    time_ids: tids,
+                    lags,
+                });
             }
             compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &req)?
         };

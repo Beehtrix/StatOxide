@@ -1116,3 +1116,78 @@ fn nonparametric_lowess_kernel_reg_smoothing_spline_and_gam() {
     let _ = norm_cdf(0.0);
     y_noisy.clear();
 }
+
+#[test]
+fn gls_robust_vcov_matches_wls_and_hurdle_negbin_converges() {
+    let mut rng = SoRng::seed(3002);
+    let n = 60usize;
+    let x = Mat::from_fn(
+        n,
+        3,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.0 + 2.0 * x[(i, 1)] - 0.5 * x[(i, 2)] + rng.standard_normal())
+        .collect();
+    let w: Vec<f64> = (0..n).map(|_| 0.5 + 3.5 * rng.next_f64()).collect();
+    let sigma_diag = Mat::from_fn(n, n, |i, j| if i == j { 1.0 / w[i] } else { 0.0 });
+    let clusters: Vec<usize> = (0..n).map(|i| i / 6).collect();
+
+    let wls = WlsModel::fit(x.as_ref(), &y, &w, None).unwrap();
+    let gls = GlsModel::fit(x.as_ref(), &y, sigma_diag.as_ref(), None).unwrap();
+
+    let wls_hc3 = wls
+        .with_vcov(x.as_ref(), &VcovRequest::new(VcovKind::HC3, wls.df_resid))
+        .unwrap();
+    let gls_hc3 = gls
+        .with_vcov(x.as_ref(), &VcovRequest::new(VcovKind::HC3, gls.df_resid))
+        .unwrap();
+    for (&a, &b) in gls_hc3.std_errors.iter().zip(wls_hc3.std_errors.iter()) {
+        assert!((a - b).abs() <= 1e-13, "GLS/WLS HC3 mismatch: {a} vs {b}");
+    }
+
+    let cl_req = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 10,
+            small_sample_correction: true,
+        },
+        wls.df_resid,
+    )
+    .with_cluster(ClusterSpec::OneWay(&clusters));
+    let wls_cl = wls.with_vcov(x.as_ref(), &cl_req).unwrap();
+    let gls_cl = gls.with_vcov(x.as_ref(), &cl_req).unwrap();
+    for (&a, &b) in gls_cl.std_errors.iter().zip(wls_cl.std_errors.iter()) {
+        assert!(
+            (a - b).abs() <= 1e-13,
+            "GLS/WLS cluster mismatch: {a} vs {b}"
+        );
+    }
+
+    // Hurdle NegBin regression: must converge cleanly with finite negative log-likelihood.
+    let nh = 240usize;
+    let xh = Mat::from_fn(
+        nh,
+        2,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let mut yh = vec![0.0_f64; nh];
+    for (i, slot) in yh.iter_mut().enumerate() {
+        let p_pos = 1.0 / (1.0 + (-(0.3 + 0.7 * xh[(i, 1)])).exp());
+        if rng.next_f64() < p_pos {
+            let mu = (0.6 + 0.5 * xh[(i, 1)]).exp();
+            let u = rng.next_f64();
+            *slot = (1.0 + (mu * (-u.max(1e-12).ln())).floor()).min(30.0);
+        }
+    }
+    let hfit = HurdleModel::fit(
+        xh.as_ref(),
+        xh.as_ref(),
+        &yh,
+        HurdleKind::NegBin,
+        &DiscreteConfig::default(),
+    )
+    .unwrap();
+    assert!(hfit.converged);
+    assert!(hfit.log_likelihood.is_finite() && hfit.log_likelihood < 0.0);
+    assert!(hfit.alpha.unwrap() > 1e-4);
+}

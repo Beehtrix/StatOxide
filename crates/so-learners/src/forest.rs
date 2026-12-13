@@ -232,6 +232,16 @@ fn build_forest_parallel(
 ) -> SoResult<ForestBuildOutput> {
     let n = cols.nrows;
     let p = cols.ncols;
+    let active_rows: Vec<usize> = match weights {
+        Some(w) => (0..n).filter(|&i| w[i] > 0.0).collect(),
+        None => (0..n).collect(),
+    };
+    let n_active = active_rows.len();
+    if n_active == 0 {
+        return Err(SoError::InvalidInput(
+            "RandomForest::fit: no observations with strictly positive weight remain".to_owned(),
+        ));
+    }
     let tree_cfg = config.resolve_tree_config(p, for_classification);
     let streams = SoRng::seed(config.seed).split_streams(config.n_trees);
 
@@ -240,8 +250,13 @@ fn build_forest_parallel(
         .map(|mut rng| {
             let mut in_bag = vec![false; n];
             let (struct_idx, est_idx): (Vec<usize>, Vec<usize>) = if config.honesty {
-                let sub_n = (((n as f64) * config.sample_fraction).round() as usize).clamp(4, n);
-                let mut sub = rng.sample_indices_without_replacement(n, sub_n)?;
+                let sub_n = (((n_active as f64) * config.sample_fraction).round() as usize)
+                    .clamp(4, n_active);
+                let mut sub: Vec<usize> = rng
+                    .sample_indices_without_replacement(n_active, sub_n)?
+                    .into_iter()
+                    .map(|k| active_rows[k])
+                    .collect();
                 for &idx in &sub {
                     in_bag[idx] = true;
                 }
@@ -250,14 +265,23 @@ fn build_forest_parallel(
                 let est = sub.split_off(n_split);
                 (sub, est)
             } else if (config.sample_fraction - 1.0).abs() <= 1e-12 {
-                let boot = rng.sample_indices_with_replacement(n, n)?;
+                let boot: Vec<usize> = rng
+                    .sample_indices_with_replacement(n_active, n_active)?
+                    .into_iter()
+                    .map(|k| active_rows[k])
+                    .collect();
                 for &idx in &boot {
                     in_bag[idx] = true;
                 }
                 (boot.clone(), boot)
             } else {
-                let sub_n = (((n as f64) * config.sample_fraction).round() as usize).clamp(2, n);
-                let sub = rng.sample_indices_without_replacement(n, sub_n)?;
+                let sub_n = (((n_active as f64) * config.sample_fraction).round() as usize)
+                    .clamp(2.min(n_active), n_active);
+                let sub: Vec<usize> = rng
+                    .sample_indices_without_replacement(n_active, sub_n)?
+                    .into_iter()
+                    .map(|k| active_rows[k])
+                    .collect();
                 for &idx in &sub {
                     in_bag[idx] = true;
                 }
@@ -359,7 +383,8 @@ impl RandomForestRegressor {
         config: &ForestConfig,
     ) -> SoResult<Self> {
         let (n, p) = validate_xyw("RandomForestRegressor::fit", x, y, weights)?;
-        config.validate(n, p, false)?;
+        let n_active = weights.map_or(n, |w| w.iter().filter(|&&wi| wi > 0.0).count());
+        config.validate(n_active, p, false)?;
         let cols = ColumnMajorFeatures::from_mat(x);
         let built = build_forest_parallel(&cols, y, weights, config, false)?;
         Ok(Self {
@@ -510,7 +535,8 @@ impl RandomForestClassifier {
         if matches!(cls_cfg.criterion, TreeCriterion::Mse) {
             cls_cfg.criterion = TreeCriterion::Gini;
         }
-        cls_cfg.validate(n, p, true)?;
+        let n_active = weights.map_or(n, |w| w.iter().filter(|&&wi| wi > 0.0).count());
+        cls_cfg.validate(n_active, p, true)?;
         let cols = ColumnMajorFeatures::from_mat(x);
         let built = build_forest_parallel(&cols, y, weights, &cls_cfg, true)?;
         let oob_predictions = built

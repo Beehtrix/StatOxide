@@ -13,19 +13,40 @@ use so_core::{
     ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, SummaryTable, TableView, VcovKind,
     validate_finite_slice, validate_positive,
 };
-use so_dist::{ContinuousDist, FisherF};
+use so_dist::{ContinuousDist, FisherF, StudentT};
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx,
     validate_finite_mat,
 };
+use so_special::norm_isf;
 
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, has_constant_column, mat_mul, mat_mul_t,
-    mat_t_vec_mul, mat_vec_mul, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize,
-    t_inference, validate_xy, wald_linear_test,
+    mat_t_vec_mul, mat_vec_mul, quad_form, resolve_col_names, serde_mat, serde_opt_mat,
+    std_errors_from_vcov, symmetrize, t_inference, validate_xy, wald_linear_test,
 };
 use crate::vcov::{VcovRequest, compute_sandwich_vcov};
+
+/// Point predictions paired with $(1 - \alpha)$ mean confidence intervals and
+/// new-observation prediction intervals, returned by [`LinearFit::predict_with_intervals`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearPrediction {
+    /// Point predictions $\hat{y}_{\text{new}} = X_{\text{new}} \hat{\beta}$.
+    pub mean: Vec<f64>,
+    /// Standard errors of the conditional mean $\sqrt{x_i^\top \hat{V} x_i}$.
+    pub se_mean: Vec<f64>,
+    /// Lower $(1 - \alpha)$ confidence bounds for the conditional mean.
+    pub ci_lower: Vec<f64>,
+    /// Upper $(1 - \alpha)$ confidence bounds for the conditional mean.
+    pub ci_upper: Vec<f64>,
+    /// Standard errors for a new observation $\sqrt{\hat{\sigma}^2 + x_i^\top \hat{V} x_i}$.
+    pub se_obs: Vec<f64>,
+    /// Lower $(1 - \alpha)$ prediction bounds for a new observation.
+    pub pi_lower: Vec<f64>,
+    /// Upper $(1 - \alpha)$ prediction bounds for a new observation.
+    pub pi_upper: Vec<f64>,
+}
 
 /// Fitted linear regression result returned by [`OlsModel`], [`WlsModel`], and [`GlsModel`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +119,10 @@ pub struct LinearFit {
     xtx_pinv: Mat<f64>,
     /// Optional WLS observation weights retained for `with_vcov`.
     weights: Option<Vec<f64>>,
+    /// Precomputed whitened score matrix $X_w \odot e_w$ retained for GLS / GLSAR so
+    /// `with_vcov` evaluates exact whitened sandwich covariances matching `statsmodels.GLS`.
+    #[serde(default, with = "serde_opt_mat")]
+    whitened_scores: Option<Mat<f64>>,
     /// Significance level for confidence intervals (default `0.05`).
     alpha: f64,
 }
@@ -121,10 +146,16 @@ impl LinearFit {
         }
         validate_finite_mat("x", x)?;
 
-        let scores = Mat::from_fn(n, p, |i, j| {
-            let wi = self.weights.as_ref().map_or(1.0, |w| w[i]);
-            wi * x[(i, j)] * self.residuals[i]
-        });
+        let scores_storage;
+        let scores_ref = if let Some(ws) = &self.whitened_scores {
+            ws.as_ref()
+        } else {
+            scores_storage = Mat::from_fn(n, p, |i, j| {
+                let wi = self.weights.as_ref().map_or(1.0, |w| w[i]);
+                wi * x[(i, j)] * self.residuals[i]
+            });
+            scores_storage.as_ref()
+        };
 
         let mut req_eff = req.clone();
         if req_eff.hat_diag.is_none() {
@@ -137,7 +168,7 @@ impl LinearFit {
             req_eff.df_resid = self.df_resid;
         }
 
-        let vcov = compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores.as_ref(), &req_eff)?;
+        let vcov = compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores_ref, &req_eff)?;
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (t_values, p_values, conf_int) =
             t_inference(&self.coefficients, &std_errors, self.df_resid, self.alpha)?;
@@ -168,6 +199,88 @@ impl LinearFit {
         }
         validate_finite_mat("x_new", x_new)?;
         Ok(mat_vec_mul(x_new, &self.coefficients))
+    }
+
+    /// Predict responses along with $(1 - \alpha)$ mean confidence intervals and new-observation
+    /// prediction intervals (matching `statsmodels` `get_prediction().summary_frame(alpha)` and
+    /// R `predict.lm(..., interval = "confidence" | "prediction")`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `x_new.ncols() != p`,
+    /// [`SoError::NonFiniteInput`] on non-finite entries, or [`SoError::InvalidInput`] if
+    /// `alpha` is outside `(0, 1)`.
+    pub fn predict_with_intervals(
+        &self,
+        x_new: MatRef<'_, f64>,
+        alpha: f64,
+    ) -> SoResult<LinearPrediction> {
+        let p = self.coefficients.len();
+        if x_new.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "LinearFit::predict_with_intervals columns".to_owned(),
+                expected: p,
+                actual: x_new.ncols(),
+            });
+        }
+        validate_finite_mat("x_new", x_new)?;
+        if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+            return Err(SoError::InvalidInput(format!(
+                "LinearFit::predict_with_intervals requires alpha in (0, 1), got {alpha}"
+            )));
+        }
+
+        let m = x_new.nrows();
+        let mean = mat_vec_mul(x_new, &self.coefficients);
+        let crit = if self.df_resid.is_finite() && self.df_resid > 0.0 {
+            StudentT::new(self.df_resid)?.isf(0.5 * alpha)
+        } else {
+            norm_isf(0.5 * alpha)
+        };
+        let sigma2 = self.sigma * self.sigma;
+
+        let mut se_mean = Vec::with_capacity(m);
+        let mut ci_lower = Vec::with_capacity(m);
+        let mut ci_upper = Vec::with_capacity(m);
+        let mut se_obs = Vec::with_capacity(m);
+        let mut pi_lower = Vec::with_capacity(m);
+        let mut pi_upper = Vec::with_capacity(m);
+        let mut row = vec![0.0_f64; p];
+
+        for (i, &mu_i) in mean.iter().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot = x_new[(i, j)];
+            }
+            let var_m = quad_form(&row, self.vcov.as_ref()).max(0.0);
+            let sm = var_m.sqrt();
+            let so = (sigma2 + var_m).max(0.0).sqrt();
+            se_mean.push(sm);
+            ci_lower.push(mu_i - crit * sm);
+            ci_upper.push(mu_i + crit * sm);
+            se_obs.push(so);
+            pi_lower.push(mu_i - crit * so);
+            pi_upper.push(mu_i + crit * so);
+        }
+
+        Ok(LinearPrediction {
+            mean,
+            se_mean,
+            ci_lower,
+            ci_upper,
+            se_obs,
+            pi_lower,
+            pi_upper,
+        })
+    }
+
+    /// Borrow the stored bread matrix $(X^\top X)^+$ (or $(X^\top W X)^+$) for internal diagnostics.
+    pub(crate) fn xtx_pinv(&self) -> MatRef<'_, f64> {
+        self.xtx_pinv.as_ref()
+    }
+
+    /// Borrow optional WLS weights for internal influence diagnostics.
+    pub(crate) fn weights(&self) -> Option<&[f64]> {
+        self.weights.as_deref()
     }
 
     /// Predict responses on a new [`TableView`] using the stored [`FormulaEncoding`].
@@ -869,6 +982,12 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
     let aic = -2.0 * log_likelihood + 2.0 * rf;
     let bic = -2.0 * log_likelihood + nf.ln() * rf;
 
+    let whitened_scores = if !comp.is_unweighted && comp.weights.is_none() {
+        Some(Mat::from_fn(n, p, |i, j| comp.x_eff[(i, j)] * resid_eff[i]))
+    } else {
+        None
+    };
+
     Ok(LinearFit {
         coefficients,
         vcov,
@@ -903,6 +1022,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
         encoding: comp.encoding,
         xtx_pinv,
         weights: comp.weights,
+        whitened_scores,
         alpha,
     })
 }

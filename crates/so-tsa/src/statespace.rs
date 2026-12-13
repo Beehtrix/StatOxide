@@ -1113,14 +1113,27 @@ impl UnobservedComponentsModel {
         let mut h_mat = Mat::<f64>::zeros(1, 1);
         h_mat[(0, 0)] = s2_irr;
 
-        StateSpaceSpec::time_invariant(
-            z,
-            t_mat,
-            r_mat,
-            q_mat,
-            h_mat,
-            StateInit::Diffuse { kappa: 1e6 },
-        )
+        let init = if config.cycle {
+            // Mixed initialization: approximate diffuse prior for non-stationary level /
+            // trend / seasonal blocks, and exact stationary variance sigma_kappa^2 / (1 - rho^2)
+            // for the stationary Harvey trigonometric cycle block (psi_0, psi_0*).
+            let mut p0 = Mat::<f64>::zeros(m, m);
+            let non_cyc = m - 2;
+            for i in 0..non_cyc {
+                p0[(i, i)] = 1e6;
+            }
+            let cyc_var = s2_cyc / (1.0 - rho * rho).max(1e-6);
+            p0[(non_cyc, non_cyc)] = cyc_var;
+            p0[(non_cyc + 1, non_cyc + 1)] = cyc_var;
+            StateInit::Known {
+                mean: vec![0.0; m],
+                cov: p0,
+            }
+        } else {
+            StateInit::Diffuse { kappa: 1e6 }
+        };
+
+        StateSpaceSpec::time_invariant(z, t_mat, r_mat, q_mat, h_mat, init)
     }
 
     /// Fit an Unobserved Components structural model via exact Kalman MLE (`minimize_lbfgs_b`).
@@ -1208,7 +1221,19 @@ impl UnobservedComponentsModel {
             ..LbfgsConfig::default()
         };
         let opt = minimize_lbfgs_b(&fd, &x0, &bounds, &opt_cfg)?;
-        let theta = opt.x;
+        let mut theta = opt.x;
+
+        if config.cycle {
+            let mut x0_alt = x0.clone();
+            let last_idx = x0_alt.len() - 1;
+            x0_alt[last_idx] = -2.0; // lower frequency start (~0.41 rad)
+            if let Ok(opt_alt) = minimize_lbfgs_b(&fd, &x0_alt, &bounds, &opt_cfg)
+                && opt_alt.value.is_finite()
+                && opt_alt.value < opt.value
+            {
+                theta = opt_alt.x;
+            }
+        }
 
         let spec = Self::build_spec(config, &theta);
         let smooth = kalman_smoother(y_mat.as_ref(), &spec)?;

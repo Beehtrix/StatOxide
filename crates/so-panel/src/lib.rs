@@ -56,7 +56,9 @@ pub use did::{
     EventTimeEstimate, HonestDidMethod, HonestDidResult, HonestDidSensitivity, SunAbraham,
     SunAbrahamConfig, SunAbrahamFit,
 };
-pub use iv::{IvConfig, IvDiagnostics, IvEstimator, IvFit, IvModel};
+pub use iv::{
+    IvConfig, IvDiagnostics, IvEstimator, IvFit, IvModel, c_statistic, endogeneity_c_statistic,
+};
 pub use panel::{
     BetweenModel, DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod,
     FeOlsConfig, FeOlsFit, FeOlsModel, FirstDifferenceModel, PanelLinearConfig, PanelLinearFit,

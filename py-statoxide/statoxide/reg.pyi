@@ -16,6 +16,10 @@ def fit_ols(
     n_boot: int = 500,
     seed: int = 42,
     col_names: list[str] | None = None,
+    x_new: Any | None = None,
+    pred_alpha: float = 0.05,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_ols_formula(
     formula: str,
@@ -28,18 +32,44 @@ def fit_ols_formula(
     hac_kernel: str = "bartlett",
     small_sample_correction: bool = True,
     clip_psd: bool = True,
+    x_new: Any | None = None,
+    pred_alpha: float = 0.05,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_wls(
     x: Any,
     y: Any,
     weights: Any,
     col_names: list[str] | None = None,
+    vcov_kind: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    n_boot: int = 500,
+    seed: int = 42,
+    x_new: Any | None = None,
+    pred_alpha: float = 0.05,
 ) -> dict[str, Any]: ...
 def fit_gls(
     x: Any,
     y: Any,
     sigma: Any,
     col_names: list[str] | None = None,
+    vcov_kind: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    n_boot: int = 500,
+    seed: int = 42,
+    x_new: Any | None = None,
+    pred_alpha: float = 0.05,
 ) -> dict[str, Any]: ...
 def fit_glsar(
     x: Any,
@@ -87,6 +117,14 @@ def fit_glm(
     tweedie_power: float = 1.5,
     col_names: list[str] | None = None,
     compute_ame: bool = True,
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    compute_mem: bool = False,
+    x_new: Any | None = None,
+    offset_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_glm_formula(
     formula: str,
@@ -99,6 +137,14 @@ def fit_glm_formula(
     nb_alpha: float = 1.0,
     tweedie_power: float = 1.5,
     compute_ame: bool = True,
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    compute_mem: bool = False,
+    x_new: Any | None = None,
+    offset_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_gee(
     x: Any,
@@ -110,6 +156,7 @@ def fit_gee(
     max_iter: int = 100,
     tol: float = 1e-8,
     col_names: list[str] | None = None,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 
 # Discrete choice, count & selection
@@ -119,6 +166,8 @@ def fit_logit(
     ridge: float = 0.0,
     col_names: list[str] | None = None,
     compute_ame: bool = True,
+    compute_mem: bool = False,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_probit(
     x: Any,
@@ -126,31 +175,44 @@ def fit_probit(
     ridge: float = 0.0,
     col_names: list[str] | None = None,
     compute_ame: bool = True,
+    compute_mem: bool = False,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_mnlogit(
     x: Any,
     y_classes: Any,
     n_classes: int | None = None,
     ridge: float = 0.0,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_ordered(
     x: Any,
     y_levels: Any,
     link: str = "logit",
     ridge: float = 0.0,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
-def fit_negbin(x: Any, y: Any, ridge: float = 0.0) -> dict[str, Any]: ...
+def fit_negbin(
+    x: Any,
+    y: Any,
+    ridge: float = 0.0,
+    x_new: Any | None = None,
+) -> dict[str, Any]: ...
 def fit_zip(
     x_count: Any,
     y: Any,
     x_inflate: Any | None = None,
     ridge: float = 0.0,
+    x_new: Any | None = None,
+    x_inflate_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_zinb(
     x_count: Any,
     y: Any,
     x_inflate: Any | None = None,
     ridge: float = 0.0,
+    x_new: Any | None = None,
+    x_inflate_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_tobit(
     x: Any,
@@ -158,6 +220,7 @@ def fit_tobit(
     lower_bound: float | None = None,
     upper_bound: float | None = None,
     ridge: float = 0.0,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_heckman(
     x_outcome: Any,
@@ -179,12 +242,14 @@ def fit_rlm(
     max_iter: int = 100,
     tol: float = 1e-8,
     col_names: list[str] | None = None,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_mm(
     x: Any,
     y: Any,
     seed: int = 42,
     col_names: list[str] | None = None,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def theil_sen_1d(x: Any, y: Any, alpha: float = 0.05) -> dict[str, Any]: ...
 def fit_quantreg(
@@ -197,6 +262,7 @@ def fit_quantreg(
     tol: float = 1e-10,
     max_iter: int = 200,
     col_names: list[str] | None = None,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 
 # Mixed effects
@@ -271,14 +337,136 @@ def fit_gam(
     lambdas: Any | None = None,
     max_iter: int = 100,
     tol: float = 1e-8,
+    x_new: Any | None = None,
+) -> dict[str, Any]: ...
+
+# Wave 2 extended bindings (previously unbound + Tier-B)
+def fit_hurdle(
+    x_count: Any,
+    y: Any,
+    x_zero: Any | None = None,
+    kind: str = "poisson",
+    ridge: float = 0.0,
+    x_new: Any | None = None,
+    x_zero_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_kernel_reg(
+    x: Any,
+    y: Any,
+    x_eval: Any | None = None,
+    kind: str = "local_linear",
+    kernel: str = "gaussian",
+    bandwidth: float | None = None,
+) -> dict[str, Any]: ...
+def fit_restricted_ls(
+    x: Any,
+    y: Any,
+    r_mat: Any,
+    q_vec: Any,
+) -> dict[str, Any]: ...
+def fit_rolling_ols(x: Any, y: Any, window: int) -> dict[str, Any]: ...
+def fit_recursive_ls(x: Any, y: Any) -> dict[str, Any]: ...
+def fit_penalized_logit(
+    x: Any,
+    y: Any,
+    lam: float,
+    alpha: float = 1.0,
+    fit_intercept: bool = True,
+    max_iter: int = 100,
+    tol: float = 1e-8,
+    x_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_ridge(
+    x: Any,
+    y: Any,
+    lam: float,
+    fit_intercept: bool = True,
+    x_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_elastic_net(
+    x: Any,
+    y: Any,
+    lam: float,
+    alpha: float = 1.0,
+    fit_intercept: bool = True,
+    non_negative: bool = False,
+    tol: float = 1e-10,
+    max_iter: int = 10_000,
+    x_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_quantreg_multi(
+    x: Any,
+    y: Any,
+    taus: Any,
+    se_method: str = "powell",
+    n_boot: int = 200,
+    seed: int = 42,
+    tol: float = 1e-10,
+    max_iter: int = 200,
+    col_names: list[str] | None = None,
+    x_new: Any | None = None,
+) -> list[dict[str, Any]]: ...
+def chow_test(x: Any, y: Any, split_idx: int) -> dict[str, Any]: ...
+def goldfeld_quandt_test(
+    x: Any,
+    y: Any,
+    split_frac: float = 0.5,
+) -> dict[str, Any]: ...
+def likelihood_ratio_test(
+    ll_full: float,
+    ll_restricted: float,
+    df_diff: float,
+) -> dict[str, Any]: ...
+def delta_method(
+    params: Any,
+    vcov: Any,
+    g_or_fn: Any,
+    grad_or_fn: Any | None = None,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def compute_sandwich_vcov(
+    x: Any,
+    resid: Any,
+    vcov_kind: str = "hc3",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    n_boot: int = 500,
+    seed: int = 42,
+) -> Any: ...
+def ols_influence_diagnostics(
+    x: Any,
+    y: Any,
+    weights: Any | None = None,
+) -> dict[str, Any]: ...
+def anova_lm_nested(x_models: Any, y: Any) -> dict[str, Any]: ...
+def fit_beta_reg(
+    x: Any,
+    y: Any,
+    link: str = "logit",
+    max_iter: int = 300,
+    tol: float = 1e-8,
+    alpha: float = 0.05,
+    col_names: list[str] | None = None,
+    x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 
 __all__ = [
+    "anova_lm_nested",
     "breusch_godfrey_test",
     "breusch_pagan_test",
+    "chow_test",
     "compute_cr2_vcov",
+    "compute_sandwich_vcov",
+    "delta_method",
     "durbin_watson",
+    "fit_beta_reg",
     "fit_debiased_lasso",
+    "fit_elastic_net",
     "fit_elastic_net_cv",
     "fit_gam",
     "fit_gee",
@@ -288,6 +476,8 @@ __all__ = [
     "fit_gls",
     "fit_glsar",
     "fit_heckman",
+    "fit_hurdle",
+    "fit_kernel_reg",
     "fit_lmm",
     "fit_logit",
     "fit_mm",
@@ -296,16 +486,25 @@ __all__ = [
     "fit_ols",
     "fit_ols_formula",
     "fit_ordered",
+    "fit_penalized_logit",
     "fit_probit",
     "fit_quantreg",
+    "fit_quantreg_multi",
+    "fit_recursive_ls",
+    "fit_restricted_ls",
+    "fit_ridge",
     "fit_ridge_cv",
     "fit_rlm",
+    "fit_rolling_ols",
     "fit_smoothing_spline",
     "fit_tobit",
     "fit_wls",
     "fit_zinb",
     "fit_zip",
+    "goldfeld_quandt_test",
+    "likelihood_ratio_test",
     "lowess",
+    "ols_influence_diagnostics",
     "ramsey_reset_test",
     "theil_sen_1d",
     "white_test",

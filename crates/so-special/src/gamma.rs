@@ -4,10 +4,10 @@
 //! DiDonato-Morris Stirling residuals, Temme's uniform asymptotic expansion,
 //! modified Lentz continued fractions, and safeguarded bracketed Halley-Newton inversion.
 
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::{EULER_GAMMA, LN_2, PI};
 
 use crate::erf::norm_ppf;
-use crate::numerics::horner;
+use crate::numerics::{horner, log1mexp};
 
 /// Exact $\frac{1}{2}\ln(2\pi)$.
 const HALF_LN_2PI: f64 = 0.9189385332046727;
@@ -53,7 +53,7 @@ const STIRLING_COEFFS: [f64; 8] = [
 ];
 
 /// Even Bernoulli numbers $B_{2k}$ for $k = 1, \dots, 12$.
-const BERNOULLI_EVEN: [f64; 12] = [
+pub(crate) const BERNOULLI_EVEN: [f64; 12] = [
     0.16666666666666666,
     -0.03333333333333333,
     0.023809523809523808,
@@ -141,6 +141,46 @@ const TEMME_D4: [f64; 6] = [
     5.9108024357224175e-5,
     -3.947776249024626e-5,
 ];
+
+/// Taylor coefficients of $\ln\Gamma(1 + a) / a = -\gamma + \sum_{k=2}^{25} \frac{(-1)^k \zeta(k)}{k} a^{k-1}$
+/// for $|a| \le 0.25$, avoiding `1.0 + a` precision loss as $a \to 0$.
+const LGAMMA1P_COEFFS: [f64; 25] = [
+    -EULER_GAMMA,
+    0.8224670334241132,
+    -0.40068563438653143,
+    0.27058080842778454,
+    -0.20738555102867398,
+    0.1695571769974082,
+    -0.1440498967688461,
+    0.12550966952474304,
+    -0.11133426586956469,
+    0.1000994575127818,
+    -0.09095401714582904,
+    0.083353840546109,
+    -0.0769325164113522,
+    0.07143294629536133,
+    -0.06666870588242046,
+    0.06250095514121304,
+    -0.058823978658684585,
+    0.055555767627403614,
+    -0.05263167937961666,
+    0.05000004769810169,
+    -0.047619070330142226,
+    0.04545455629320467,
+    -0.04347826605304026,
+    0.04166666915034121,
+    -0.04000000119214014,
+];
+
+/// Computes $\ln\Gamma(1 + a)$ accurately for small $|a|$ without cancellation in `1.0 + a`.
+#[inline]
+fn lgamma1p(a: f64) -> f64 {
+    if a.abs() <= 0.25 {
+        a * horner(&LGAMMA1P_COEFFS, a)
+    } else {
+        lgamma(1.0 + a)
+    }
+}
 
 /// Stirling correction residual $\Delta(x) = \ln\Gamma(x) - (x - \frac{1}{2})\ln x + x - \frac{1}{2}\ln(2\pi)$
 /// accurate to full `f64` precision for $x \ge 10$.
@@ -530,7 +570,11 @@ fn gammainc_temme(a: f64, x: f64) -> (f64, f64) {
 
 /// Computes $\ln P(a, x)$ via power series (for $x < a + 1$).
 fn ln_gammainc_series(a: f64, x: f64) -> f64 {
-    let ln_d = ln_gamma_prefactor(a, x);
+    let ln_pre = if a < 0.5 {
+        a * x.ln() - x - lgamma1p(a)
+    } else {
+        ln_gamma_prefactor(a, x) - a.ln()
+    };
     let mut sum = 1.0;
     let mut term = 1.0;
     let mut ln_scale = 0.0;
@@ -548,7 +592,54 @@ fn ln_gammainc_series(a: f64, x: f64) -> f64 {
             break;
         }
     }
-    ln_d - a.ln() + ln_scale + sum.ln()
+    ln_pre + ln_scale + sum.ln()
+}
+
+/// Computes $\ln P(a, e^u)$ via power series directly in $u = \ln x$ for small $a < 0.5$ and $e^u < 1.1$,
+/// avoiding subnormal rounding of `x.ln()` when $u \in [-745, -708]$.
+fn ln_gammainc_series_u(a: f64, u: f64) -> f64 {
+    let x = u.exp();
+    let lg1p = lgamma1p(a);
+    if x == 0.0 {
+        return a * u - lg1p;
+    }
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for n in 1..500u32 {
+        term *= x / (a + f64::from(n));
+        sum += term;
+        if term <= f64::EPSILON * sum {
+            break;
+        }
+    }
+    a * u - x - lg1p + sum.ln()
+}
+
+/// Computes $Q(a, e^u)$ directly for $a < 0.5$ and $x = e^u < 1.1$ without
+/// $1 - P(a, x)$ catastrophic cancellation, using `lgamma1p(a).exp_m1() - (a * u).exp_m1()`
+/// and the alternating incomplete gamma series.
+fn gammaincc_small_a_u(a: f64, u: f64) -> f64 {
+    let lg1p = lgamma1p(a);
+    let g1p = lg1p.exp();
+    let a_u = a * u;
+    let term1 = (lg1p.exp_m1() - a_u.exp_m1()) / g1p;
+    let x = u.exp();
+    if x == 0.0 {
+        return term1.clamp(0.0, 1.0);
+    }
+    let mut sum = 0.0;
+    let mut c = 1.0;
+    for n in 1..200u32 {
+        let nf = f64::from(n);
+        c *= -x / nf;
+        let term = c / (a + nf);
+        sum += term;
+        if term.abs() <= f64::EPSILON * sum.abs() {
+            break;
+        }
+    }
+    let term2 = a * (a_u - lg1p).exp() * sum;
+    (term1 - term2).clamp(0.0, 1.0)
 }
 
 /// Computes $\ln Q(a, x)$ via modified Lentz Legendre continued fraction (for $x \ge a + 1$).
@@ -587,6 +678,9 @@ fn gammainc_pair(a: f64, x: f64) -> (f64, f64) {
     if a.is_nan() || x.is_nan() || a <= 0.0 || x < 0.0 {
         return (f64::NAN, f64::NAN);
     }
+    if a.is_infinite() && x.is_infinite() {
+        return (f64::NAN, f64::NAN);
+    }
     if x == 0.0 {
         return (0.0, 1.0);
     }
@@ -602,6 +696,19 @@ fn gammainc_pair(a: f64, x: f64) -> (f64, f64) {
             return gammainc_temme(a, x);
         }
     }
+    if a < 0.5 {
+        if x < 1.1 {
+            let q = gammaincc_small_a_u(a, x.ln());
+            let p = if q <= 0.5 {
+                1.0 - q
+            } else {
+                ln_gammainc_series(a, x).exp().min(1.0)
+            };
+            return (p, q);
+        }
+        let q = ln_gammaincc_cf(a, x).exp().min(1.0);
+        return (1.0 - q, q);
+    }
     if x < a + 1.0 {
         let p = ln_gammainc_series(a, x).exp().min(1.0);
         (p, 1.0 - p)
@@ -609,6 +716,106 @@ fn gammainc_pair(a: f64, x: f64) -> (f64, f64) {
         let q = ln_gammaincc_cf(a, x).exp().min(1.0);
         (1.0 - q, q)
     }
+}
+
+/// Evaluates $(\ln P(a, e^u), \ln Q(a, e^u))$ in log-coordinate space $u = \ln x$ for $a < 0.5$.
+fn ln_gamma_pair_u(a: f64, u: f64) -> (f64, f64) {
+    let x = u.exp();
+    if x < 1.1 {
+        let q = gammaincc_small_a_u(a, u);
+        if q <= 0.5 {
+            let ln_q = if q > 0.0 { q.ln() } else { f64::NEG_INFINITY };
+            let ln_p = (-q).ln_1p();
+            (ln_p, ln_q)
+        } else {
+            let ln_p = ln_gammainc_series_u(a, u);
+            let ln_q = q.ln();
+            (ln_p, ln_q)
+        }
+    } else {
+        let ln_q = ln_gammaincc_cf(a, x).min(0.0);
+        let ln_p = log1mexp(ln_q);
+        (ln_p, ln_q)
+    }
+}
+
+/// Log-space ($u = \ln x$) bracketed Newton solver for small shape $a \in (0, 0.5)$,
+/// eliminating small-$a$ saturation and arithmetic-bisection stalling.
+fn gammainc_inv_small_a(a: f64, p: f64, q: f64, use_upper: bool) -> f64 {
+    let ln_p = if use_upper { (-q).ln_1p() } else { p.ln() };
+    let ln_q = if use_upper { q.ln() } else { (-p).ln_1p() };
+    let upper_mode = if use_upper { q < 0.5 } else { p > 0.5 };
+    let lg1p = lgamma1p(a);
+    let u0 = (ln_p + lg1p) / a;
+    if u0 < -745.14 {
+        return 0.0;
+    }
+
+    let mut u = if upper_mode && ln_q < (0.5 * a).ln() {
+        let c = a.ln() - ln_q - lg1p;
+        let x0 = if c > 1.5 {
+            (c + (a - 1.0) * c.ln()).max(0.5)
+        } else {
+            0.5
+        };
+        x0.ln()
+    } else {
+        u0.min(0.5)
+    };
+
+    let mut lo = -745.14_f64;
+    let mut hi = 8.0_f64;
+    u = u.clamp(lo + 1e-6, hi - 1e-6);
+
+    for _ in 0..100 {
+        let (ln_p_cur, ln_q_cur) = ln_gamma_pair_u(a, u);
+        let (f_val, ln_denom, tol) = if upper_mode {
+            (ln_q - ln_q_cur, ln_q_cur, 1e-15 * ln_q.abs().max(1.0))
+        } else {
+            (ln_p_cur - ln_p, ln_p_cur, 1e-15 * ln_p.abs().max(1.0))
+        };
+
+        if f_val == 0.0 {
+            return u.exp();
+        }
+        if f_val < 0.0 {
+            lo = lo.max(u);
+        } else {
+            hi = hi.min(u);
+        }
+        if f_val.abs() <= tol {
+            return u.exp();
+        }
+
+        let x = u.exp();
+        let ln_gp = a * u - x - (lg1p - a.ln()) - ln_denom;
+        let mut u_next = f64::NAN;
+        if ln_denom.is_finite() && (-700.0..700.0).contains(&ln_gp) {
+            let gp = ln_gp.exp();
+            if gp > 0.0 && gp.is_finite() {
+                let du = -f_val / gp;
+                if du.abs() <= 2e-15 * u.abs().max(1.0) {
+                    return u.exp();
+                }
+                if du.abs() < 100.0 {
+                    u_next = u + du;
+                }
+            }
+        }
+
+        if !u_next.is_finite() || u_next <= lo || u_next >= hi {
+            u_next = 0.5 * (lo + hi);
+        }
+        if u_next == u {
+            return u.exp();
+        }
+        u = u_next;
+        if (hi - lo) <= 2e-15 * u.abs().max(1.0) {
+            break;
+        }
+    }
+
+    u.exp()
 }
 
 /// Computes the regularized lower incomplete gamma function
@@ -656,6 +863,11 @@ fn gammainc_inv_impl(a: f64, p: f64, q: f64, use_upper: bool) -> f64 {
     // Exact closed form for Exponential (a = 1): P(1, x) = 1 - e^{-x}, Q(1, x) = e^{-x}.
     if a == 1.0 {
         return if use_upper { -q.ln() } else { -(-p).ln_1p() };
+    }
+
+    // Small-a log-space solver avoids saturation and arithmetic-bisection stalling.
+    if a < 0.5 {
+        return gammainc_inv_small_a(a, p, q, use_upper);
     }
 
     // Determine effective tail mode: solve P(a, x) = p when p <= 0.5, else Q(a, x) = q.

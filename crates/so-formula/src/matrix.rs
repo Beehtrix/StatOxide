@@ -690,6 +690,7 @@ pub(crate) fn materialize_formula(
 
     let main_block = fit_encoded_block(
         main_has_intercept,
+        !formula.fe_terms.is_empty(),
         &main_terms,
         table,
         &kept_rows,
@@ -701,6 +702,7 @@ pub(crate) fn materialize_formula(
     let (iv_endog_block, iv_instr_block) = if let Some(iv) = &formula.iv {
         let endog_blk = fit_encoded_block(
             false,
+            false,
             &iv.endog,
             table,
             &kept_rows,
@@ -709,6 +711,7 @@ pub(crate) fn materialize_formula(
             &mut transforms,
         )?;
         let instr_blk = fit_encoded_block(
+            false,
             false,
             &iv.instruments,
             table,
@@ -750,6 +753,7 @@ pub(crate) fn materialize_formula(
         )?;
         let re_block = fit_encoded_block(
             re.has_intercept,
+            false,
             &re.terms,
             table,
             &kept_rows,
@@ -1536,8 +1540,13 @@ fn resolve_contrast_spec(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal block fitter threads shared caches and intercept-absorption state"
+)]
 fn fit_encoded_block(
     has_intercept: bool,
+    intercept_absorbed: bool,
     terms: &[Term],
     table: &TableView<'_>,
     kept_rows: &[usize],
@@ -1546,12 +1555,15 @@ fn fit_encoded_block(
     transforms: &mut IndexMap<String, FittedTransform>,
 ) -> SoResult<EncodedBlock> {
     // Wilkinson–Rogers subset-coverage tracker guaranteeing full-rank categorical coding
-    // matching R's `model.matrix` (e.g. `0 + a + b`, `a / b`, `1 + a:x` vs `1 + x + a:x`).
+    // matching R's `model.matrix` (e.g. `0 + a + b`, `a / b`, `1 + a:x` vs `1 + x + a:x`)
+    // and `fixest::feols` (where absorbed fixed effects span the constant intercept).
     let mut covered: BTreeSet<(Vec<String>, BTreeSet<String>)> = BTreeSet::new();
     let mut col_names = Vec::new();
     if has_intercept {
         covered.insert((Vec::new(), BTreeSet::new()));
         col_names.push("(Intercept)".to_owned());
+    } else if intercept_absorbed {
+        covered.insert((Vec::new(), BTreeSet::new()));
     }
 
     let mut encoded_terms = Vec::with_capacity(terms.len());

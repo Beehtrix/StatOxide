@@ -22,7 +22,7 @@ use so_optim::{
     DiffObjective, FistaConfig, OptimConfig, ScalarObjective, minimize_fista,
     project_simplex_in_place,
 };
-use so_special::{autocovariance_fft, logsumexp, norm_ppf};
+use so_special::{autocovariance_fft, logsumexp, norm_ppf, softplus};
 
 use crate::mcmc::InferenceData;
 
@@ -566,13 +566,16 @@ fn gpd_fit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
     }
     let nf = n as f64;
     let x_max = x_sorted[n - 1];
+    if !x_max.is_finite() {
+        return (f64::INFINITY, f64::NAN);
+    }
     let x_mean = x_sorted.iter().sum::<f64>() / nf;
-    if x_max <= 1e-15 || !x_max.is_finite() {
+    if x_max <= 1e-15 {
         return (0.0, x_mean.max(1e-15));
     }
 
     let q_idx = ((0.25 * nf + 0.5).floor() as usize).min(n - 1);
-    let x_star = if x_sorted[q_idx] > 1e-15 {
+    let x_star = if x_sorted[q_idx] > 0.0 {
         x_sorted[q_idx]
     } else {
         x_mean.max(1e-15)
@@ -630,6 +633,106 @@ fn gpd_fit_zhang_stephens(x_sorted: &[f64]) -> (f64, f64) {
     (k_shrunk, sigma)
 }
 
+/// Overflow-free log-scale Zhang & Stephens (2009) GPD estimator for extreme heavy tails
+/// where `d_sorted[i] = shifted[i] - cutoff >= 0` spans $> 700$ log-units (where linear
+/// `exp(d) - 1` overflows `f64::MAX` and max-shifted `exp(shifted)` underflows at the
+/// lower quartile). Returns `(k_shrunk, ln_sigma)` in the cutoff-relative scale.
+fn gpd_fit_log_scale(d_sorted: &[f64]) -> (f64, f64) {
+    let n = d_sorted.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let u: Vec<f64> = d_sorted
+        .iter()
+        .map(|&d| {
+            if d <= 0.0 {
+                f64::NEG_INFINITY
+            } else if d > 40.0 {
+                d
+            } else {
+                d.exp_m1().ln()
+            }
+        })
+        .collect();
+
+    let u_max = u[n - 1];
+    if !u_max.is_finite() {
+        return (0.0, f64::NEG_INFINITY);
+    }
+
+    let q_idx = ((0.25 * nf + 0.5).floor() as usize).min(n - 1);
+    let u_star = if u[q_idx].is_finite() {
+        u[q_idx]
+    } else {
+        match u.iter().copied().find(|v| v.is_finite()) {
+            Some(first) => first,
+            None => return (0.0, f64::NEG_INFINITY),
+        }
+    };
+
+    let m = 30usize + (nf.sqrt().floor() as usize);
+    let mf = m as f64;
+    let mut ln_c_grid = Vec::with_capacity(m);
+    let mut l_prof = Vec::with_capacity(m);
+
+    for j in 1..=m {
+        let jf = j as f64;
+        let tj = ((mf / (jf - 0.5)).sqrt() - 1.0) / 3.0;
+        let diff_star = u_star - u_max;
+        let ratio = if diff_star > -700.0 {
+            diff_star.exp() / tj
+        } else {
+            0.0
+        };
+        if ratio < 1.0 - 1e-15 {
+            let ln_c = tj.ln() - u_star + (-ratio).ln_1p();
+            let sum_ln: f64 = u
+                .iter()
+                .map(|&ui| {
+                    if ui.is_finite() {
+                        softplus(ln_c + ui)
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            let k_b = sum_ln / nf;
+            let ln_sigma_b = k_b.max(1e-300).ln() - ln_c;
+            let lp = -nf * (ln_sigma_b + k_b + 1.0);
+            ln_c_grid.push(ln_c);
+            l_prof.push(lp);
+        }
+    }
+
+    if ln_c_grid.is_empty() {
+        return (f64::INFINITY, f64::NAN);
+    }
+
+    let l_norm = logsumexp(&l_prof);
+    let weighted_ln_c: Vec<f64> = l_prof
+        .iter()
+        .zip(ln_c_grid.iter())
+        .map(|(&lp, &lc)| (lp - l_norm) + lc)
+        .collect();
+    let ln_c_hat = logsumexp(&weighted_ln_c);
+
+    let sum_ln: f64 = u
+        .iter()
+        .map(|&ui| {
+            if ui.is_finite() {
+                softplus(ln_c_hat + ui)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let k_raw = sum_ln / nf;
+    let ln_sigma = k_raw.max(1e-300).ln() - ln_c_hat;
+    let k_shrunk = (nf * k_raw + 10.0 * 0.5) / (nf + 10.0);
+    (k_shrunk, ln_sigma)
+}
+
 /// Apply Pareto-Smoothed Importance Sampling (PSIS) tail smoothing to raw log
 /// importance weights `log_weights`, returning `(normalized_smoothed_log_weights, pareto_k)`.
 ///
@@ -674,32 +777,84 @@ pub fn psis_smooth_log_weights(log_weights: &[f64], r_eff: f64) -> SoResult<(Vec
 
     let cutoff = shifted[*pivot];
     let tail_indices: &[usize] = tail_mut;
+    let mf = tail_m as f64;
+    let max_diff = (shifted[tail_indices[tail_m - 1]] - cutoff).max(0.0);
 
-    // Exceedances on relative linear scale: x_j = exp(shifted[j] - cutoff) - 1 >= 0
-    // (immune to underflow even when cutoff << -700).
-    let mut x_tail = Vec::with_capacity(tail_m);
-    for &idx in tail_indices {
-        let diff = (shifted[idx] - cutoff).max(0.0);
-        x_tail.push(diff.exp_m1());
-    }
-
-    let k_hat = if x_tail[tail_m - 1] <= 1e-15 {
-        0.0
-    } else {
-        let (k, sigma) = gpd_fit_zhang_stephens(&x_tail);
-        let mf = tail_m as f64;
-        for (j, &idx) in tail_indices.iter().enumerate() {
-            let p = ((j as f64) + 0.5) / mf;
-            let q = if k.abs() > 1e-6 {
-                sigma * ((1.0 - p).powf(-k) - 1.0) / k
-            } else {
-                -sigma * (1.0 - p).ln()
-            };
-            // Cap smoothed weight at raw maximum (0.0 in max-shifted log scale).
-            let smoothed = (cutoff + q.max(0.0).ln_1p()).min(0.0);
-            shifted[idx] = smoothed;
+    let k_hat = if max_diff <= 700.0 {
+        // Cutoff-relative linear exceedances: x_j = exp(shifted[j] - cutoff) - 1 >= 0
+        // (exact down to tiny differences, guaranteed finite for max_diff <= 700).
+        let mut x_tail = Vec::with_capacity(tail_m);
+        for &idx in tail_indices {
+            let diff = (shifted[idx] - cutoff).max(0.0);
+            x_tail.push(diff.exp_m1());
         }
-        k
+        if x_tail[tail_m - 1] <= 1e-15 {
+            0.0
+        } else {
+            let (k, sigma) = gpd_fit_zhang_stephens(&x_tail);
+            if k.is_finite() && sigma.is_finite() {
+                for (j, &idx) in tail_indices.iter().enumerate() {
+                    let p = ((j as f64) + 0.5) / mf;
+                    let q = if k.abs() > 1e-6 {
+                        sigma * ((1.0 - p).powf(-k) - 1.0) / k
+                    } else {
+                        -sigma * (1.0 - p).ln()
+                    };
+                    // Cap smoothed weight at raw maximum (0.0 in max-shifted log scale).
+                    let smoothed = (cutoff + q.max(0.0).ln_1p()).min(0.0);
+                    shifted[idx] = smoothed;
+                }
+            }
+            k
+        }
+    } else {
+        // Extreme tail span (> 700 log-units): evaluate on max-shifted linear scale when
+        // the lower quartile of the tail is well above underflow, or directly in log-space
+        // via `gpd_fit_log_scale` when the tail itself spans > 650 log-units.
+        let q_idx = ((0.25 * mf + 0.5).floor() as usize).min(tail_m - 1);
+        if shifted[tail_indices[q_idx]] > -650.0 {
+            let threshold = cutoff.exp();
+            let mut x_tail = Vec::with_capacity(tail_m);
+            for &idx in tail_indices {
+                x_tail.push((shifted[idx].exp() - threshold).max(0.0));
+            }
+            let (k, sigma) = gpd_fit_zhang_stephens(&x_tail);
+            if k.is_finite() && sigma.is_finite() {
+                for (j, &idx) in tail_indices.iter().enumerate() {
+                    let p = ((j as f64) + 0.5) / mf;
+                    let q = if k.abs() > 1e-6 {
+                        sigma * ((1.0 - p).powf(-k) - 1.0) / k
+                    } else {
+                        -sigma * (1.0 - p).ln()
+                    };
+                    let smoothed = (threshold + q.max(0.0)).max(1e-300).ln().min(0.0);
+                    shifted[idx] = smoothed;
+                }
+            }
+            k
+        } else {
+            let d_tail: Vec<f64> = tail_indices
+                .iter()
+                .map(|&idx| (shifted[idx] - cutoff).max(0.0))
+                .collect();
+            let (k, ln_sigma) = gpd_fit_log_scale(&d_tail);
+            if k.is_finite() && k > 1e-6 && ln_sigma.is_finite() {
+                let ln_k = k.ln();
+                for (j, &idx) in tail_indices.iter().enumerate() {
+                    let p = ((j as f64) + 0.5) / mf;
+                    let log_pow = -k * (-p).ln_1p();
+                    let ln_expm1 = if log_pow > 40.0 {
+                        log_pow
+                    } else {
+                        log_pow.exp_m1().ln()
+                    };
+                    let ln_q = ln_sigma - ln_k + ln_expm1;
+                    let smoothed = (cutoff + softplus(ln_q)).min(0.0);
+                    shifted[idx] = smoothed;
+                }
+            }
+            k
+        }
     };
 
     let lse = logsumexp(&shifted);

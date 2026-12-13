@@ -1701,17 +1701,21 @@ impl CoxPhFit {
     }
 }
 
-/// Perform the Grambsch–Therneau (1994) proportional hazards assumption test on a fitted
-/// [`CoxPhFit`], returning both per-covariate 1-df $\chi^2$ tests and the global $p$-df $\chi^2$
-/// test matching R `survival::cox.zph`.
-///
-/// # Errors
-///
-/// Returns [`SoError`] if fewer than 2 events exist, time transformation fails (e.g., `Log` on
-/// non-positive times), or transformed times have zero variance.
-pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphResult> {
-    let d = fit.schoenfeld_times.len();
-    let p = fit.coefficients.len();
+/// Shared Grambsch–Therneau (1994) PH test kernel evaluated from precomputed Schoenfeld
+/// residuals, inverse observed information, and pooled KM survival transform.
+struct ZphCoreInput<'a> {
+    schoenfeld_times: &'a [f64],
+    schoenfeld_residuals: MatRef<'a, f64>,
+    scaled_schoenfeld_residuals: MatRef<'a, f64>,
+    naive_vcov: MatRef<'a, f64>,
+    km_transform_at_events: &'a [f64],
+    col_names: &'a [String],
+    transform: ZphTransform,
+}
+
+fn cox_zph_core(input: &ZphCoreInput<'_>) -> SoResult<CoxZphResult> {
+    let d = input.schoenfeld_times.len();
+    let p = input.col_names.len();
     if d < 2 {
         return Err(SoError::InsufficientObservations {
             context: "cox_zph_test (events)".to_owned(),
@@ -1720,16 +1724,16 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
         });
     }
 
-    let g: Vec<f64> = match transform {
-        ZphTransform::KaplanMeier => fit.km_transform_at_events.clone(),
+    let g: Vec<f64> = match input.transform {
+        ZphTransform::KaplanMeier => input.km_transform_at_events.to_vec(),
         ZphTransform::Rank => {
             // Average ranks for tied event times (matching R `rank(times)`).
             let mut ranks = vec![0.0_f64; d];
             let mut pos = 0usize;
             while pos < d {
-                let t = fit.schoenfeld_times[pos];
+                let t = input.schoenfeld_times[pos];
                 let start = pos;
-                while pos < d && fit.schoenfeld_times[pos] == t {
+                while pos < d && input.schoenfeld_times[pos] == t {
                     pos += 1;
                 }
                 let avg_rank = 0.5 * ((start + 1 + pos) as f64);
@@ -1739,10 +1743,10 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
             }
             ranks
         }
-        ZphTransform::Identity => fit.schoenfeld_times.clone(),
+        ZphTransform::Identity => input.schoenfeld_times.to_vec(),
         ZphTransform::Log => {
             let mut out = Vec::with_capacity(d);
-            for (idx, &t) in fit.schoenfeld_times.iter().enumerate() {
+            for (idx, &t) in input.schoenfeld_times.iter().enumerate() {
                 if t <= 0.0 {
                     return Err(SoError::InvalidInput(format!(
                         "ZphTransform::Log requires strictly positive event times; got {t} at event {idx}"
@@ -1768,12 +1772,12 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
     let mut u = vec![0.0_f64; p];
     for (k, &gk) in g_centered.iter().enumerate() {
         for (j, slot) in u.iter_mut().enumerate() {
-            *slot += gk * fit.schoenfeld_residuals[(k, j)];
+            *slot += gk * input.schoenfeld_residuals[(k, j)];
         }
     }
 
     // Scaled Schoenfeld numerator v = I^{-1} u; global T = (d / g_ss) * u^T I^{-1} u.
-    let v = mat_vec_mul(fit.naive_vcov.as_ref(), &u);
+    let v = mat_vec_mul(input.naive_vcov, &u);
     let global_stat = ((d_f / g_ss)
         * u.iter()
             .zip(v.iter())
@@ -1795,7 +1799,7 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
     // Per-covariate chi-square T_j = (d / g_ss) * v_j^2 / (I^{-1})_{jj} and Pearson rho_j.
     let mut covariates = Vec::with_capacity(p);
     for j in 0..p {
-        let var_j = fit.naive_vcov[(j, j)];
+        let var_j = input.naive_vcov[(j, j)];
         let chisq_j = if var_j > 0.0 {
             ((d_f / g_ss) * v[j] * v[j] / var_j).max(0.0)
         } else {
@@ -1806,13 +1810,13 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
         // Pearson correlation between g_centered and scaled_schoenfeld[:, j].
         let mut r_mean = 0.0_f64;
         for k in 0..d {
-            r_mean += fit.scaled_schoenfeld_residuals[(k, j)];
+            r_mean += input.scaled_schoenfeld_residuals[(k, j)];
         }
         r_mean /= d_f;
         let mut cov_gr = 0.0_f64;
         let mut r_ss = 0.0_f64;
         for (k, &gk) in g_centered.iter().enumerate() {
-            let dr = fit.scaled_schoenfeld_residuals[(k, j)] - r_mean;
+            let dr = input.scaled_schoenfeld_residuals[(k, j)] - r_mean;
             cov_gr += gk * dr;
             r_ss += dr * dr;
         }
@@ -1823,7 +1827,7 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
         };
 
         covariates.push(ZphCovariateRow {
-            name: fit.col_names[j].clone(),
+            name: input.col_names[j].clone(),
             rho: rho_j,
             chisq: chisq_j,
             df: 1.0,
@@ -1832,9 +1836,100 @@ pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphR
     }
 
     Ok(CoxZphResult {
-        transform,
+        transform: input.transform,
         covariates,
         global_test,
+    })
+}
+
+/// Perform the Grambsch–Therneau (1994) proportional hazards assumption test on a fitted
+/// [`CoxPhFit`], returning both per-covariate 1-df $\chi^2$ tests and the global $p$-df $\chi^2$
+/// test matching R `survival::cox.zph`.
+///
+/// # Errors
+///
+/// Returns [`SoError`] if fewer than 2 events exist, time transformation fails (e.g., `Log` on
+/// non-positive times), or transformed times have zero variance.
+pub fn cox_zph_test(fit: &CoxPhFit, transform: ZphTransform) -> SoResult<CoxZphResult> {
+    cox_zph_core(&ZphCoreInput {
+        schoenfeld_times: &fit.schoenfeld_times,
+        schoenfeld_residuals: fit.schoenfeld_residuals.as_ref(),
+        scaled_schoenfeld_residuals: fit.scaled_schoenfeld_residuals.as_ref(),
+        naive_vcov: fit.naive_vcov.as_ref(),
+        km_transform_at_events: &fit.km_transform_at_events,
+        col_names: &fit.col_names,
+        transform,
+    })
+}
+
+/// Perform the Grambsch–Therneau (1994) proportional hazards assumption test evaluated directly
+/// at a user-supplied coefficient vector `coef` without refitting [`CoxPhModel`].
+///
+/// Evaluates the exact observed information $I(\beta)$, inverse information $I(\beta)^{-1}$,
+/// unscaled and scaled Schoenfeld residuals, and per-covariate + global $\chi^2$ tests at the
+/// exact supplied `coef`, honoring `config` (`tie_method`, `strata`, `weights`, `penalizer`,
+/// `l1_ratio`, `col_names`).
+///
+/// # Errors
+///
+/// Returns [`SoError`] on invalid inputs, dimension mismatch between `coef` and `x.ncols()`,
+/// non-finite `coef`, fewer than 2 events, singular observed information, or invalid time transform.
+pub fn cox_zph_test_with_coef(
+    x: MatRef<'_, f64>,
+    durations: &[f64],
+    events: &[bool],
+    coef: &[f64],
+    config: &CoxConfig,
+    transform: ZphTransform,
+) -> SoResult<CoxZphResult> {
+    let prep = CoxPrepared::from_inputs(x, durations, events, config)?;
+    let p = prep.p;
+    if coef.len() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "cox_zph_test_with_coef coef".to_owned(),
+            expected: p,
+            actual: coef.len(),
+        });
+    }
+    validate_finite_slice("coef", coef)?;
+
+    let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+    let (_, _, mut info) = prep.eval_ll_grad_info(coef, true)?;
+    let lambda2 = config.penalizer * (1.0 - config.l1_ratio);
+    if lambda2 > 0.0 {
+        for j in 0..p {
+            info[(j, j)] += lambda2;
+        }
+    }
+    let (naive_vcov, _) = invert_info_matrix(info.as_ref())?;
+    let post = compute_cox_postfit(&prep, coef);
+
+    let n_events = post.schoenfeld_times.len();
+    let mut scaled_schoenfeld = Mat::<f64>::zeros(n_events, p);
+    let d_f = n_events as f64;
+    for k in 0..n_events {
+        let s_k: Vec<f64> = (0..p).map(|j| post.schoenfeld_res[(k, j)]).collect();
+        let step = mat_vec_mul(naive_vcov.as_ref(), &s_k);
+        for (j, (&cj, &sj)) in coef.iter().zip(step.iter()).enumerate() {
+            scaled_schoenfeld[(k, j)] = cj + d_f * sj;
+        }
+    }
+
+    let km_pooled = KaplanMeier::fit(durations, events, None, config.alpha)?;
+    let km_transform_at_events: Vec<f64> = post
+        .schoenfeld_times
+        .iter()
+        .map(|&t| 1.0 - km_pooled.survival_at(t))
+        .collect();
+
+    cox_zph_core(&ZphCoreInput {
+        schoenfeld_times: &post.schoenfeld_times,
+        schoenfeld_residuals: post.schoenfeld_res.as_ref(),
+        scaled_schoenfeld_residuals: scaled_schoenfeld.as_ref(),
+        naive_vcov: naive_vcov.as_ref(),
+        km_transform_at_events: &km_transform_at_events,
+        col_names: &col_names,
+        transform,
     })
 }
 

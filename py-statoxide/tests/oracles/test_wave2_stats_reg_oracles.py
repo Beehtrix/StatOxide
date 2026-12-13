@@ -714,7 +714,6 @@ cat(paste0(
     _assert_close(so_ols["cooks_distance"], r_res["cooks"], rtol=1e-9)
 
 
-@pytest.mark.skipif(not HAS_R_SANDWICH, reason="R sandwich package not installed")
 def test_reg_sandwich_hc0_to_hc4_hac_and_clusters_vs_statsmodels_and_live_r() -> None:
     rng = np.random.default_rng(909)
     n = 120
@@ -729,7 +728,9 @@ def test_reg_sandwich_hc0_to_hc4_hac_and_clusters_vs_statsmodels_and_live_r() ->
     cl1 = np.repeat(np.arange(20), 6)
     cl2 = np.tile(np.arange(15), 8)
 
-    r_code = f"""
+    r_res: dict[str, Any] | None = None
+    if HAS_RSCRIPT and HAS_R_SANDWICH:
+        r_code = f"""
 suppressMessages(library(sandwich))
 y <- {_r_vec(y)}
 x1 <- {_r_vec(x1)}
@@ -749,11 +750,12 @@ cat(paste0(
   '}}'
 ))
 """
-    r_res = _run_r_json(r_code)
+        r_res = _run_r_json(r_code)
 
     for hc in ("hc0", "hc1", "hc2", "hc3", "hc4"):
         so_fit = so.reg.fit_ols(X, y, vcov_kind=hc)
-        _assert_close(so_fit["vcov"], r_res[hc], rtol=1e-11, atol=1e-12, label=f"{hc} vs R sandwich")
+        if r_res is not None:
+            _assert_close(so_fit["vcov"], r_res[hc], rtol=1e-11, atol=1e-12, label=f"{hc} vs R sandwich")
         if hc != "hc4":
             sm_fit = sm.OLS(y, X).fit(cov_type=hc.upper())
             _assert_close(so_fit["vcov"], sm_fit.cov_params(), rtol=1e-11, atol=1e-12, label=f"{hc} vs sm")
@@ -762,19 +764,22 @@ cat(paste0(
     so_hac = so.reg.fit_ols(X, y, vcov_kind="hac", hac_lags=4, hac_kernel="bartlett")
     sm_hac = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 4})
     _assert_close(so_hac["vcov"], sm_hac.cov_params(), rtol=1e-11, atol=1e-12, label="HAC vs sm")
-    _assert_close(so_hac["vcov"], r_res["nw4"], rtol=1e-11, atol=1e-12, label="HAC vs R NeweyWest")
+    if r_res is not None:
+        _assert_close(so_hac["vcov"], r_res["nw4"], rtol=1e-11, atol=1e-12, label="HAC vs R NeweyWest")
 
     # One-way clustered (HC1 + G/(G-1) SSC)
     so_cl1 = so.reg.fit_ols(X, y, vcov_kind="clustered", clusters=cl1)
     sm_cl1 = sm.OLS(y, X).fit(cov_type="cluster", cov_kwds={"groups": cl1})
     _assert_close(so_cl1["vcov"], sm_cl1.cov_params(), rtol=1e-11, atol=1e-12, label="1-way CL vs sm")
-    _assert_close(so_cl1["vcov"], r_res["cl1"], rtol=1e-11, atol=1e-12, label="1-way CL vs R vcovCL")
+    if r_res is not None:
+        _assert_close(so_cl1["vcov"], r_res["cl1"], rtol=1e-11, atol=1e-12, label="1-way CL vs R vcovCL")
 
     # Two-way clustered (CGM inclusion-exclusion)
     so_cl2 = so.reg.fit_ols(X, y, vcov_kind="clustered", clusters=[cl1, cl2], clip_psd=False)
     sm_cl2 = sm.OLS(y, X).fit(cov_type="cluster", cov_kwds={"groups": np.column_stack([cl1, cl2])})
     _assert_close(so_cl2["vcov"], sm_cl2.cov_params(), rtol=1e-10, atol=1e-12, label="2-way CL vs sm")
-    _assert_close(so_cl2["vcov"], r_res["cl2"], rtol=1e-10, atol=1e-12, label="2-way CL vs R vcovCL")
+    if r_res is not None:
+        _assert_close(so_cl2["vcov"], r_res["cl2"], rtol=1e-10, atol=1e-12, label="2-way CL vs R vcovCL")
 
     # CR2 and Wild cluster bootstrap sanity
     cr2 = so.reg.compute_cr2_vcov(X, so_cl1["residuals"], cl1)
@@ -828,7 +833,6 @@ def test_reg_wls_gls_and_glsar_vs_statsmodels() -> None:
     _assert_close(so_glsar["std_errors"], sm_gls_exact.bse, rtol=1e-9, atol=1e-10)
 
 
-@pytest.mark.skipif(not HAS_R_LMTEST, reason="R lmtest package not installed")
 def test_reg_diagnostics_vs_statsmodels_and_live_r() -> None:
     rng = np.random.default_rng(1111)
     n = 100
@@ -869,7 +873,8 @@ def test_reg_diagnostics_vs_statsmodels_and_live_r() -> None:
     _assert_close(bg_so["f_test"]["p_value"], float(bg_sm[3]), rtol=1e-10)
 
     # Cross-check against R lmtest::bptest, bgtest, dwtest
-    r_code = f"""
+    if HAS_RSCRIPT and HAS_R_LMTEST:
+        r_code = f"""
 suppressMessages(library(lmtest))
 y <- {_r_vec(y)}
 x1 <- {_r_vec(x1)}
@@ -887,12 +892,12 @@ cat(paste0(
   '}}'
 ))
 """
-    r_res = _run_r_json(r_code)
-    _assert_close(bp_so["lm"]["statistic"], r_res["bp_stat"], rtol=1e-11)
-    _assert_close(bp_so["lm"]["p_value"], r_res["bp_p"], rtol=1e-11)
-    _assert_close(bg_so["lm"]["statistic"], r_res["bg_stat"], rtol=1e-10)
-    _assert_close(bg_so["lm"]["p_value"], r_res["bg_p"], rtol=1e-10)
-    _assert_close(dw_so, r_res["dw"], rtol=1e-12)
+        r_res = _run_r_json(r_code)
+        _assert_close(bp_so["lm"]["statistic"], r_res["bp_stat"], rtol=1e-11)
+        _assert_close(bp_so["lm"]["p_value"], r_res["bp_p"], rtol=1e-11)
+        _assert_close(bg_so["lm"]["statistic"], r_res["bg_stat"], rtol=1e-10)
+        _assert_close(bg_so["lm"]["p_value"], r_res["bg_p"], rtol=1e-10)
+        _assert_close(dw_so, r_res["dw"], rtol=1e-12)
 
     # Ramsey RESET detects omitted quadratic term
     y_nl = 1.0 + 1.5 * x1 + 1.2 * x1**2 + rng.normal(scale=0.3, size=n)

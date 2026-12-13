@@ -25,8 +25,10 @@
 
 pub mod copula;
 pub mod evt;
+pub mod ica;
 pub mod inference;
 pub mod pca;
+pub mod pls;
 pub mod sem;
 pub(crate) mod utils;
 
@@ -38,6 +40,7 @@ pub use evt::{
     EvtMethod, GevFit, GpdFit, MeanResidualLifePoint, ReturnLevelResult, TailIndexEstimate,
     hill_estimator, mean_residual_life, pickands_estimator,
 };
+pub use ica::{FastIca, FastIcaConfig, IcaAlgorithm, IcaFun};
 pub use inference::{
     BoxMResult, GaussianMixture, GmmConfig, GmmCovType, GraphicalLassoResult, HenzeZirklerResult,
     HotellingResult, LdaModel, ManovaResult, ManovaStat, MardiaTestResult, QdaModel,
@@ -45,9 +48,10 @@ pub use inference::{
     hotelling_t2_2samp, ledoit_wolf_cov, manova, mardia_normality_test, oas_cov,
 };
 pub use pca::{
-    CanonicalTest, Cca, FactorAnalysis, FactorMethod, FactorRotation, FactorScoreMethod, Pca,
-    ProbabilisticPca, RandomizedPca, SparsePca,
+    CanonicalTest, Cca, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
+    FactorScoreMethod, Pca, ProbabilisticPca, RandomizedPca, SparsePca,
 };
+pub use pls::PlsRegression;
 pub use sem::{
     ModificationIndex, SemConfig, SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel,
     SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm,

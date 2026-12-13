@@ -793,6 +793,59 @@ fn logrank_test<'py>(
     Ok(out)
 }
 
+/// Perform Tarone's (1975) 1-df ordered weighted log-rank trend test across $K \ge 2$ groups.
+#[pyfunction]
+#[pyo3(signature = (
+    durations,
+    events,
+    groups,
+    scores = None,
+    strata = None,
+    weight = "logrank",
+    rho = 0.0,
+    gamma = 0.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Tarone ordered weighted log-rank trend test with optional scores, strata, and G(rho, gamma) weights"
+)]
+fn logrank_trend_test<'py>(
+    py: Python<'py>,
+    durations: &Bound<'py, PyAny>,
+    events: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    scores: Option<&Bound<'py, PyAny>>,
+    strata: Option<&Bound<'py, PyAny>>,
+    weight: &str,
+    rho: f64,
+    gamma: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dh = Array1F64::extract(durations)?;
+    let ds = dh.as_slice()?;
+    let ev = extract_bool_vec(events)?;
+    let grps = extract_usize_vec(groups)?;
+    let sh = match scores {
+        Some(s) => Some(Array1F64::extract(s)?),
+        None => None,
+    };
+    let ss = match &sh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let strata_vec = match strata {
+        Some(s) => Some(extract_usize_vec(s)?),
+        None => None,
+    };
+    let w_scheme = parse_logrank_weight(weight, rho, gamma)?;
+
+    let ht = py
+        .detach(|| {
+            so_survival::logrank_trend_test(ds, &ev, &grps, ss, strata_vec.as_deref(), w_scheme)
+        })
+        .map_err(so_err_to_py)?;
+    hypothesis_test_to_dict(py, ht)
+}
+
 // ============================================================================
 // Semi-parametric Cox PH, Time-Varying Cox, and Grambsch–Therneau ZPH
 // ============================================================================
@@ -915,10 +968,12 @@ fn fit_cox_ph<'py>(
     alpha = 0.05,
     max_iter = 100,
     tol = 1e-9,
+    predict_x = None,
+    predict_times = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches full formula Cox PH configuration surface"
+    reason = "matches full formula Cox PH configuration and optional prediction surface"
 )]
 fn fit_cox_ph_formula<'py>(
     py: Python<'py>,
@@ -936,8 +991,26 @@ fn fit_cox_ph_formula<'py>(
     alpha: f64,
     max_iter: usize,
     tol: f64,
+    predict_x: Option<&Bound<'py, PyAny>>,
+    predict_times: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let table = extract_table(py, data)?;
+    let pxh = match predict_x {
+        Some(px) => Some(extract_design_2d(px)?),
+        None => None,
+    };
+    let pxref = match &pxh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let pth = match predict_times {
+        Some(pt) => Some(Array1F64::extract(pt)?),
+        None => None,
+    };
+    let pts = match &pth {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
     let cfg = CoxConfig {
         tie_method: parse_tie_method(ties)?,
         strata: extract_opt_id_with_table(strata, Some(&table))?,
@@ -952,14 +1025,26 @@ fn fit_cox_ph_formula<'py>(
         col_names: None,
     };
 
-    let fit = py
-        .detach(|| {
+    let (fit, pred_ph, pred_lp, pred_surv) = py
+        .detach(|| -> so_core::SoResult<_> {
             let view = table.as_view();
-            CoxPhModel::fit_formula(formula, &view, time_col, event_col, &cfg)
+            let fit = CoxPhModel::fit_formula(formula, &view, time_col, event_col, &cfg)?;
+            let (ph, lp, surv) = if let Some(px) = pxref {
+                let ph = fit.predict_partial_hazard(px)?;
+                let lp = fit.predict_linear_predictor(px)?;
+                let surv = match pts {
+                    Some(times) => Some(fit.predict_survival_function(px, times, None)?),
+                    None => None,
+                };
+                (Some(ph), Some(lp), surv)
+            } else {
+                (None, None, None)
+            };
+            Ok((fit, ph, lp, surv))
         })
         .map_err(so_err_to_py)?;
 
-    cox_ph_fit_to_dict(py, fit, None, None, None)
+    cox_ph_fit_to_dict(py, fit, pred_ph, pred_lp, pred_surv)
 }
 
 /// Fit an Andersen–Gill counting-process `(start, stop, event)` time-varying Cox model.
@@ -1067,17 +1152,25 @@ fn cox_zph_test<'py>(
     let ev = extract_bool_vec(event)?;
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
-    if let Some(c_obj) = coef {
-        let ch = Array1F64::extract(c_obj)?;
-        let cs = ch.as_slice()?;
-        if cs.len() != xref.ncols() {
-            return Err(PyValueError::new_err(format!(
-                "coef length ({}) must match x columns ({})",
-                cs.len(),
-                xref.ncols()
-            )));
+    let coef_holder = match coef {
+        Some(c_obj) => {
+            let ch = Array1F64::extract(c_obj)?;
+            let cs = ch.as_slice()?;
+            if cs.len() != xref.ncols() {
+                return Err(PyValueError::new_err(format!(
+                    "coef length ({}) must match x columns ({})",
+                    cs.len(),
+                    xref.ncols()
+                )));
+            }
+            Some(ch)
         }
-    }
+        None => None,
+    };
+    let coef_slice = match &coef_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
     let tf = parse_zph_transform(transform)?;
     let cfg = CoxConfig {
         tie_method: parse_tie_method(ties)?,
@@ -1089,8 +1182,13 @@ fn cox_zph_test<'py>(
 
     let res: CoxZphResult = py
         .detach(|| -> so_core::SoResult<_> {
-            let fit = CoxPhModel::fit(xref, ts, &ev, &cfg)?;
-            so_survival::cox_zph_test(&fit, tf)
+            match coef_slice {
+                Some(cs) => so_survival::cox_zph_test_with_coef(xref, ts, &ev, cs, &cfg, tf),
+                None => {
+                    let fit = CoxPhModel::fit(xref, ts, &ev, &cfg)?;
+                    so_survival::cox_zph_test(&fit, tf)
+                }
+            }
         })
         .map_err(so_err_to_py)?;
 
@@ -1731,6 +1829,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(nelson_aalen, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fleming_harrington, &sub)?)?;
     sub.add_function(wrap_pyfunction!(logrank_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(logrank_trend_test, &sub)?)?;
     // Cox PH, formula, time-varying, and ZPH test
     sub.add_function(wrap_pyfunction!(fit_cox_ph, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_cox_ph_formula, &sub)?)?;

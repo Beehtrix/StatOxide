@@ -40,6 +40,11 @@ class CausalGraph:
     def descendants(self, targets: str | list[str]) -> list[str]: ...
     def topological_order(self) -> list[str]: ...
     def c_components(self) -> list[list[str]]: ...
+    def c_component_of(self, node: str) -> list[str]: ...
+    def induced_subgraph(self, nodes: str | list[str]) -> CausalGraph: ...
+    def remove_nodes(self, nodes: str | list[str]) -> CausalGraph: ...
+    def mutilate_incoming(self, nodes: str | list[str]) -> CausalGraph: ...
+    def mutilate_outgoing(self, nodes: str | list[str]) -> CausalGraph: ...
     def d_separated(
         self,
         x: str | list[str],
@@ -443,6 +448,52 @@ def multiplier_bootstrap(
     alpha: float = 0.05,
     seed: int = 42,
 ) -> dict[str, Any]: ...
+def dml_sensitivity_bounds(
+    dml_result_or_elements: dict[str, Any],
+    cf_y: float = 0.03,
+    cf_d: float = 0.03,
+    rho: float = 1.0,
+    alpha: float = 0.05,
+    null_hypothesis: float = 0.0,
+    index: int = 0,
+    clusters: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_dml_apo(
+    y: Any,
+    d: Any,
+    x: Any,
+    treatment_level: int,
+    ml_g: LearnerSpecLike = None,
+    ml_m: LearnerSpecLike = None,
+    trim: float = 0.01,
+    normalize_ipw: bool = False,
+    n_folds: int = 5,
+    n_rep: int = 1,
+    seed: int = 42,
+    clusters: Any | None = None,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def fit_dml_apo_all(
+    y: Any,
+    d: Any,
+    x: Any,
+    treatment_levels: Any,
+    ml_g: LearnerSpecLike = None,
+    ml_m: LearnerSpecLike = None,
+    trim: float = 0.01,
+    normalize_ipw: bool = False,
+    n_folds: int = 5,
+    n_rep: int = 1,
+    seed: int = 42,
+    clusters: Any | None = None,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def dml_apo_contrast(
+    apo_1: dict[str, Any],
+    apo_0: dict[str, Any],
+    alpha: float = 0.05,
+    clusters: Any | None = None,
+) -> dict[str, Any]: ...
 
 # EconML CATE, heterogeneity diagnostics & PolicyTree
 def fit_linear_dml(
@@ -602,10 +653,14 @@ __all__ = [
     "covariate_balance_smd",
     "crump_overlap_mask",
     "data_subset_refuter",
+    "dml_apo_contrast",
+    "dml_sensitivity_bounds",
     "dummy_outcome_refuter",
     "e_value",
     "fit_aipw",
     "fit_causal_forest_dml",
+    "fit_dml_apo",
+    "fit_dml_apo_all",
     "fit_dml_did",
     "fit_dml_did_cs",
     "fit_dml_iivm",

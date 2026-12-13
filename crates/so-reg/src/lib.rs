@@ -22,6 +22,7 @@
     )
 )]
 
+pub mod betareg;
 pub mod diagnostics;
 pub mod discrete;
 pub mod gee;
@@ -35,10 +36,12 @@ pub mod robust;
 pub(crate) mod utils;
 pub mod vcov;
 
+pub use betareg::{BetaLink, BetaRegConfig, BetaRegFit, BetaRegModel};
 pub use diagnostics::{
-    DeltaMethodResult, LmFTestResult, breusch_godfrey_test, breusch_pagan_test, chow_test,
-    delta_method, durbin_watson, goldfeld_quandt_test, likelihood_ratio_test, ramsey_reset_test,
-    white_test,
+    AnovaLmResult, AnovaLmRow, DeltaMethodResult, LmFTestResult, anova_lm_nested,
+    breusch_godfrey_test, breusch_pagan_test, chow_test, covratio, delta_method, dfbetas,
+    durbin_watson, goldfeld_quandt_test, internally_studentized_residuals, likelihood_ratio_test,
+    ramsey_reset_test, white_test,
 };
 pub use discrete::{
     BinaryChoiceFit, DiscreteConfig, HeckmanFit, HeckmanTwoStep, HurdleFit, HurdleKind,
@@ -52,8 +55,8 @@ pub use glm::{
     ScaleMethod,
 };
 pub use linear::{
-    GlsModel, GlsarFit, GlsarModel, LinearFit, OlsModel, RecursiveLs, RecursiveLsResult,
-    RestrictedLsFit, RestrictedLsModel, RollingOls, RollingOlsResult, WlsModel,
+    GlsModel, GlsarFit, GlsarModel, LinearFit, LinearPrediction, OlsModel, RecursiveLs,
+    RecursiveLsResult, RestrictedLsFit, RestrictedLsModel, RollingOls, RollingOlsResult, WlsModel,
 };
 pub use mixed::{GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, LmmConfig, LmmFit, LmmModel};
 pub use nonparametric::{

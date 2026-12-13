@@ -15,8 +15,8 @@ use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive
 use so_special::{
     bessel_i0e, bessel_i1e, bessel_ive, betainc, betaincc, betainccinv, betaincinv, digamma, erf,
     erfc, erfcinv, erfinv, expit, gammainc, gammaincc, gammainccinv, gammaincinv, lbeta, lgamma,
-    log_ndtr, log_norm_sf, logaddexp, logit, logsubexp, ncf_cdf, nchisq_cdf, nchisq_sf, nct_cdf,
-    norm_cdf, norm_isf, norm_ppf, norm_sf, owens_t, quad_adaptive, softplus, tgamma,
+    log_ndtr, log_norm_sf, log1mexp, logaddexp, logit, logsubexp, ncf_cdf, nchisq_cdf, nchisq_sf,
+    nct_cdf, norm_cdf, norm_isf, norm_ppf, norm_sf, owens_t, quad_adaptive, softplus, tgamma,
 };
 
 use crate::traits::ContinuousDist;
@@ -353,6 +353,33 @@ fn log_normal_interval_mass(a: f64, b: f64) -> f64 {
     }
     if b == f64::INFINITY {
         return log_norm_sf(a);
+    }
+    if b <= a {
+        return f64::NEG_INFINITY;
+    }
+    // For narrow intervals in either tail (where log_norm_sf(a) and log_norm_sf(b)
+    // nearly cancel inside logsubexp), integrate the shifted density directly via
+    // symmetric 8-point Gauss-Legendre quadrature:
+    //   \int_a^b \phi(t) dt = (b - a) * \phi(m) * \int_0^1 \cosh(|m| h u) exp(-0.5 h^2 u^2) du,
+    // where m = (a + b) / 2 and h = (b - a) / 2. Every integrand term is strictly
+    // positive and accurate to < 1 ULP for |m| h + 0.5 h^2 <= 1.0.
+    let width = b - a;
+    let h = 0.5 * width;
+    let m = a + h;
+    let c1 = m.abs() * h;
+    let c2 = 0.5 * h * h;
+    if c1 + c2 <= 1.0 {
+        const GL8_HALF: [(f64, f64); 4] = [
+            (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+            (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+            (0.796_666_477_413_626_7, 0.222_381_034_453_374_48),
+            (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+        ];
+        let mut avg = 0.0;
+        for &(u, w) in &GL8_HALF {
+            avg += w * (c1 * u).cosh() * (-c2 * u * u).exp();
+        }
+        return -0.5 * m * m - HALF_LN_2PI + width.ln() + avg.ln();
     }
     if a >= 0.0 {
         return logsubexp(log_norm_sf(a), log_norm_sf(b));
@@ -1069,7 +1096,15 @@ impl ContinuousDist for TruncatedNormal {
         }
         let (a, b) = self.std_bounds();
         let z = (x - self.mu) / self.sigma;
-        (log_normal_interval_mass(a, z) - log_normal_interval_mass(a, b)).min(0.0)
+        let log_z = log_normal_interval_mass(a, b);
+        let log_left = log_normal_interval_mass(a, z);
+        let log_right = log_normal_interval_mass(z, b);
+        if log_left <= log_right {
+            (log_left - log_z).min(0.0)
+        } else {
+            let log_sf = (log_right - log_z).min(0.0);
+            log1mexp(log_sf)
+        }
     }
 
     fn log_sf(&self, x: f64) -> f64 {
@@ -1084,7 +1119,15 @@ impl ContinuousDist for TruncatedNormal {
         }
         let (a, b) = self.std_bounds();
         let z = (x - self.mu) / self.sigma;
-        (log_normal_interval_mass(z, b) - log_normal_interval_mass(a, b)).min(0.0)
+        let log_z = log_normal_interval_mass(a, b);
+        let log_left = log_normal_interval_mass(a, z);
+        let log_right = log_normal_interval_mass(z, b);
+        if log_right <= log_left {
+            (log_right - log_z).min(0.0)
+        } else {
+            let log_cdf = (log_left - log_z).min(0.0);
+            log1mexp(log_cdf)
+        }
     }
 
     fn ppf(&self, p: f64) -> f64 {
@@ -1565,8 +1608,14 @@ impl ContinuousDist for NoncentralT {
     }
 
     fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
         if self.nc == 0.0 {
             return standard_student_t_ppf(self.df, p);
+        }
+        if p > 0.5 {
+            return self.isf(1.0 - p);
         }
         let init = self.nc + norm_ppf(p.clamp(1e-15, 1.0 - 1e-15));
         invert_cdf_bracketed(
@@ -1580,8 +1629,14 @@ impl ContinuousDist for NoncentralT {
     }
 
     fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
         if self.nc == 0.0 {
             return -standard_student_t_ppf(self.df, q);
+        }
+        if q > 0.5 {
+            return self.ppf(1.0 - q);
         }
         let init = self.nc + norm_isf(q.clamp(1e-15, 1.0 - 1e-15));
         invert_sf_bracketed(
@@ -2891,8 +2946,14 @@ impl ContinuousDist for NoncentralChiSquared {
     }
 
     fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
         if self.nc == 0.0 {
             return 2.0 * gammaincinv(0.5 * self.df, p);
+        }
+        if p > 0.5 {
+            return self.isf(1.0 - p);
         }
         let mean = self.df + self.nc;
         let sd = (2.0 * (self.df + 2.0 * self.nc)).sqrt();
@@ -2908,8 +2969,14 @@ impl ContinuousDist for NoncentralChiSquared {
     }
 
     fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
         if self.nc == 0.0 {
             return 2.0 * gammainccinv(0.5 * self.df, q);
+        }
+        if q > 0.5 {
+            return self.ppf(1.0 - q);
         }
         let mean = self.df + self.nc;
         let sd = (2.0 * (self.df + 2.0 * self.nc)).sqrt();
@@ -3359,12 +3426,18 @@ impl ContinuousDist for NoncentralF {
     }
 
     fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
         if self.nc == 0.0 {
             return FisherF {
                 df1: self.df1,
                 df2: self.df2,
             }
             .ppf(p);
+        }
+        if p > 0.5 {
+            return self.isf(1.0 - p);
         }
         let init = self.mean().unwrap_or(1.0 + self.nc / self.df1).max(1e-6);
         invert_cdf_bracketed(
@@ -3378,12 +3451,18 @@ impl ContinuousDist for NoncentralF {
     }
 
     fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
         if self.nc == 0.0 {
             return FisherF {
                 df1: self.df1,
                 df2: self.df2,
             }
             .isf(q);
+        }
+        if q > 0.5 {
+            return self.ppf(1.0 - q);
         }
         let init = self.mean().unwrap_or(1.0 + self.nc / self.df1).max(1e-6);
         invert_sf_bracketed(|x| self.sf(x), |x| self.pdf(x), q, init, 0.0, f64::INFINITY)
@@ -3916,6 +3995,9 @@ impl ContinuousDist for SkewNormal {
     }
 
     fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
         if self.alpha == 0.0 {
             let z = norm_ppf(p);
             return if z.is_finite() {
@@ -3923,6 +4005,9 @@ impl ContinuousDist for SkewNormal {
             } else {
                 z
             };
+        }
+        if p > 0.5 {
+            return self.isf(1.0 - p);
         }
         let m = self.mean().unwrap_or(self.loc);
         let s = self.variance().map_or(self.scale, f64::sqrt);
@@ -3938,6 +4023,9 @@ impl ContinuousDist for SkewNormal {
     }
 
     fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
         if self.alpha == 0.0 {
             let z = norm_isf(q);
             return if z.is_finite() {
@@ -3945,6 +4033,9 @@ impl ContinuousDist for SkewNormal {
             } else {
                 z
             };
+        }
+        if q > 0.5 {
+            return self.ppf(1.0 - q);
         }
         let m = self.mean().unwrap_or(self.loc);
         let s = self.variance().map_or(self.scale, f64::sqrt);
@@ -4957,6 +5048,12 @@ impl ContinuousDist for InverseGaussian {
     }
 
     fn ppf(&self, p: f64) -> f64 {
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return f64::NAN;
+        }
+        if p > 0.5 {
+            return self.isf(1.0 - p);
+        }
         let init = self.mu;
         invert_cdf_bracketed(
             |x| self.cdf(x),
@@ -4969,6 +5066,12 @@ impl ContinuousDist for InverseGaussian {
     }
 
     fn isf(&self, q: f64) -> f64 {
+        if q.is_nan() || !(0.0..=1.0).contains(&q) {
+            return f64::NAN;
+        }
+        if q > 0.5 {
+            return self.ppf(1.0 - q);
+        }
         let init = self.mu;
         invert_sf_bracketed(|x| self.sf(x), |x| self.pdf(x), q, init, 0.0, f64::INFINITY)
     }
@@ -6249,14 +6352,40 @@ impl ContinuousDist for Pareto {
         (self.shape * (self.scale.ln() - x.ln())).exp()
     }
 
+    fn log_cdf(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= self.scale {
+            return f64::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return 0.0;
+        }
+        let rel = (x - self.scale) / self.scale;
+        let log_sf = if rel < 0.5 {
+            -self.shape * rel.ln_1p()
+        } else {
+            self.shape * (self.scale.ln() - x.ln())
+        };
+        log1mexp(log_sf)
+    }
+
     fn log_sf(&self, x: f64) -> f64 {
         if x.is_nan() {
             return f64::NAN;
         }
         if x <= self.scale {
             0.0
+        } else if x.is_infinite() {
+            f64::NEG_INFINITY
         } else {
-            self.shape * (self.scale.ln() - x.ln())
+            let rel = (x - self.scale) / self.scale;
+            if rel < 0.5 {
+                -self.shape * rel.ln_1p()
+            } else {
+                self.shape * (self.scale.ln() - x.ln())
+            }
         }
     }
 

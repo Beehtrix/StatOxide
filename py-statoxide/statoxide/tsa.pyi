@@ -45,6 +45,58 @@ def engle_granger_test(
     max_lags: int | None = None,
     lags: int | None = None,
 ) -> dict[str, Any]: ...
+def bds_test(
+    x: Any,
+    max_dim: int = 2,
+    epsilon: float | None = None,
+    distance: float = 1.5,
+) -> dict[str, Any]: ...
+def yule_walker(
+    x: Any,
+    order: int = 1,
+    adjusted: bool = False,
+    demean: bool = True,
+) -> dict[str, Any]: ...
+def burg(x: Any, order: int = 1, demean: bool = True) -> dict[str, Any]: ...
+def andrews_bandwidth(u: Any, kernel: str = "bartlett") -> float: ...
+def phillips_ouliaris_test(
+    y: Any,
+    x: Any,
+    trend: str = "c",
+    test_type: str = "zt",
+    lags: float | None = None,
+    kernel: str = "bartlett",
+    bandwidth: float | None = None,
+) -> dict[str, Any]: ...
+def fit_dols(
+    y: Any,
+    x: Any,
+    trend: str = "c",
+    lags: int | None = None,
+    leads: int | None = None,
+    kernel: str = "bartlett",
+    bandwidth: float | None = None,
+    df_adjust: bool = False,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def fit_fmols(
+    y: Any,
+    x: Any,
+    trend: str = "c",
+    kernel: str = "bartlett",
+    bandwidth: float | None = None,
+    df_adjust: bool = False,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def fit_ccr(
+    y: Any,
+    x: Any,
+    trend: str = "c",
+    kernel: str = "bartlett",
+    bandwidth: float | None = None,
+    df_adjust: bool = False,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
 
 # Decomposition, macro filters & spectral density
 def classical_decompose(x: Any, period: int, kind: str = "additive") -> dict[str, Any]: ...
@@ -113,6 +165,22 @@ def kalman_smoother(
     init: str = "diffuse",
     init_mean: Any | None = None,
     init_cov: Any | None = None,
+    diffuse_kappa: float = 1e6,
+) -> dict[str, Any]: ...
+def simulation_smoother(
+    y: Any,
+    z: Any,
+    t_mat: Any,
+    r_mat: Any,
+    q_mat: Any,
+    h_mat: Any,
+    init: str = "diffuse",
+    init_mean: Any | None = None,
+    init_cov: Any | None = None,
+    c: Any | None = None,
+    d: Any | None = None,
+    n_draws: int = 1,
+    seed: int = 42,
     diffuse_kappa: float = 1e6,
 ) -> dict[str, Any]: ...
 def fit_ucm(
@@ -275,6 +343,20 @@ def stationary_bootstrap_mean_ci(
     alpha: float = 0.05,
     seed: int = 42,
 ) -> dict[str, Any]: ...
+def circular_block_bootstrap_mean_ci(
+    x: Any,
+    block_len: int,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def moving_block_bootstrap_mean_ci(
+    x: Any,
+    block_len: int,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict[str, Any]: ...
 def spa_test(
     benchmark_loss: Any,
     model_losses: Any,
@@ -295,21 +377,28 @@ def model_confidence_set(
 __all__ = [
     "acf",
     "adf_test",
+    "andrews_bandwidth",
     "arch_lm_test",
+    "bds_test",
     "bipower_variation",
     "bk_filter",
     "bns_jump_test",
     "box_pierce_test",
+    "burg",
     "ccf",
     "cf_filter",
+    "circular_block_bootstrap_mean_ci",
     "classical_decompose",
     "df_gls_test",
     "engle_granger_test",
     "fit_arima",
     "fit_auto_arima",
+    "fit_ccr",
     "fit_dcc_garch",
     "fit_dfm",
+    "fit_dols",
     "fit_ets",
+    "fit_fmols",
     "fit_garch",
     "fit_local_projections",
     "fit_markov_switching",
@@ -326,17 +415,21 @@ __all__ = [
     "kpss_test",
     "ljung_box_test",
     "model_confidence_set",
+    "moving_block_bootstrap_mean_ci",
     "mstl_decompose",
     "pacf",
     "periodogram",
+    "phillips_ouliaris_test",
     "phillips_perron_test",
     "realized_kernel",
     "realized_variance",
     "select_var_order",
+    "simulation_smoother",
     "spa_test",
     "stationary_bootstrap_mean_ci",
     "stl_decompose",
     "variance_ratio_test",
     "welch_psd",
+    "yule_walker",
     "zivot_andrews_test",
 ]

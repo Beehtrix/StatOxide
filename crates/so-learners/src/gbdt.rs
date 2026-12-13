@@ -1346,6 +1346,7 @@ impl GbdtEnsembleCore {
 
         let mut trees = Vec::with_capacity(config.n_estimators);
         let mut gain_importances = vec![0.0_f64; p];
+        let mut best_gain_importances = vec![0.0_f64; p];
 
         for iter in 0..config.n_estimators {
             config
@@ -1412,6 +1413,7 @@ impl GbdtEnsembleCore {
                 if val_loss < best_val_loss - 1e-12 {
                     best_val_loss = val_loss;
                     best_iteration = iter + 1;
+                    best_gain_importances.copy_from_slice(&gain_importances);
                     stale_rounds = 0;
                 } else {
                     stale_rounds += 1;
@@ -1422,8 +1424,9 @@ impl GbdtEnsembleCore {
             }
         }
 
-        if config.early_stopping_rounds.is_some() && has_val && best_iteration > 0 {
+        if config.early_stopping_rounds.is_some() && has_val {
             trees.truncate(best_iteration);
+            gain_importances = best_gain_importances;
         } else {
             best_iteration = trees.len();
         }

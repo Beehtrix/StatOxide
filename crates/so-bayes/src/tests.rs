@@ -1216,3 +1216,37 @@ fn ppl_poisson_student_t_gamma_beta_and_zero_alloc_workspace() {
     let lp2 = m2.logp_and_grad(&z0, &mut g2).unwrap();
     assert!(lp2.is_finite() && g2.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn psis_extreme_range_avoids_overflow_and_silent_zero_k() {
+    // Span > 750 log-units (previously overflowed (shifted - cutoff).exp_m1() to +inf -> k = 0.0)
+    let mut lw = vec![0.0_f64; 500];
+    for (i, slot) in lw.iter_mut().enumerate().take(420) {
+        *slot = -1.0 + 0.005 * (i as f64);
+    }
+    for (j, slot) in lw[420..499].iter_mut().enumerate() {
+        *slot = 50.0 + 4.5 * (j as f64);
+    }
+    lw[499] = 850.0;
+
+    let (smoothed, k_hat) = psis_smooth_log_weights(&lw, 1.0).unwrap();
+    assert!(
+        k_hat.is_finite() && k_hat > 1.0,
+        "expected k > 1, got {k_hat}"
+    );
+    assert!(smoothed.iter().all(|v| v.is_finite()));
+    let w_sum: f64 = smoothed.iter().map(|v| v.exp()).sum();
+    assert!((w_sum - 1.0).abs() < 1e-12);
+
+    // Ultra-extreme span > 5000 log-units where lower tail quartile underflows in linear space
+    let mut lw_ultra = vec![0.0_f64; 500];
+    for (i, slot) in lw_ultra.iter_mut().enumerate().take(499) {
+        *slot = 0.01 * (i as f64);
+    }
+    lw_ultra[499] = 6000.0;
+    let (smoothed_u, k_u) = psis_smooth_log_weights(&lw_ultra, 1.0).unwrap();
+    assert!(k_u.is_finite() && k_u > 1.0, "expected k > 1, got {k_u}");
+    assert!(smoothed_u.iter().all(|v| v.is_finite()));
+    let w_sum_u: f64 = smoothed_u.iter().map(|v| v.exp()).sum();
+    assert!((w_sum_u - 1.0).abs() < 1e-12);
+}

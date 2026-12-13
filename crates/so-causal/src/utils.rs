@@ -189,6 +189,11 @@ pub(crate) fn normal_crit(alpha: f64) -> f64 {
     Normal::standard().ppf(1.0 - 0.5 * alpha)
 }
 
+/// One-sided standard normal critical value $z_{1 - \alpha}$.
+pub(crate) fn normal_one_sided_crit(alpha: f64) -> f64 {
+    Normal::standard().ppf(1.0 - alpha)
+}
+
 /// Two-sided standard normal p-value $2 \bar{\Phi}(|z|)$.
 pub(crate) fn normal_two_sided_p(z: f64) -> f64 {
     if !z.is_finite() {
