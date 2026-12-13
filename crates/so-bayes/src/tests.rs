@@ -1,0 +1,1218 @@
+use std::f64::consts::PI;
+
+use so_autodiff::lower_tri_index;
+use so_core::SoRng;
+use so_dist::{ContinuousDist, Normal};
+use so_linalg::mat_from_row_major;
+
+use crate::*;
+
+fn mean(xs: &[f64]) -> f64 {
+    xs.iter().sum::<f64>() / (xs.len() as f64)
+}
+
+fn sd(xs: &[f64]) -> f64 {
+    let m = mean(xs);
+    let var = xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / ((xs.len() - 1) as f64);
+    var.sqrt()
+}
+
+fn assert_close(got: f64, expected: f64, tol: f64, ctx: &str) {
+    assert!(
+        got.is_finite() && expected.is_finite(),
+        "{ctx}: non-finite got={got}, expected={expected}"
+    );
+    let err = (got - expected).abs();
+    assert!(
+        err <= tol,
+        "{ctx}: got={got:.8}, expected={expected:.8}, err={err:.3e} > tol={tol:.3e}"
+    );
+}
+
+#[test]
+fn conjugate_normal_normal_all_inference_engines_and_exact_log_z() {
+    // Conjugate model: mu ~ N(2.0, 1.5^2), y_i ~ N(mu, 1.2^2), n = 25.
+    let mu0 = 2.0_f64;
+    let tau0 = 1.5_f64;
+    let sigma = 1.2_f64;
+    let mut rng = SoRng::seed(101);
+    let n = 25usize;
+    let y: Vec<f64> = (0..n)
+        .map(|_| 4.5 + sigma * rng.standard_normal())
+        .collect();
+
+    // Exact closed-form posterior and log marginal likelihood.
+    let y_bar = mean(&y);
+    let s_yy: f64 = y.iter().map(|&yi| (yi - y_bar).powi(2)).sum();
+    let prec_post = 1.0 / (tau0 * tau0) + (n as f64) / (sigma * sigma);
+    let var_post = 1.0 / prec_post;
+    let sd_post = var_post.sqrt();
+    let mean_post = var_post * (mu0 / (tau0 * tau0) + (n as f64) * y_bar / (sigma * sigma));
+
+    let denom_z = sigma * sigma + (n as f64) * tau0 * tau0;
+    let exact_log_z = -0.5 * (n as f64) * (2.0 * PI).ln()
+        - ((n - 1) as f64) * sigma.ln()
+        - 0.5 * denom_z.ln()
+        - s_yy / (2.0 * sigma * sigma)
+        - (n as f64) * (y_bar - mu0).powi(2) / (2.0 * denom_z);
+
+    let mut mb = ModelBuilder::new();
+    let mu = mb.normal("mu", mu0, tau0).unwrap();
+    mb.observe_normal("y", mu, sigma, &y).unwrap();
+    let model = mb.compile().unwrap();
+
+    // Cross-check pointwise log-likelihood sum == compiled lik_graph to machine precision.
+    let test_z = [mean_post];
+    let (_, ll_graph) = model.eval_prior_and_lik(&test_z).unwrap();
+    let pw = model
+        .eval_pointwise_log_lik(&[vec![test_z.to_vec()]])
+        .unwrap();
+    let pw_sum: f64 = pw[0][0].iter().sum();
+    assert_close(
+        pw_sum,
+        ll_graph,
+        1e-12,
+        "pointwise log_lik sum vs fused graph",
+    );
+
+    // 1. Laplace Approximation (exact for Gaussian-Gaussian to machine precision!)
+    let lap = fit_laplace(
+        &model,
+        &LaplaceConfig {
+            n_draws: 800,
+            seed: 1,
+            ..LaplaceConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(lap.converged);
+    assert_close(lap.mode_constrained[0], mean_post, 1e-10, "Laplace mean");
+    assert_close(lap.std_unconstrained[0], sd_post, 1e-10, "Laplace sd");
+    assert_close(
+        lap.log_marginal_likelihood,
+        exact_log_z,
+        1e-10,
+        "Laplace exact log Z",
+    );
+
+    // 2. NUTS (Diagonal mass matrix)
+    let nuts = sample_nuts(
+        &model,
+        &NutsConfig {
+            n_chains: 4,
+            n_warmup: 300,
+            n_draws: 400,
+            seed: 2,
+            ..NutsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(nuts.total_divergences(), 0);
+    let nuts_s = summarize(&nuts, 0.94).unwrap();
+    let mu_nuts = nuts_s.get("mu").unwrap();
+    assert!(mu_nuts.r_hat < 1.02, "NUTS r_hat={}", mu_nuts.r_hat);
+    assert_close(mu_nuts.mean, mean_post, 0.04, "NUTS mean");
+    assert_close(mu_nuts.sd, sd_post, 0.03, "NUTS sd");
+
+    // 3. Static HMC
+    let hmc = sample_hmc(
+        &model,
+        &HmcConfig {
+            n_chains: 2,
+            n_warmup: 250,
+            n_draws: 400,
+            n_leapfrog: 8,
+            seed: 3,
+            ..HmcConfig::default()
+        },
+    )
+    .unwrap();
+    let hmc_mu = hmc.param_flat("mu").unwrap();
+    assert_close(mean(&hmc_mu), mean_post, 0.05, "HMC mean");
+    assert_close(sd(&hmc_mu), sd_post, 0.04, "HMC sd");
+
+    // 4. Slice Sampler (gradient-free)
+    let slice = sample_slice(
+        &model,
+        &SliceConfig {
+            n_chains: 2,
+            n_warmup: 150,
+            n_draws: 400,
+            seed: 4,
+            ..SliceConfig::default()
+        },
+    )
+    .unwrap();
+    let slice_mu = slice.param_flat("mu").unwrap();
+    assert_close(mean(&slice_mu), mean_post, 0.05, "Slice mean");
+    assert_close(sd(&slice_mu), sd_post, 0.04, "Slice sd");
+
+    // 5. Adaptive Metropolis-Hastings
+    let mh = sample_metropolis(
+        &model,
+        &MetropolisConfig {
+            n_chains: 2,
+            n_warmup: 400,
+            n_draws: 800,
+            seed: 5,
+            ..MetropolisConfig::default()
+        },
+    )
+    .unwrap();
+    let mh_mu = mh.param_flat("mu").unwrap();
+    assert_close(mean(&mh_mu), mean_post, 0.06, "Adaptive MH mean");
+    assert_close(sd(&mh_mu), sd_post, 0.05, "Adaptive MH sd");
+
+    // 6. Mean-Field ADVI
+    let advi_mf = fit_advi(
+        &model,
+        &AdviConfig {
+            mode: AdviMode::MeanField,
+            max_iter: 1500,
+            learning_rate: 0.08,
+            mc_samples: 8,
+            n_draws: 600,
+            seed: 6,
+            ..AdviConfig::default()
+        },
+    )
+    .unwrap();
+    assert_close(advi_mf.mean[0], mean_post, 0.04, "ADVI MF mean");
+    assert_close(advi_mf.std[0], sd_post, 0.04, "ADVI MF sd");
+    assert_close(
+        advi_mf.final_elbo,
+        exact_log_z,
+        0.05,
+        "ADVI MF ELBO == log Z",
+    );
+
+    // 7. Full-Rank ADVI
+    let advi_fr = fit_advi(
+        &model,
+        &AdviConfig {
+            mode: AdviMode::FullRank,
+            max_iter: 1500,
+            learning_rate: 0.08,
+            mc_samples: 8,
+            n_draws: 600,
+            seed: 7,
+            ..AdviConfig::default()
+        },
+    )
+    .unwrap();
+    assert_close(advi_fr.mean[0], mean_post, 0.04, "ADVI FR mean");
+    assert_close(advi_fr.std[0], sd_post, 0.04, "ADVI FR sd");
+
+    // 8. Multi-Path Pathfinder
+    let pf = fit_pathfinder(
+        &model,
+        &PathfinderConfig {
+            n_paths: 4,
+            draws_per_path: 250,
+            n_draws: 800,
+            seed: 8,
+            ..PathfinderConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(pf.pareto_k < 0.7, "Pathfinder pareto_k={}", pf.pareto_k);
+    assert_close(pf.mean[0], mean_post, 0.05, "Pathfinder mean");
+    assert_close(pf.std[0], sd_post, 0.04, "Pathfinder sd");
+
+    // 9. Adaptive Tempering SMC (both RandomWalkMh and Hmc kernels) + exact log Z!
+    for kernel in [SmcKernel::RandomWalkMh, SmcKernel::Hmc] {
+        let smc = sample_smc(
+            &model,
+            &SmcConfig {
+                n_chains: 2,
+                n_particles: 400,
+                ess_threshold: 0.5,
+                n_rejuvenation_steps: 6,
+                kernel,
+                seed: 9,
+                ..SmcConfig::default()
+            },
+        )
+        .unwrap();
+        let smc_mu = smc.draws.param_flat("mu").unwrap();
+        assert_close(mean(&smc_mu), mean_post, 0.06, "SMC mean");
+        assert_close(sd(&smc_mu), sd_post, 0.05, "SMC sd");
+        assert_close(
+            smc.log_marginal_likelihood,
+            exact_log_z,
+            0.12,
+            "SMC log marginal likelihood",
+        );
+        assert_eq!(*smc.beta_schedule[0].last().unwrap(), 1.0);
+    }
+
+    // Savage-Dickey Bayes factor vs exact analytical conjugate BF at null mu = 4.0
+    let null_val = 4.0_f64;
+    let prior_d = Normal::new(mu0, tau0).unwrap().pdf(null_val);
+    let exact_post_d = Normal::new(mean_post, sd_post).unwrap().pdf(null_val);
+    let exact_bf10 = prior_d / exact_post_d;
+    let sd_bf = savage_dickey_bf(&nuts.param_flat("mu").unwrap(), prior_d, null_val).unwrap();
+    assert!(
+        (sd_bf.log_bf_10 - exact_bf10.ln()).abs() < 0.35,
+        "Savage-Dickey log BF10={} vs exact={}",
+        sd_bf.log_bf_10,
+        exact_bf10.ln()
+    );
+
+    let bf = bayes_factor(exact_log_z, exact_log_z - 5.0).unwrap();
+    assert_close(bf.log_bf_10, 5.0, 1e-12, "bayes_factor log_bf");
+    assert!(bf.evidence.contains("very strong"));
+}
+
+#[test]
+fn bayesian_linear_and_logistic_regression_fused_parity_and_recovery() {
+    // 1. Linear regression: fused vs explicit AD parity + NUTS parameter recovery.
+    let n = 45usize;
+    let mut rng = SoRng::seed(202);
+    let mut x_data = Vec::with_capacity(n * 2);
+    let mut y_lin = Vec::with_capacity(n);
+    let true_alpha = 1.5;
+    let true_b0 = 2.2;
+    let true_b1 = -1.3;
+    let true_sigma = 0.55;
+    for _ in 0..n {
+        let x0 = rng.standard_normal();
+        let x1 = rng.standard_normal();
+        x_data.push(x0);
+        x_data.push(x1);
+        y_lin.push(true_alpha + true_b0 * x0 + true_b1 * x1 + true_sigma * rng.standard_normal());
+    }
+    let x_mat = mat_from_row_major(&x_data, n, 2).unwrap();
+
+    // Verify fused observe_linear_normal matches explicit per-observation sum to 1e-13.
+    let mut mb_fused = ModelBuilder::new();
+    let a_f = mb_fused.normal("intercept", 0.0, 10.0).unwrap();
+    let b_f = mb_fused.normal_vec("beta", 2, 0.0, 5.0).unwrap();
+    let s_f = mb_fused.half_normal("sigma", 5.0).unwrap();
+    mb_fused
+        .observe_linear_normal(
+            "y",
+            x_mat.as_ref(),
+            b_f.vars(),
+            Some(a_f.var()),
+            s_f,
+            &y_lin,
+        )
+        .unwrap();
+    let mod_fused = mb_fused.compile().unwrap();
+
+    let mut mb_expl = ModelBuilder::new();
+    let a_e = mb_expl.normal("intercept", 0.0, 10.0).unwrap();
+    let b_e = mb_expl.normal_vec("beta", 2, 0.0, 5.0).unwrap();
+    let s_e = mb_expl.half_normal("sigma", 5.0).unwrap();
+    let mut mus = Vec::with_capacity(n);
+    for i in 0..n {
+        let lc = mb_expl
+            .linear_combination(&[x_data[2 * i], x_data[2 * i + 1]], b_e.vars())
+            .unwrap();
+        mus.push(mb_expl.add(a_e.var(), lc));
+    }
+    mb_expl.observe_normal_vec("y", &mus, s_e, &y_lin).unwrap();
+    let mod_expl = mb_expl.compile().unwrap();
+
+    let pt = [1.1, 1.9, -0.8, -0.4];
+    let mut g_f = vec![0.0; 4];
+    let mut g_e = vec![0.0; 4];
+    let v_f = mod_fused.logp_and_grad(&pt, &mut g_f).unwrap();
+    let v_e = mod_expl.logp_and_grad(&pt, &mut g_e).unwrap();
+    assert_close(v_f, v_e, 1e-12, "fused vs explicit linear normal val");
+    for i in 0..4 {
+        assert_close(
+            g_f[i],
+            g_e[i],
+            1e-12,
+            "fused vs explicit linear normal grad",
+        );
+    }
+
+    // Fit preset Bayesian linear regression.
+    let lin_fit = bayesian_linear_regression(
+        x_mat.as_ref(),
+        &y_lin,
+        &BayesLinearConfig {
+            nuts: NutsConfig {
+                n_chains: 4,
+                n_warmup: 300,
+                n_draws: 350,
+                seed: 11,
+                ..NutsConfig::default()
+            },
+            ..BayesLinearConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(lin_fit.summary.n_divergences, 0);
+    for row in &lin_fit.summary.params {
+        assert!(
+            row.r_hat < 1.03,
+            "linear reg {} r_hat={}",
+            row.name,
+            row.r_hat
+        );
+    }
+    assert_close(
+        lin_fit.summary.get("intercept").unwrap().mean,
+        true_alpha,
+        0.25,
+        "linreg intercept",
+    );
+    assert_close(
+        lin_fit.summary.get("beta[0]").unwrap().mean,
+        true_b0,
+        0.25,
+        "linreg beta[0]",
+    );
+    assert_close(
+        lin_fit.summary.get("beta[1]").unwrap().mean,
+        true_b1,
+        0.25,
+        "linreg beta[1]",
+    );
+    assert_close(
+        lin_fit.summary.get("sigma").unwrap().mean,
+        true_sigma,
+        0.18,
+        "linreg sigma",
+    );
+    assert_close(
+        lin_fit.loo.elpd_loo,
+        lin_fit.waic.elpd_waic,
+        0.8,
+        "linreg LOO vs WAIC agreement",
+    );
+
+    // 2. Logistic regression: fused vs explicit parity + NUTS recovery + posterior predictive.
+    let n_log = 70usize;
+    let mut x_log_data = Vec::with_capacity(n_log * 2);
+    let mut y_log = Vec::with_capacity(n_log);
+    let log_a = -0.2;
+    let log_b0 = 1.6;
+    let log_b1 = -1.2;
+    for _ in 0..n_log {
+        let x0 = rng.standard_normal();
+        let x1 = rng.standard_normal();
+        x_log_data.push(x0);
+        x_log_data.push(x1);
+        let p = so_special::expit(log_a + log_b0 * x0 + log_b1 * x1);
+        y_log.push(if rng.next_f64() < p { 1.0 } else { 0.0 });
+    }
+    let x_log = mat_from_row_major(&x_log_data, n_log, 2).unwrap();
+
+    // Fused vs explicit logistic parity.
+    let mut mb_lf = ModelBuilder::new();
+    let la_f = mb_lf.normal("intercept", 0.0, 5.0).unwrap();
+    let lb_f = mb_lf.normal_vec("beta", 2, 0.0, 2.5).unwrap();
+    mb_lf
+        .observe_linear_bernoulli_logit("y", x_log.as_ref(), lb_f.vars(), Some(la_f.var()), &y_log)
+        .unwrap();
+    let m_lf = mb_lf.compile().unwrap();
+
+    let mut mb_le = ModelBuilder::new();
+    let la_e = mb_le.normal("intercept", 0.0, 5.0).unwrap();
+    let lb_e = mb_le.normal_vec("beta", 2, 0.0, 2.5).unwrap();
+    let mut etas = Vec::with_capacity(n_log);
+    for i in 0..n_log {
+        let lc = mb_le
+            .linear_combination(&[x_log_data[2 * i], x_log_data[2 * i + 1]], lb_e.vars())
+            .unwrap();
+        etas.push(mb_le.add(la_e.var(), lc));
+    }
+    mb_le.observe_bernoulli_logit("y", &etas, &y_log).unwrap();
+    let m_le = mb_le.compile().unwrap();
+
+    let pt_l = [0.1, 1.2, -0.9];
+    let mut gl_f = vec![0.0; 3];
+    let mut gl_e = vec![0.0; 3];
+    assert_close(
+        m_lf.logp_and_grad(&pt_l, &mut gl_f).unwrap(),
+        m_le.logp_and_grad(&pt_l, &mut gl_e).unwrap(),
+        1e-12,
+        "fused vs explicit logistic val",
+    );
+    for i in 0..3 {
+        assert_close(gl_f[i], gl_e[i], 1e-12, "fused vs explicit logistic grad");
+    }
+
+    let log_fit = bayesian_logistic_regression(
+        x_log.as_ref(),
+        &y_log,
+        &BayesLogisticConfig {
+            nuts: NutsConfig {
+                n_chains: 4,
+                n_warmup: 300,
+                n_draws: 350,
+                seed: 12,
+                ..NutsConfig::default()
+            },
+            ..BayesLogisticConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(log_fit.summary.n_divergences, 0);
+    for row in &log_fit.summary.params {
+        assert!(
+            row.r_hat < 1.03,
+            "logistic {} r_hat={}",
+            row.name,
+            row.r_hat
+        );
+    }
+    assert!(log_fit.summary.get("beta[0]").unwrap().mean > 0.7);
+    assert!(log_fit.summary.get("beta[1]").unwrap().mean < -0.5);
+
+    // Posterior predictive check produces valid binary observations.
+    let ppc = m_lf
+        .sample_posterior_predictive(&log_fit.inference_data.unconstrained_draws, 99)
+        .unwrap();
+    assert_eq!(ppc.obs_draws.len(), 4 * 350);
+    assert_eq!(ppc.obs_draws[0].len(), n_log);
+    assert!(ppc.obs_draws[0].iter().all(|&v| v == 0.0 || v == 1.0));
+}
+
+#[test]
+fn hierarchical_eight_schools_non_centered_vs_centered() {
+    // Classic Rubin (1981) / Gelman BDA3 Eight Schools benchmark.
+    let y = [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0];
+    let sigma = [15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0];
+
+    let ncp_fit = fit_hierarchical_normal(
+        &y,
+        &sigma,
+        &HierarchicalNormalConfig {
+            centered: false,
+            nuts: NutsConfig {
+                n_chains: 4,
+                n_warmup: 400,
+                n_draws: 400,
+                target_accept: 0.90,
+                seed: 88,
+                ..NutsConfig::default()
+            },
+            ..HierarchicalNormalConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Non-centered NUTS cleanly explores the Eight Schools posterior without funnel collapse!
+    assert!(
+        ncp_fit.summary.n_divergences <= 5,
+        "too many divergences in non-centered Eight Schools: {}",
+        ncp_fit.summary.n_divergences
+    );
+    for row in &ncp_fit.summary.params {
+        assert!(
+            row.r_hat < 1.03,
+            "Eight Schools NCP {} r_hat={:.4}",
+            row.name,
+            row.r_hat
+        );
+    }
+    for &b in &ncp_fit.summary.bfmi {
+        assert!(b > 0.4, "Eight Schools NCP low BFMI={b}");
+    }
+    let mu_s = ncp_fit.summary.get("mu").unwrap();
+    let tau_s = ncp_fit.summary.get("tau").unwrap();
+    let th0_s = ncp_fit.summary.get("theta[0]").unwrap();
+    assert!(mu_s.ess_bulk > 300.0, "mu ess_bulk={}", mu_s.ess_bulk);
+    assert!(tau_s.ess_bulk > 250.0, "tau ess_bulk={}", tau_s.ess_bulk);
+    // Gelman BDA3 reference: E[mu|y] ~ 4.4, E[tau|y] ~ 3.6, E[theta_0|y] ~ 6.2 (shrunk from 28!)
+    assert!(
+        (2.5..=6.5).contains(&mu_s.mean),
+        "Eight Schools mu mean={} outside BDA3 range",
+        mu_s.mean
+    );
+    assert!(
+        (1.8..=5.5).contains(&tau_s.mean),
+        "Eight Schools tau mean={} outside BDA3 range",
+        tau_s.mean
+    );
+    assert!(
+        (3.5..=10.5).contains(&th0_s.mean),
+        "School A theta[0] mean={} should show strong shrinkage from 28",
+        th0_s.mean
+    );
+
+    // Centered model builds & evaluates cleanly as well.
+    let cp_model = hierarchical_normal_model(&y, &sigma, true).unwrap();
+    assert_eq!(cp_model.unconstrained_dim(), 10);
+    let cp_idata = sample_nuts(
+        &cp_model,
+        &NutsConfig {
+            n_chains: 2,
+            n_warmup: 150,
+            n_draws: 150,
+            target_accept: 0.90,
+            seed: 89,
+            ..NutsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cp_idata.n_draws, 150);
+}
+
+#[test]
+fn constrained_bijector_priors_conjugate_beta_dirichlet_gamma_lkj_and_dense_nuts() {
+    // 1. Conjugate Beta-Binomial: p ~ Beta(2, 3), k=14 of n=20 => Beta(16, 9)
+    {
+        let mut mb = ModelBuilder::new();
+        let p = mb.beta("p", 2.0, 3.0).unwrap();
+        mb.observe_binomial("k", 20, p.var(), 14).unwrap();
+        let model = mb.compile().unwrap();
+        let idata = sample_nuts(
+            &model,
+            &NutsConfig {
+                n_chains: 4,
+                n_warmup: 300,
+                n_draws: 400,
+                seed: 21,
+                ..NutsConfig::default()
+            },
+        )
+        .unwrap();
+        let ps = idata.param_flat("p").unwrap();
+        let exact_mean = 16.0 / 25.0;
+        let exact_sd = (16.0_f64 * 9.0 / (25.0 * 25.0 * 26.0)).sqrt();
+        assert_close(mean(&ps), exact_mean, 0.02, "Beta-Binomial mean");
+        assert_close(sd(&ps), exact_sd, 0.015, "Beta-Binomial sd");
+        assert!(ps.iter().all(|&v| v > 0.0 && v < 1.0));
+    }
+
+    // 2. Conjugate Dirichlet-Multinomial: w ~ Dir(2,2,2), counts=[15,8,5] => Dir(17,10,7)
+    {
+        let mut mb = ModelBuilder::new();
+        let w = mb.dirichlet("w", &[2.0, 2.0, 2.0]).unwrap();
+        mb.observe_multinomial("counts", w.vars(), &[15, 8, 5])
+            .unwrap();
+        let model = mb.compile().unwrap();
+        let idata = sample_nuts(
+            &model,
+            &NutsConfig {
+                n_chains: 4,
+                n_warmup: 300,
+                n_draws: 400,
+                seed: 22,
+                ..NutsConfig::default()
+            },
+        )
+        .unwrap();
+        // Every draw lies strictly on the simplex.
+        for chain in &idata.draws {
+            for draw in chain {
+                let s: f64 = draw.iter().sum();
+                assert_close(s, 1.0, 1e-13, "Dirichlet simplex sum");
+                assert!(draw.iter().all(|&x| x > 0.0));
+            }
+        }
+        let post_alpha = [17.0_f64, 10.0, 7.0];
+        let a0: f64 = post_alpha.iter().sum();
+        for (i, &ai) in post_alpha.iter().enumerate() {
+            let draws_i = idata.param_flat(&format!("w[{i}]")).unwrap();
+            let ex_m = ai / a0;
+            let ex_sd = (ai * (a0 - ai) / (a0 * a0 * (a0 + 1.0))).sqrt();
+            assert_close(mean(&draws_i), ex_m, 0.02, "Dirichlet mean");
+            assert_close(sd(&draws_i), ex_sd, 0.015, "Dirichlet sd");
+        }
+    }
+
+    // 3. Conjugate Gamma-Exponential: rate ~ Gamma(3, 2), sum(y) = 8.0, n = 12 => Gamma(15, 10)
+    {
+        let y_exp = [0.5, 0.8, 0.4, 1.1, 0.6, 0.7, 0.9, 0.3, 0.8, 0.6, 0.7, 0.6]; // sum = 8.0
+        let mut mb = ModelBuilder::new();
+        let rate = mb.gamma("rate", 3.0, 2.0).unwrap();
+        let rates = vec![rate.var(); y_exp.len()];
+        mb.observe_exponential("y", &rates, &y_exp).unwrap();
+        let model = mb.compile().unwrap();
+        let idata = sample_nuts(
+            &model,
+            &NutsConfig {
+                n_chains: 4,
+                n_warmup: 300,
+                n_draws: 400,
+                seed: 23,
+                ..NutsConfig::default()
+            },
+        )
+        .unwrap();
+        let rs = idata.param_flat("rate").unwrap();
+        assert_close(mean(&rs), 1.5, 0.05, "Gamma-Exponential mean");
+        assert_close(
+            sd(&rs),
+            15.0_f64.sqrt() / 10.0,
+            0.04,
+            "Gamma-Exponential sd",
+        );
+    }
+
+    // 4. LKJ Cholesky prior + Ordered + Prior Predictive + unconstrain_point roundtrip.
+    {
+        let mut mb = ModelBuilder::new();
+        let _l = mb.lkj_cholesky("L", 3, 2.0).unwrap();
+        let _ord = mb.ordered_normal("cut", 3, 0.0, 2.0).unwrap();
+        let _sig = mb.half_normal("sig", 1.0).unwrap();
+        let model = mb.compile().unwrap();
+        let pp = model.sample_prior_predictive(40, 24).unwrap();
+        assert_eq!(pp.param_draws.len(), 40);
+        for draw in &pp.param_draws {
+            // Check 3x3 LKJ Cholesky row norms == 1
+            for i in 0..3 {
+                let mut sq = 0.0;
+                for j in 0..=i {
+                    sq += draw[lower_tri_index(i, j)].powi(2);
+                }
+                assert_close(sq, 1.0, 1e-10, "LKJ unit row norm");
+            }
+            // Check strictly ordered cutpoints (indices 6, 7, 8)
+            assert!(draw[6] < draw[7] && draw[7] < draw[8]);
+            assert!(draw[9] > 0.0);
+            // Roundtrip unconstrain -> constrain
+            let z = model.unconstrain_point(draw).unwrap();
+            let back = model.constrain_draw(&z).unwrap();
+            for (&a, &b) in draw.iter().zip(back.iter()) {
+                assert_close(a, b, 1e-11, "constrain/unconstrain roundtrip");
+            }
+        }
+    }
+
+    // 5. Dense mass-matrix NUTS on highly correlated 2D Gaussian (rho = 0.92) via ClosureLogDensity.
+    {
+        let rho = 0.92_f64;
+        let inv_det = 1.0 / (1.0 - rho * rho);
+        let target = ClosureLogDensity::new(2, move |z: &[f64], g: &mut [f64]| {
+            let x = z[0];
+            let y = z[1];
+            let lp = -0.5 * inv_det * (x * x - 2.0 * rho * x * y + y * y);
+            g[0] = -inv_det * (x - rho * y);
+            g[1] = -inv_det * (y - rho * x);
+            Ok(lp)
+        })
+        .unwrap();
+
+        let idata = sample_nuts(
+            &target,
+            &NutsConfig {
+                n_chains: 4,
+                n_warmup: 400,
+                n_draws: 400,
+                mass_matrix: MassMatrixKind::Dense,
+                seed: 25,
+                ..NutsConfig::default()
+            },
+        )
+        .unwrap();
+        let sum = summarize(&idata, 0.95).unwrap();
+        assert_eq!(sum.n_divergences, 0);
+        assert!(sum.params[0].r_hat < 1.02);
+        assert!(
+            sum.params[0].ess_bulk > 600.0,
+            "Dense NUTS should mix fast on rho=0.92"
+        );
+        let xs = idata.param_flat("z[0]").unwrap();
+        let ys = idata.param_flat("z[1]").unwrap();
+        let mx = mean(&xs);
+        let my = mean(&ys);
+        let cov_xy = xs
+            .iter()
+            .zip(ys.iter())
+            .map(|(&a, &b)| (a - mx) * (b - my))
+            .sum::<f64>()
+            / ((xs.len() - 1) as f64);
+        let corr = cov_xy / (sd(&xs) * sd(&ys));
+        assert_close(corr, rho, 0.04, "Dense NUTS correlation recovery");
+    }
+}
+
+#[test]
+fn diagnostics_arviz_rhat_ar1_ess_hdi_psis_loo_waic_and_stacking() {
+    // 1. Rank-normalized split R-hat: converged vs shifted vs scale-mismatched (folded tail!).
+    let mut rng = SoRng::seed(301);
+    let converged: Vec<Vec<f64>> = (0..4)
+        .map(|_| (0..400).map(|_| rng.standard_normal()).collect())
+        .collect();
+    let rh_conv = r_hat(&converged).unwrap();
+    assert!(rh_conv < 1.02, "converged r_hat={rh_conv}");
+
+    // Two chains shifted by +4.0 => theoretical rank-normal R-hat = sqrt(1 / (1 - 2/pi)) ~ 1.66 > 1.5
+    let mut shifted = converged.clone();
+    for ch in shifted.iter_mut().take(2) {
+        for x in ch.iter_mut() {
+            *x += 4.0;
+        }
+    }
+    let rh_shift = r_hat(&shifted).unwrap();
+    assert!(rh_shift > 1.5, "shifted r_hat={rh_shift} must exceed 1.5");
+
+    // Equal mean = 0 across all chains, but chain 0 has 5x variance => folded-tail R-hat catches it!
+    let mut diff_scale = converged.clone();
+    for x in &mut diff_scale[0] {
+        *x *= 5.0;
+    }
+    let rh_scale = r_hat(&diff_scale).unwrap();
+    assert!(
+        rh_scale > 1.15,
+        "folded-tail R-hat must detect scale mismatch, got {rh_scale}"
+    );
+
+    // 2. AR(1) exact analytical ESS = (1 - phi) / (1 + phi) * S
+    let phi = 0.7_f64;
+    let innov_sd = (1.0 - phi * phi).sqrt();
+    let ar1_chains: Vec<Vec<f64>> = (0..4)
+        .map(|c| {
+            let mut r = SoRng::seed(400 + c);
+            let mut x = r.standard_normal();
+            let mut ch = Vec::with_capacity(1500);
+            for _ in 0..1500 {
+                x = phi * x + innov_sd * r.standard_normal();
+                ch.push(x);
+            }
+            ch
+        })
+        .collect();
+    let s_tot = 6000.0_f64;
+    let exact_ar1_ess = ((1.0 - phi) / (1.0 + phi)) * s_tot;
+    let got_ess_bulk = ess_bulk(&ar1_chains).unwrap();
+    let got_ess_tail = ess_tail(&ar1_chains).unwrap();
+    assert!(
+        (got_ess_bulk - exact_ar1_ess).abs() / exact_ar1_ess < 0.20,
+        "AR(1) bulk ESS got={got_ess_bulk:.1}, expected={exact_ar1_ess:.1}"
+    );
+    assert!(got_ess_tail > 400.0 && got_ess_tail < s_tot);
+
+    // 3. HDI vs ETI on standard normal and skewed exponential.
+    let norm_draws: Vec<f64> = (0..10_000).map(|_| rng.standard_normal()).collect();
+    let (h_lo, h_hi) = hdi(&norm_draws, 0.95).unwrap();
+    assert_close(h_hi - h_lo, 2.0 * 1.959_964, 0.12, "Normal 95% HDI width");
+
+    let exp_draws: Vec<f64> = (0..8_000).map(|_| rng.standard_exponential()).collect();
+    let (eh_lo, eh_hi) = hdi(&exp_draws, 0.90).unwrap();
+    let (ee_lo, ee_hi) = eti(&exp_draws, 0.90).unwrap();
+    assert!(
+        (eh_hi - eh_lo) < (ee_hi - ee_lo),
+        "Exponential HDI ({:.3}) must be strictly narrower than ETI ({:.3})",
+        eh_hi - eh_lo,
+        ee_hi - ee_lo
+    );
+
+    // 4. PSIS-LOO vs exact analytical LOO-CV + outlier Pareto-k detection + WAIC agreement.
+    let mu0 = 0.0_f64;
+    let tau0 = 5.0_f64;
+    let sigma = 1.0_f64;
+    let mut y_clean: Vec<f64> = (0..20)
+        .map(|_| 1.0 + sigma * rng.standard_normal())
+        .collect();
+
+    let exact_loo_elpd = |data: &[f64]| -> f64 {
+        let mut total = 0.0;
+        let m = (data.len() - 1) as f64;
+        for i in 0..data.len() {
+            let sum_other: f64 = data
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, &v)| v)
+                .sum();
+            let prec_m = 1.0 / (tau0 * tau0) + m / (sigma * sigma);
+            let var_m = 1.0 / prec_m;
+            let mean_m = var_m * (mu0 / (tau0 * tau0) + sum_other / (sigma * sigma));
+            let pred_sd = (sigma * sigma + var_m).sqrt();
+            total += Normal::new(mean_m, pred_sd).unwrap().log_pdf(data[i]);
+        }
+        total
+    };
+
+    let run_normal_loo = |data: &[f64], seed: u64| -> (PsisLooResult, WaicResult) {
+        let mut mb = ModelBuilder::new();
+        let mu = mb.normal("mu", mu0, tau0).unwrap();
+        mb.observe_normal("y", mu, sigma, data).unwrap();
+        let model = mb.compile().unwrap();
+        let idata = sample_nuts(
+            &model,
+            &NutsConfig {
+                n_chains: 4,
+                n_warmup: 250,
+                n_draws: 500,
+                seed,
+                ..NutsConfig::default()
+            },
+        )
+        .unwrap();
+        let ll = idata.log_likelihood.as_ref().unwrap();
+        (psis_loo(ll).unwrap(), waic(ll).unwrap())
+    };
+
+    let (loo_clean, waic_clean) = run_normal_loo(&y_clean, 302);
+    let exact_clean = exact_loo_elpd(&y_clean);
+    assert_close(
+        loo_clean.elpd_loo,
+        exact_clean,
+        0.25,
+        "PSIS-LOO vs exact analytical LOO",
+    );
+    assert_close(
+        waic_clean.elpd_waic,
+        loo_clean.elpd_loo,
+        0.25,
+        "WAIC vs PSIS-LOO",
+    );
+    assert_eq!(loo_clean.n_bad + loo_clean.n_very_bad, 0);
+
+    // Inject extreme outlier at index 0 -> Pareto-k must spike specifically at index 0!
+    y_clean[0] = 12.0;
+    let (loo_out, _) = run_normal_loo(&y_clean, 303);
+    let k0 = loo_out.pareto_k[0];
+    let max_other_k = loo_out.pareto_k[1..]
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        k0 > max_other_k && k0 > 0.35,
+        "outlier obs 0 should have highest elevated Pareto k: k0={k0:.3}, max_other={max_other_k:.3}"
+    );
+
+    // 5. Bayesian Stacking & Pseudo-BMA+ assign dominant weight to true model over misspecified model.
+    let n_cmp = 35usize;
+    let mut x_cmp_data = Vec::with_capacity(n_cmp * 2);
+    let mut y_cmp = Vec::with_capacity(n_cmp);
+    for _ in 0..n_cmp {
+        let x1 = rng.standard_normal();
+        let x2 = rng.standard_normal();
+        x_cmp_data.push(x1);
+        x_cmp_data.push(x2);
+        y_cmp.push(1.0 + 2.5 * x1 + 0.5 * rng.standard_normal());
+    }
+    let x_true = mat_from_row_major(
+        &x_cmp_data.iter().step_by(2).copied().collect::<Vec<_>>(),
+        n_cmp,
+        1,
+    )
+    .unwrap();
+    let x_wrong = mat_from_row_major(
+        &x_cmp_data
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .collect::<Vec<_>>(),
+        n_cmp,
+        1,
+    )
+    .unwrap();
+
+    let fit_good = bayesian_linear_regression(
+        x_true.as_ref(),
+        &y_cmp,
+        &BayesLinearConfig {
+            nuts: NutsConfig {
+                n_chains: 2,
+                n_warmup: 200,
+                n_draws: 300,
+                seed: 304,
+                ..NutsConfig::default()
+            },
+            ..BayesLinearConfig::default()
+        },
+    )
+    .unwrap();
+    let fit_bad = bayesian_linear_regression(
+        x_wrong.as_ref(),
+        &y_cmp,
+        &BayesLinearConfig {
+            nuts: NutsConfig {
+                n_chains: 2,
+                n_warmup: 200,
+                n_draws: 300,
+                seed: 305,
+                ..NutsConfig::default()
+            },
+            ..BayesLinearConfig::default()
+        },
+    )
+    .unwrap();
+
+    let cmp_stack = compare_models(
+        &[
+            ("misspecified", &fit_bad.loo),
+            ("true_model", &fit_good.loo),
+        ],
+        WeightMethod::Stacking,
+    )
+    .unwrap();
+    assert_eq!(cmp_stack.rows[0].name, "true_model");
+    assert_eq!(cmp_stack.rows[0].rank, 0);
+    assert!(
+        cmp_stack.rows[0].weight > 0.90,
+        "Stacking weight on true_model={}",
+        cmp_stack.rows[0].weight
+    );
+    let w_sum: f64 = cmp_stack.rows.iter().map(|r| r.weight).sum();
+    assert_close(w_sum, 1.0, 1e-10, "Stacking weights sum to 1");
+
+    let cmp_pbma = compare_models(
+        &[
+            ("misspecified", &fit_bad.loo),
+            ("true_model", &fit_good.loo),
+        ],
+        WeightMethod::PseudoBma,
+    )
+    .unwrap();
+    assert!(cmp_pbma.rows[0].weight > 0.95);
+
+    let cmp_bb = compare_models(
+        &[
+            ("misspecified", &fit_bad.loo),
+            ("true_model", &fit_good.loo),
+        ],
+        WeightMethod::PseudoBmaBb {
+            n_boot: 400,
+            seed: 306,
+        },
+    )
+    .unwrap();
+    assert!(cmp_bb.rows[0].weight > 0.90);
+}
+
+#[test]
+fn determinism_and_serde_roundtrips() {
+    let mut mb = ModelBuilder::new();
+    let mu = mb.normal("mu", 0.0, 3.0).unwrap();
+    let sig = mb.half_normal("sigma", 2.0).unwrap();
+    mb.observe_normal("y", mu, sig, &[1.2, 1.9, 2.4, 1.5, 2.1, 1.7])
+        .unwrap();
+    let model = mb.compile().unwrap();
+
+    // Bit-identical multi-chain NUTS
+    let nuts_cfg = NutsConfig {
+        n_chains: 4,
+        n_warmup: 120,
+        n_draws: 120,
+        seed: 777,
+        ..NutsConfig::default()
+    };
+    let n1 = sample_nuts(&model, &nuts_cfg).unwrap();
+    let n2 = sample_nuts(&model, &nuts_cfg).unwrap();
+    for c in 0..4 {
+        for d in 0..120 {
+            for p in 0..2 {
+                assert_eq!(n1.draws[c][d][p].to_bits(), n2.draws[c][d][p].to_bits());
+            }
+        }
+    }
+
+    // Bit-identical SMC
+    let smc_cfg = SmcConfig {
+        n_chains: 2,
+        n_particles: 120,
+        n_rejuvenation_steps: 4,
+        seed: 778,
+        ..SmcConfig::default()
+    };
+    let s1 = sample_smc(&model, &smc_cfg).unwrap();
+    let s2 = sample_smc(&model, &smc_cfg).unwrap();
+    assert_eq!(
+        s1.log_marginal_likelihood.to_bits(),
+        s2.log_marginal_likelihood.to_bits()
+    );
+
+    // Bit-identical ADVI & Pathfinder
+    let advi_cfg = AdviConfig {
+        max_iter: 200,
+        n_draws: 80,
+        seed: 779,
+        ..AdviConfig::default()
+    };
+    let a1 = fit_advi(&model, &advi_cfg).unwrap();
+    let a2 = fit_advi(&model, &advi_cfg).unwrap();
+    assert_eq!(a1.mean[0].to_bits(), a2.mean[0].to_bits());
+
+    let pf_cfg = PathfinderConfig {
+        n_paths: 2,
+        draws_per_path: 60,
+        n_draws: 80,
+        seed: 780,
+        ..PathfinderConfig::default()
+    };
+    let p1 = fit_pathfinder(&model, &pf_cfg).unwrap();
+    let p2 = fit_pathfinder(&model, &pf_cfg).unwrap();
+    assert_eq!(p1.best_elbo.to_bits(), p2.best_elbo.to_bits());
+
+    // Serde JSON roundtrips across all core public result types
+    let sum = summarize(&n1, 0.94).unwrap();
+    let loo = psis_loo(n1.log_likelihood.as_ref().unwrap()).unwrap();
+    let w = waic(n1.log_likelihood.as_ref().unwrap()).unwrap();
+    let cmp = compare_models(&[("m1", &loo)], WeightMethod::Stacking).unwrap();
+    let lap = fit_laplace(
+        &model,
+        &LaplaceConfig {
+            n_draws: 40,
+            seed: 781,
+            ..LaplaceConfig::default()
+        },
+    )
+    .unwrap();
+
+    let idata_back: InferenceData =
+        serde_json::from_str(&serde_json::to_string(&n1).unwrap()).unwrap();
+    assert_eq!(idata_back.param_names, n1.param_names);
+    let sum_back: PosteriorSummary =
+        serde_json::from_str(&serde_json::to_string(&sum).unwrap()).unwrap();
+    assert_eq!(sum_back.params.len(), sum.params.len());
+    let loo_back: PsisLooResult =
+        serde_json::from_str(&serde_json::to_string(&loo).unwrap()).unwrap();
+    assert_close(loo_back.elpd_loo, loo.elpd_loo, 1e-12, "LOO serde");
+    let waic_back: WaicResult = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+    assert_close(waic_back.waic, w.waic, 1e-12, "WAIC serde");
+    let cmp_back: ModelComparisonResult =
+        serde_json::from_str(&serde_json::to_string(&cmp).unwrap()).unwrap();
+    assert_eq!(cmp_back.rows.len(), 1);
+    let lap_back: LaplaceResult =
+        serde_json::from_str(&serde_json::to_string(&lap).unwrap()).unwrap();
+    assert_close(
+        lap_back.log_marginal_likelihood,
+        lap.log_marginal_likelihood,
+        1e-12,
+        "Laplace serde",
+    );
+    let smc_back: SmcResult = serde_json::from_str(&serde_json::to_string(&s1).unwrap()).unwrap();
+    assert_close(
+        smc_back.log_marginal_likelihood,
+        s1.log_marginal_likelihood,
+        1e-12,
+        "SMC serde",
+    );
+    let advi_back: AdviResult = serde_json::from_str(&serde_json::to_string(&a1).unwrap()).unwrap();
+    assert_eq!(advi_back.mode, AdviMode::MeanField);
+    let pf_back: PathfinderResult =
+        serde_json::from_str(&serde_json::to_string(&p1).unwrap()).unwrap();
+    assert_close(pf_back.pareto_k, p1.pareto_k, 1e-12, "Pathfinder serde");
+}
+
+#[test]
+fn ppl_poisson_student_t_gamma_beta_and_zero_alloc_workspace() {
+    // 1. Poisson log-linear regression recovery + pointwise log-likelihood parity
+    let mut rng = SoRng::seed(555);
+    let n = 40usize;
+    let mut x_vals = Vec::with_capacity(n);
+    let mut y_pois = Vec::with_capacity(n);
+    for _ in 0..n {
+        let x = rng.standard_normal() * 0.6;
+        x_vals.push(x);
+        let rate = (0.8 + 0.9 * x).exp();
+        let k = so_dist::DiscreteDist::sample(&so_dist::Poisson::new(rate).unwrap(), &mut rng);
+        y_pois.push(k as f64);
+    }
+    let x_mat = mat_from_row_major(&x_vals, n, 1).unwrap();
+    let mut mb = ModelBuilder::new();
+    let a = mb.normal("alpha", 0.0, 3.0).unwrap();
+    let b = mb.normal_vec("beta", 1, 0.0, 3.0).unwrap();
+    mb.observe_linear_poisson_log("y", x_mat.as_ref(), b.vars(), Some(a.var()), &y_pois)
+        .unwrap();
+    let pois_model = mb.compile().unwrap();
+
+    // Verify EvalWorkspace zero-reallocation across 200 evaluations
+    let mut ws = pois_model.new_joint_workspace();
+    let caps0 = ws.buffer_capacities();
+    let mut grad = vec![0.0_f64; 2];
+    for k in 0..200 {
+        let t = -0.5 + 0.01 * (k as f64);
+        let _ = pois_model
+            .eval_unconstrained_logp_and_grad(&[t, 0.5], &mut grad, &mut ws)
+            .unwrap();
+        assert_eq!(ws.buffer_capacities(), caps0);
+    }
+
+    let idata = sample_nuts(
+        &pois_model,
+        &NutsConfig {
+            n_chains: 2,
+            n_warmup: 200,
+            n_draws: 250,
+            seed: 556,
+            ..NutsConfig::default()
+        },
+    )
+    .unwrap();
+    let sum = summarize(&idata, 0.94).unwrap();
+    assert_eq!(sum.n_divergences, 0);
+    let lap_p = fit_laplace(
+        &pois_model,
+        &LaplaceConfig {
+            n_draws: 200,
+            seed: 558,
+            ..LaplaceConfig::default()
+        },
+    )
+    .unwrap();
+    let alpha_row = sum.get("alpha").unwrap();
+    let beta_row = sum.get("beta[0]").unwrap();
+    assert!(alpha_row.r_hat < 1.03 && beta_row.r_hat < 1.03);
+    assert_close(
+        alpha_row.mean,
+        lap_p.mode_constrained[0],
+        0.06,
+        "Poisson NUTS vs MAP alpha",
+    );
+    assert_close(
+        beta_row.mean,
+        lap_p.mode_constrained[1],
+        0.08,
+        "Poisson NUTS vs MAP beta[0]",
+    );
+    assert!(
+        (alpha_row.mean - 0.8).abs() < 3.0 * alpha_row.sd,
+        "Poisson alpha {} outside 3 SD of 0.8",
+        alpha_row.mean
+    );
+    assert!(
+        (beta_row.mean - 0.9).abs() < 3.0 * beta_row.sd,
+        "Poisson beta[0] {} outside 3 SD of 0.9",
+        beta_row.mean
+    );
+
+    // Verify pointwise log-likelihood sum matches compiled lik_graph
+    let pt = [0.7, 0.85];
+    let (_, ll_tot) = pois_model.eval_prior_and_lik(&pt).unwrap();
+    let pw = pois_model
+        .eval_pointwise_log_lik(&[vec![pt.to_vec()]])
+        .unwrap();
+    assert_close(
+        pw[0][0].iter().sum::<f64>(),
+        ll_tot,
+        1e-12,
+        "Poisson pointwise log_lik sum",
+    );
+
+    // 2. Robust Student-t likelihood + Gamma/Beta/Laplace/LogNormal/Uniform/InverseGamma priors + add_potential
+    let mut mb2 = ModelBuilder::new();
+    let loc = mb2.laplace("loc", 0.0, 2.0).unwrap();
+    let sc = mb2.inverse_gamma("scale", 3.0, 2.0).unwrap();
+    let df = mb2.log_normal("df", 1.5, 0.4).unwrap();
+    let rate = mb2.exponential("rate", 1.0).unwrap();
+    let shape = mb2.uniform("shape", 1.0, 5.0).unwrap();
+    let p_obs = mb2.beta("p", 2.0, 2.0).unwrap();
+    let _c = mb2.cauchy("c", 0.0, 2.0).unwrap();
+    mb2.observe_student_t("y_t", df, &[loc.var(); 4], sc, &[0.2, -0.3, 0.5, 4.0])
+        .unwrap();
+    mb2.observe_gamma("y_g", shape, &[rate.var(); 3], &[1.2, 2.1, 0.9])
+        .unwrap();
+    mb2.observe_beta("y_b", &[shape.var(); 3], &[rate.var(); 3], &[0.3, 0.6, 0.5])
+        .unwrap();
+    mb2.observe_bernoulli("y_bern", p_obs.var(), &[1.0, 0.0, 1.0, 1.0])
+        .unwrap();
+    let pen_sq = mb2.square(loc.var());
+    let neg_001 = mb2.constant(-0.01);
+    let pot = mb2.mul(neg_001, pen_sq);
+    mb2.add_potential("weak_reg", pot);
+    let m2 = mb2.compile().unwrap();
+
+    let pp2 = m2.sample_prior_predictive(10, 557).unwrap();
+    assert_eq!(pp2.param_draws.len(), 10);
+    assert_eq!(pp2.obs_draws[0].len(), 14);
+    let z0 = m2.sample_prior_unconstrained(&mut rng).unwrap();
+    let mut g2 = vec![0.0; m2.unconstrained_dim()];
+    let lp2 = m2.logp_and_grad(&z0, &mut g2).unwrap();
+    assert!(lp2.is_finite() && g2.iter().all(|v| v.is_finite()));
+}

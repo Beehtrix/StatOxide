@@ -16,6 +16,7 @@ members = [
     "crates/so-causal",
     "crates/so-survival",
     "crates/so-multivar",
+    "crates/so-bayes",
     "crates/statoxide",
     "crates/so-py",
 ]

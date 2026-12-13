@@ -1,0 +1,24 @@
+[package]
+name = "so-bayes"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-principles pure-Rust probabilistic programming (PPL), dynamic multinomial NUTS, HMC, slice sampling, adaptive Metropolis, ADVI, multi-path Pathfinder, Laplace approximation, adaptive-tempering SMC, and ArviZ-grade diagnostics (rank-normalized R-hat, FFT Bulk/Tail ESS, PSIS-LOO, WAIC, Bayesian stacking) for StatOxide."
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+so-autodiff.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-special.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
