@@ -118,4 +118,4 @@ jobs:
 
       - name: Run non-oracle pytest suite
         working-directory: py-statoxide
-        run: uv run --no-sync pytest tests/ -m "not oracle" -q
+        run: uv run --no-sync pytest tests/ --ignore=tests/oracles -m "not oracle" -q

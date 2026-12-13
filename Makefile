@@ -37,7 +37,7 @@ test-rust:
 	cargo test --workspace --exclude so-py
 
 test-py:
-	cd py-statoxide && uv run --no-sync pytest tests/ -m "not oracle" -q
+	cd py-statoxide && uv run --no-sync pytest tests/ --ignore=tests/oracles -m "not oracle" -q
 
 test: test-rust test-py
 
