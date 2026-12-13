@@ -1,6 +1,6 @@
 # Crate Specification: `so-linalg`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 (Stage 1A) &bull; **Status:** Active Implementation
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
 `so-linalg` is the single authoritative linear algebra kernel for StatOxide. It encapsulates all direct dependencies on `faer` so upper kernel, domain, and surface crates operate exclusively through StatOxide's numerically hardened linear algebra abstractions.
 
@@ -95,8 +95,8 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** `so-linalg` is a core kernel dependency of domain crates (`so-reg`, `so-panel`, `so-tsa`, `so-multivar`, `so-survival`, `so-bayes`). Selective re-export of matrix view types (`Mat`, `MatRef`, `Col`, `ColRef`) and `HdfeSpec` in `statoxide` is governed by the Wave 1–2 surface slices.
-- **Python Facade (`so-py`):** `so-linalg` is not exposed directly as a general-purpose Python linear algebra library (NumPy/SciPy already fill that role); instead, `so-py` constructs zero-copy `MatRef` / `ColRef` views over NumPy C-contiguous and F-contiguous buffers via `mat_ref_row_major` / `mat_ref_col_major` / `col_ref_from_slice` and passes them into domain estimators while releasing the GIL.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::linalg` behind the `linalg` Cargo feature (included in `kernel` and default `full`), with core matrix types (`Mat`, `MatRef`, `Col`, `ColRef`), decompositions (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`), `SparseCsc`, and `HdfeSpec`/`HdfeResult`/`HdfeDemeanOutput` exposed in `statoxide::prelude`.
+- **Python Facade (`so-py`):** Shipped as `statoxide.linalg` (`so.linalg`) exposing zero-copy NumPy-backed dense/sparse/HDFE routines (`col_piv_qr_ls`, `svd`, `cholesky_solve`, `lu_solve`, `sym_eig`, `solve_discrete_lyapunov`, `solve_discrete_sylvester`, `woodbury_update`, `solve_banded_spd`, `sparse_csc_solve_spd_cg`, `sparse_csc_solve_spd_cholesky`, `hdfe_demean`), while also constructing zero-copy `MatRef`/`ColRef` views across all domain estimators with the GIL released.
 
 ---
 

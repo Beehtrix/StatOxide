@@ -1,6 +1,6 @@
 # Crate Specification: `so-formula`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 (Stage 1B) &bull; **Status:** Active Implementation
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
 `so-formula` is StatOxide's first-principles model formula compiler, categorical contrast generator, regression spline basis engine, and stateful design matrix materializer. It translates compact Wilkinson–Rogers, econometric (`fixest` / `linearmodels`), and mixed-effects (`lme4`) formula strings into zero-leakage, column-aligned `so-linalg` design matrices over zero-copy `so-core::TableView` inputs.
 
@@ -101,8 +101,8 @@ let test_dm: DesignMatrix = train_dm.encoding.transform(&test_view)?;
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** Re-exported alongside domain estimators so Rust callers can invoke formula-driven estimation (e.g., `OlsSpec::from_formula("y ~ x1 + C(region)")`) and serialize fitted `FormulaEncoding` artifacts for production scoring.
-- **Python Facade (`so-py`):** Python formula entry points (`ols("y ~ x1 + ns(x2, 4)", data=df)`) pass zero-copy NumPy/Arrow column views into `so-formula` without duplicating parsing, contrast logic, or spline math in Python.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::formula` behind the `formula` Cargo feature (included in `kernel` and default `full`), with `Formula`, `DesignMatrix`, `FormulaEncoding`, `ContrastKind`, `BSplineBasis`, `NaturalSplineBasis`, and `PolyState` in `statoxide::prelude`.
+- **Python Facade (`so-py`):** Shipped as `statoxide.formula` (`so.formula`), exposing `FormulaEncoding`, `BSplineBasis`, `NaturalSplineBasis`, `PolyState`, `materialize_formula`, `fit_formula`, `bspline_basis`, `natural_spline_basis`, `poly_basis`, and `contrast_matrix`, alongside zero-copy Arrow PyCapsule formula entry points across `so.reg`, `so.panel`, and `so.survival`.
 
 ---
 

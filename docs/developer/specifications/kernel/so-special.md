@@ -1,8 +1,8 @@
 # Crate Specification: `so-special`
 
 **Tier:** `kernel` (independent root crate)  
-**Target Wave:** Wave 1 (Stage 1A — Kernel Foundation)  
-**Status:** Implemented (Rust kernel crate); downstream `so-dist` integration and live Python oracle parity scheduled in subsequent Wave 1 stages.
+**Wave:** Wave 1  
+**Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -173,8 +173,8 @@ Detailed derivations and finite-precision error analyses live in [Special Functi
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned in later Wave 1 integration behind a `special` Cargo feature (or re-exported as `statoxide::special`) once all Stage 1A–1B kernel crates land.
-- **Python surface (`so-py` / `py-statoxide/`):** `so-special` is an internal kernel dependency of `so-dist` and modeling domains; direct vectorized Python bindings (if exposed in later waves for oracle parity and user convenience) will marshal contiguous `float64` NumPy buffers zero-copy with GIL release and zero Python-side algorithm duplication.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::special` behind the `special` Cargo feature (included in `kernel` and default `full`), with key helpers re-exported in `statoxide::prelude`.
+- **Python surface (`so-py` / `py-statoxide/`):** Shipped as `statoxide.special` (`so.special`), exposing scalar and vectorized NumPy wrappers for all special functions, quadrature rules, and Bluestein FFT/autocovariance with zero-copy buffer marshaling, GIL release, and zero Python-side algorithm duplication.
 
 ---
 
@@ -191,7 +191,7 @@ Verification follows [Verification & Oracles](../../architecture/verification-an
 | `nchisq_*`, `nct_cdf`, `ncf_cdf`, `hyp1f1`, `hyp2f1` | `scipy.special`, `scipy.stats`, R `stats::pchisq`/`pt`/`pf` | $\le 10^{-12}$ across moderate/large noncentrality ($\lambda \le 10^4$) & all 4 $(x, \delta)$ quadrants |
 | `gauss_legendre`, `gauss_hermite`, `quad_adaptive`, `fft`/`rfft`/`autocovariance_fft` | `scipy.special.roots_*`, `scipy.integrate.quad`, `scipy.fft`, exact $O(n^2)$ DFT/acov | $\le 10^{-13}$ nodes/weights & Parseval/roundtrip across prime & composite lengths |
 
-Offline algebraic identity, Wronskian, inverse-roundtrip, extreme-tail, and Parseval unit tests are shipped directly in `crates/so-special/src/lib.rs`. Cross-ecosystem live Python oracle parity tests (`pytest -m oracle`) will be wired at the Wave 1 surface integration checkpoint.
+Offline algebraic identity, Wronskian, inverse-roundtrip, extreme-tail, and Parseval tests are shipped in `crates/so-special/src/lib.rs` and `crates/so-special/tests/ecosystem_special.rs`, complemented by live cross-ecosystem Python oracle suites (`py-statoxide/tests/oracles/test_wave1_kernel_oracles.py`, `test_ecosystem_wave1_kernel.py`, and `test_ecosystem_wave1_extended.py`).
 
 ---
 

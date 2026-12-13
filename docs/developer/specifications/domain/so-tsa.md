@@ -1,8 +1,8 @@
 # Crate Specification: `so-tsa`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 3A (Time Series Analysis, State-Space Kalman Engine, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM/Johansen, Markov Regime-Switching, Financial Volatility / GARCH / DCC, and Dependent Time-Series Bootstrap / SPA / MCS)
-> **Status:** Implemented (Wave 3A)
+> **Wave:** Wave 3 (Time Series Analysis, State-Space Kalman Engine, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM/Johansen, Markov Regime-Switching, Financial Volatility / GARCH / DCC, and Dependent Time-Series Bootstrap / SPA / MCS)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -66,8 +66,8 @@
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Re-exports `so_tsa` under the `tsa` (and default) feature flag in Wave 3 surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned thin zero-copy NumPy/Arrow wrappers releasing the GIL around `so-tsa` Rust compute, exposing typed results matching `statsmodels.tsa` and `arch` ergonomics.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::tsa` behind the `tsa` Cargo feature (included in `domain` and default `full`), with primary tests, filters, state-space, ARIMA/ETS, VAR/VECM, GARCH, and bootstrap symbols in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.tsa` (`so.tsa`), providing thin zero-copy NumPy wrappers releasing the GIL around `so-tsa` compute across autocorrelation/unit-root/cointegration/DOLS/FMOLS/CCR/BDS tests, STL/MSTL/HP/BK/CF/Hamilton/Welch PSD, Kalman filter/smoother/simulation smoother/UCM/DFM, ARIMA/Auto-ARIMA/ETS/Theta, VAR/SVAR/Johansen/VECM/Local Projections, Markov Switching, GARCH/DCC-GARCH/realized volatility, and Block/Stationary Bootstraps/SPA/MCS.
 
 ---
 

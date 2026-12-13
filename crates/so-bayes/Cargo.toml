@@ -2,10 +2,15 @@
 name = "so-bayes"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles pure-Rust probabilistic programming (PPL), dynamic multinomial NUTS, HMC, slice sampling, adaptive Metropolis, ADVI, multi-path Pathfinder, Laplace approximation, adaptive-tempering SMC, and ArviZ-grade diagnostics (rank-normalized R-hat, FFT Bulk/Tail ESS, PSIS-LOO, WAIC, Bayesian stacking) for StatOxide."
+documentation = "https://docs.rs/so-bayes"
+readme = "README.md"
+description = "Pure-Rust probabilistic programming for StatOxide: dynamic NUTS, HMC, slice, Metropolis, ADVI, Pathfinder, Laplace, adaptive-tempering SMC, and ArviZ diagnostics (R-hat, ESS, PSIS-LOO, WAIC)."
+categories = ["science", "mathematics", "simulation"]
+keywords = ["bayesian", "mcmc", "nuts", "vi", "ppl"]
 
 [dependencies]
 rayon.workspace = true

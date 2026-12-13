@@ -1492,6 +1492,7 @@ impl PyCausalGraph {
         Ok(())
     }
 
+    /// Ordered list of all node names in the causal graph.
     #[getter]
     fn nodes(&self) -> Vec<String> {
         self.inner.nodes()
@@ -3271,46 +3272,55 @@ impl PyLinearDml {
         Ok(out)
     }
 
+    /// Estimated CATE heterogeneity coefficients (excluding intercept).
     #[getter]
     fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.coef)
     }
 
+    /// Heteroskedasticity-robust standard errors of `coef`.
     #[getter]
     fn se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.std_errors)
     }
 
+    /// Alias for `se`: heteroskedasticity-robust standard errors of `coef`.
     #[getter]
     fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.std_errors)
     }
 
+    /// Two-sided Wald p-values for `coef`.
     #[getter]
     fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.p_values)
     }
 
+    /// Estimated baseline CATE intercept term.
     #[getter]
     fn intercept(&self) -> f64 {
         self.inner.intercept
     }
 
+    /// Average Treatment Effect (ATE) over the training sample.
     #[getter]
     fn ate(&self) -> f64 {
         self.inner.ate()
     }
 
+    /// Number of training observations.
     #[getter]
     fn n_obs(&self) -> usize {
         self.inner.n_obs
     }
 
+    /// Cross-fitted outcome residuals `Y - E[Y | X, W]`.
     #[getter]
     fn y_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.y_tilde)
     }
 
+    /// Cross-fitted treatment residuals `T - E[T | X, W]`.
     #[getter]
     fn t_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.t_tilde)
@@ -3458,41 +3468,49 @@ impl PySparseLinearDml {
         Ok(out)
     }
 
+    /// Debiased high-dimensional CATE heterogeneity coefficients.
     #[getter]
     fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.coef)
     }
 
+    /// Initial Lasso-penalized heterogeneity coefficients prior to debiasing.
     #[getter]
     fn lasso_coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.lasso_coef)
     }
 
+    /// Asymptotic standard errors of debiased `coef`.
     #[getter]
     fn se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.std_errors)
     }
 
+    /// Alias for `se`: asymptotic standard errors of debiased `coef`.
     #[getter]
     fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.std_errors)
     }
 
+    /// Two-sided Wald p-values for debiased `coef`.
     #[getter]
     fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, &self.inner.p_values)
     }
 
+    /// Estimated baseline CATE intercept term.
     #[getter]
     fn intercept(&self) -> f64 {
         self.inner.intercept
     }
 
+    /// Average Treatment Effect (ATE) over the training sample.
     #[getter]
     fn ate(&self) -> f64 {
         self.inner.ate()
     }
 
+    /// Number of training observations.
     #[getter]
     fn n_obs(&self) -> usize {
         self.inner.n_obs
@@ -3616,26 +3634,31 @@ impl PyNonParamDml {
         Ok(vec_f64_to_pyarray1(py, eff))
     }
 
+    /// Average Treatment Effect (ATE) over the training sample.
     #[getter]
     fn ate(&self) -> f64 {
         self.inner.ate()
     }
 
+    /// Total number of training observations.
     #[getter]
     fn n_obs(&self) -> usize {
         self.inner.n_obs()
     }
 
+    /// Number of observations retained after treatment-residual trimming.
     #[getter]
     fn n_used(&self) -> usize {
         self.inner.n_used()
     }
 
+    /// Cross-fitted outcome residuals `Y - E[Y | X, W]`.
     #[getter]
     fn y_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.y_tilde())
     }
 
+    /// Cross-fitted treatment residuals `T - E[T | X, W]`.
     #[getter]
     fn t_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.t_tilde())
@@ -3761,21 +3784,25 @@ impl PyCausalForestDml {
         grf_prediction_to_dict(py, pred)
     }
 
+    /// Average Treatment Effect (ATE) over the training sample.
     #[getter]
     fn ate(&self) -> f64 {
         self.inner.ate()
     }
 
+    /// Depth-weighted GRF split variable importances for each heterogeneity feature.
     #[getter]
     fn variable_importances<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.variable_importances())
     }
 
+    /// Cross-fitted outcome residuals `Y - E[Y | X, W]`.
     #[getter]
     fn y_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.y_tilde())
     }
 
+    /// Cross-fitted treatment residuals `T - E[T | X, W]`.
     #[getter]
     fn t_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.t_tilde())
@@ -3916,21 +3943,25 @@ impl PyDrLearner {
         cate_prediction_to_dict(py, pred)
     }
 
+    /// Doubly-robust Average Treatment Effect (ATE) estimate.
     #[getter]
     fn ate(&self) -> f64 {
         self.inner.ate()
     }
 
+    /// Influence-function standard error of `ate`.
     #[getter]
     fn ate_se(&self) -> f64 {
         self.inner.ate_se()
     }
 
+    /// Per-observation doubly-robust (AIPW) pseudo-outcomes.
     #[getter]
     fn dr_scores<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.dr_scores())
     }
 
+    /// Cross-fitted propensity scores `P(T = 1 | X, W)`.
     #[getter]
     fn propensity_scores<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.propensity_scores())
@@ -4111,6 +4142,7 @@ impl PyCateModel {
         Ok(vec_f64_to_pyarray1(py, eff))
     }
 
+    /// Average Treatment Effect (ATE) over the training sample.
     #[getter]
     fn ate(&self) -> f64 {
         match &self.inner {
@@ -4121,6 +4153,7 @@ impl PyCateModel {
         }
     }
 
+    /// Meta-learner family identifier (`"s_learner"`, `"t_learner"`, `"x_learner"`, or `"r_learner"`).
     #[getter]
     fn kind(&self) -> &'static str {
         match &self.inner {
@@ -4462,26 +4495,31 @@ impl PyPolicyTree {
         policy_eval_to_dict(py, eval)
     }
 
+    /// Mean in-sample policy welfare achieved by the learned tree.
     #[getter]
     fn in_sample_value(&self) -> f64 {
         self.inner.in_sample_value()
     }
 
+    /// Baseline mean welfare under an always-treat policy.
     #[getter]
     fn always_treat_value(&self) -> f64 {
         self.inner.always_treat_value()
     }
 
+    /// Realized depth of the fitted policy tree.
     #[getter]
     fn depth(&self) -> usize {
         self.inner.depth()
     }
 
+    /// Configured maximum tree depth.
     #[getter]
     fn max_depth(&self) -> usize {
         self.inner.max_depth()
     }
 
+    /// Configured minimum observations per leaf.
     #[getter]
     fn min_leaf_size(&self) -> usize {
         self.inner.min_leaf_size()

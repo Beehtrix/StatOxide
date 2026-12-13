@@ -87,7 +87,7 @@ pub trait ContinuousDist {
         self.ppf(1.0 - q)
     }
 
-    /// Analytical expectation $E[X]$, or `None` if undefined or infinite.
+    /// Analytical expectation $E\[X\]$, or `None` if undefined or infinite.
     #[must_use]
     fn mean(&self) -> Option<f64>;
 
@@ -155,7 +155,7 @@ pub trait DiscreteDist {
     #[must_use]
     fn ppf(&self, p: f64) -> i64;
 
-    /// Analytical expectation $E[X]$, or `None` if undefined or infinite.
+    /// Analytical expectation $E\[X\]$, or `None` if undefined or infinite.
     #[must_use]
     fn mean(&self) -> Option<f64>;
 
@@ -216,7 +216,7 @@ pub trait MultivariateDist {
         }
     }
 
-    /// Analytical expectation vector $E[X] \in \mathbb{R}^d$.
+    /// Analytical expectation vector $E\[X\] \in \mathbb{R}^d$.
     #[must_use]
     fn mean(&self) -> Vec<f64>;
 

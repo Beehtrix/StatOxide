@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  <em>MIT OR Apache-2.0 &bull; <code>0.3.0-alpha.1</code> &bull; 18 Crates &bull; 14 Python Submodules &bull; 597 Live Oracles (0 xfail) &bull; 277 Rust Tests</em>
+  <em>MIT OR Apache-2.0 &bull; <code>0.4.0</code> &bull; 18 Crates &bull; 14 Python Submodules &bull; 597 Live Oracles (0 xfail) &bull; 277 Rust Tests</em>
 </p>
 
 ---
 
 > [!NOTE]
-> **`0.3.0-alpha.1` Ships the Complete Clean-Slate Reboot (Waves 0–5) & Mature-Ecosystem Absorption:** All **18 crates** across the 3-tier acyclic workspace (`kernel` &rarr; `domain` &rarr; `surface`) are implemented, wired into the pure-Rust **`statoxide`** umbrella crate (**753** curated `prelude` symbols across granular Cargo feature gates) and the thin **`so-py`** `abi3-py311` Python facade (**535** unique exported symbols across **14** submodules + `statoxide.bayes_dsl.Model` + zero-copy NumPy & Arrow PyCapsule ingestion), and verified against **597 live external oracle tests (0 failed, 0 xfailed, 0 skipped)**, **277 Rust tests** (221 unit + 56 offline integration tests across 15 `ecosystem_*.rs` suites including NIST StRD), and **26 Python unit/integration tests**. Legacy `v0.2` is archived on git tag `archive/v0.2-final`.
+> **`0.4.0` Ships the Complete Clean-Slate Reboot (Waves 0–5) with Full Cross-Ecosystem Oracle Parity:** All **18 crates** across the 3-tier acyclic workspace (`kernel` &rarr; `domain` &rarr; `surface`; 17 published on crates.io + the `so-py` Python extension) are implemented, wired into the pure-Rust **`statoxide`** umbrella crate (**753** curated `prelude` symbols across granular Cargo feature gates) and the thin **`so-py`** `abi3-py311` Python facade (**535** unique exported symbols across **14** submodules + `statoxide.bayes_dsl.Model` / `so.bayes_dsl` + zero-copy NumPy & Arrow PyCapsule ingestion), and verified across **900/900** tests: **597 live external oracle tests (0 failed, 0 xfailed, 0 skipped)** across 13 suites, **277 Rust tests** (221 unit + 56 offline integration tests across 15 `ecosystem_*.rs` suites including NIST StRD), and **26 Python unit/integration tests**. `0.4.0` supersedes pre-reboot `0.3.0` (`archive/v0.3.0-legacy` / `archive/v0.3-pre-reboot`) and legacy `v0.2` (`archive/v0.2-final`).
 
 ---
 
@@ -56,40 +56,40 @@ See [Architecture Overview](docs/developer/architecture/overview.md) for the com
 
 ---
 
-## Capability Matrix (All 18 Crates — Shipped in `0.3.0-alpha.1`)
+## Capability Matrix (All 18 Crates — Shipped in `0.4.0`)
 
 ### Tier 1 — Kernel (`kernel`, 7 Crates)
 
 | Crate | Scope | Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `so-core` | Typed `SoError`/`SoResult`, `MissingPolicy`, stream-splittable `SoRng` (`ChaCha8Rng`), zero-copy `ColumnView`/`TableView` & `Weights`, unified inference contracts (`ConfInt`, `HypothesisTest`, `VcovKind`, `FitDiagnostics`, `SummaryTable`) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-special` | Pure-Rust `libm`-isolated special functions (gamma/beta/polygamma, incomplete gamma/beta & inverses, `erf`/`erfcx`/normal tails/Wichura AS 241/`ndtri_exp`/Owen's $T$, Bessel, Lambert $W$ & Wright $\omega$, $E_1$/$\operatorname{Ei}$/$\zeta$/Hurwitz $\zeta$/Spence, `xlogy`/`xlog1py`/`log1mexp`/`boxcox`, noncentral $\chi^2/t/F$, $_1F_1$/$_2F_1$, Gauss–Kronrod quadrature, Bluestein FFT) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-linalg` | Single authoritative `faer` dense & sparse core (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`, Kronecker/Khatri–Rao, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, multi-way weighted HDFE with singleton pruning & CG acceleration) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-autodiff` | Forward-mode `Dual` & second-order `HyperDual`, static compiled reverse-mode `CompiledGraph` with zero-alloc workspace, fused $N$-obs likelihood nodes, reverse Cholesky pullback, exact Forward-over-Reverse HVP, extensible `AdBackend` trait | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-optim` | Brent/Golden 1D solvers, Strong Wolfe/Armijo line search, Nelder–Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Steihaug–Toint Trust-Region Newton-CG, QR-augmented Levenberg–Marquardt, QR-IRLS, Strong-Rules ElasticNet CD, FISTA, Mehrotra IPM LP/Quantile LP/Convex QP | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-dist` | 33 continuous, 14 discrete & 8 multivariate/matrix distributions (Hansen Skew-$t$, GED, survival, continuous-limit GEV/GPD, CMP, Wishart/InverseWishart, LKJ Cholesky), exact samplers, unconstrained `Bijector` Jacobians & `so-autodiff` log-density lowering | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-formula` | Zero-dependency Wilkinson–Rogers + `fixest` HDFE/IV + `lme4` random-effects formula compiler, R-matching contrasts (`Treatment`/`Sum`/`Helmert`/`Poly`), clamped B-splines & QR-projected natural cubic splines, zero-leakage stateful `FormulaEncoding` | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-core` | Typed `SoError`/`SoResult`, `MissingPolicy`, stream-splittable `SoRng` (`ChaCha8Rng`), zero-copy `ColumnView`/`TableView` & `Weights`, unified inference contracts (`ConfInt`, `HypothesisTest`, `VcovKind`, `FitDiagnostics`, `SummaryTable`) | W1 | **Shipped (`0.4.0`)** |
+| `so-special` | Pure-Rust `libm`-isolated special functions (gamma/beta/polygamma, incomplete gamma/beta & inverses, `erf`/`erfcx`/normal tails/Wichura AS 241/`ndtri_exp`/Owen's $T$, Bessel, Lambert $W$ & Wright $\omega$, $E_1$/$\operatorname{Ei}$/$\zeta$/Hurwitz $\zeta$/Spence, `xlogy`/`xlog1py`/`log1mexp`/`boxcox`, noncentral $\chi^2/t/F$, $_1F_1$/$_2F_1$, Gauss–Kronrod quadrature, Bluestein FFT) | W1 | **Shipped (`0.4.0`)** |
+| `so-linalg` | Single authoritative `faer` dense & sparse core (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`, Kronecker/Khatri–Rao, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, multi-way weighted HDFE with singleton pruning & CG acceleration) | W1 | **Shipped (`0.4.0`)** |
+| `so-autodiff` | Forward-mode `Dual` & second-order `HyperDual`, static compiled reverse-mode `CompiledGraph` with zero-alloc workspace, fused $N$-obs likelihood nodes, reverse Cholesky pullback, exact Forward-over-Reverse HVP, extensible `ComputeBackend` trait | W1 | **Shipped (`0.4.0`)** |
+| `so-optim` | Brent/Golden 1D solvers, Strong Wolfe/Armijo line search, Nelder–Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Steihaug–Toint Trust-Region Newton-CG, QR-augmented Levenberg–Marquardt, QR-IRLS, Strong-Rules ElasticNet CD, FISTA, Mehrotra IPM LP/Quantile LP/Convex QP | W1 | **Shipped (`0.4.0`)** |
+| `so-dist` | 55 distributions — 33 continuous, 14 discrete & 8 multivariate/matrix (Hansen Skew-$t$, GED, survival, continuous-limit GEV/GPD, CMP, Wishart/InverseWishart, LKJ Cholesky), exact samplers, 9 unconstrained `Bijector` Jacobians & `so-autodiff` log-density lowering | W1 | **Shipped (`0.4.0`)** |
+| `so-formula` | Zero-dependency Wilkinson–Rogers + `fixest` HDFE/IV + `lme4` random-effects formula compiler, R-matching contrasts (`Treatment`/`Sum`/`Helmert`/`Poly`), clamped B-splines & QR-projected natural cubic splines, zero-leakage stateful `FormulaEncoding` | W1 | **Shipped (`0.4.0`)** |
 
 ### Tier 2 — Modeling Domains (`domain`, 9 Crates)
 
 | Crate | Scope | Mature Ecosystem Equivalents | Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
-| `so-stats` | Descriptive/robust stats (`R1`–`R9` quantiles, $S_n$/$Q_n$, Huber), Box–Cox & Yeo–Johnson, Shannon & differential entropy, Pearson/Spearman/Knight Kendall $\tau$/Somers' $D$/Chatterjee $\xi$/dCor/HSIC, parametric/normality/GoF/ANOVA & Tukey/Games–Howell/Dunnett (multi-dist AD, $k$-sample AD, Lilliefors, Epps–Singleton, BWS), exact nonparametric/scale/contingency/proportion/TOST tests, Cohen & Fleiss $\kappa$, fixed/random-effects meta-analysis (DL/PM/REML), 9 multiple-testing + Romano–Wolf, FFT-KDE (Sheather–Jones), deterministic BCa bootstrap/permutation, A/B experimentation (CUPED/Lin CUPAC/ratio Delta/mSPRT/Lan–DeMets), Conformal Prediction (Split/CQR/Jackknife+/APS) | `SciPy.stats`, `statsmodels`, R `stats`, NIST StRD | W2 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-reg` | `ColPivQR` OLS/WLS/GLS/GLSAR/RLS/Rolling/Recursive LS (confidence/prediction intervals, nested `anova_lm`, `dfbetas`/`covratio`/studentized residuals), unified HC0–HC4/HAC/CGM multi-way cluster/CR2/Wild Cluster Bootstrap SEs, diagnostics, GLM (9 families, AME/MEM), GEE (QIC) & Ferrari–Cribari-Neto Beta Regression, Discrete/Count/Tobit/Heckman MLE, RLM/MM & IPM QuantReg, `lme4`-profiled MixedLM & AGQ GLMM, Ridge GCV/ElasticNet CV/Debiased Lasso, LOWESS/KernelReg/Reinsch $O(n)$ Splines/P-Spline GAM | `statsmodels`, `sandwich`, `lme4`, `glmnet`, R `MASS`/`mgcv`, NIST StRD | W2 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-panel` | Multi-way weighted HDFE Panel OLS/WLS (`fixest` formulas & nested-FE cluster DOF), Random Effects (Swamy–Arora/Wallace–Hussain/Nerlove), FD/Between/Pooled OLS, Hausman & Pesaran CD, Dynamic Panel GMM (Arellano–Bond/Blundell–Bond + Windmeijer SEs), IV (2SLS/LIML/Fuller/GMM/CUE + CD/KP $rk$/1D AR CI + GMM endogeneity/orthogonality $C$-statistics), SUR/3SLS, Fama–MacBeth (HAC/Shanken/GRS), Staggered DiD (CS/SA/BJS + HonestDiD LP), SCM/SDID/Ridge-ASCM, Sharp/Fuzzy CCT RDD & CJM density test | `linearmodels`, `fixest`, R `did`/`rdrobust`/`plm` | W3 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-tsa` | FFT ACF/CCF & Levinson–Durbin PACF, Yule–Walker/Burg, BDS nonlinearity, ADF (MacKinnon response surfaces)/KPSS/PP/DF-GLS/Zivot–Andrews/VR/Engle–Granger/Phillips–Ouliaris & DOLS/FMOLS/CCR cointegrating regressions + Andrews HAC bandwidth, Classical/STL/MSTL, $O(n)$ HP/BK/CF/Hamilton & Welch PSD, Durbin–Koopman Kalman filter/smoother/simulation smoother (`NaN`-native), UC/EM DFM, Harvey–Gardner ARIMA/SARIMAX, Auto-ARIMA/ETS/Theta, VAR/SVAR (Blanchard–Quah)/Johansen VECM/Local Projections, Hamilton–Kim Markov Switching, GARCH family (QML SEs)/DCC-GARCH/RV/BV/BNS/RK, Block/Stationary Bootstraps, Hansen SPA & MCS | `statsmodels.tsa`, `arch`, `scipy.signal`, R `forecast`/`vars`/`rugarch` | W3 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-learners` | 100% pure-Rust zero-FFI `Predictor`/`ProbPredictor`/`RegressorFactory`/`ClassifierFactory` traits & `LearnerSpec`; weighted SVD Ridge, ElasticNet CV, Penalized Logit, adaptive Spline GAM; cache-friendly flat CART; Breiman & Athey–Imbens Honest RF with sparse kernel weights; Generalized Random Forests (`GrfRegressionForest`, `GrfQuantileForest`, `GrfCausalForest`, `GrfIvForest` + BLB SEs); 256-bin Histogram GBDT (`HistGbdtRegressor`/`Classifier`, monotone constraints, early stopping) | `LightGBM`, R `grf`, `scikit-learn`, `glmnet` | W4 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-causal` | Structural Causal Models (`CausalGraph` ADMG, DOT parser, $O(\|V\|+\|E\|)$ Bayes-Ball $m$-separation, complete 7-line Shpitser–Pearl `ID` + Hedge certificates), 5 Rayon-parallel refuters, E-Value, Cinelli–Hazlett & Chernozhukov et al. DML sensitivity bounds; Matching/IPW/AIPW/TMLE & Crump overlap; full DoubleML (PLR/PLIV/IRM/IIVM/DiD/DiD-CS/SSM/APO + Multiplier Bootstrap); EconML CATE (`LinearDml`, `SparseLinearDml`, `NonParamDml`, `CausalForestDml`, `DrLearner`, `RLearner`, S/T/X-Learners); BLP/GATES/Qini/AUTOC & exact depth-2 `PolicyTree` | `DoWhy`, `DoubleML`, `EconML`, R `grf`/`sensemakr`/`policytree` | W4 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-survival` | Log-space Kaplan–Meier (Greenwood SE, log-log CI, Brookmeyer–Crowley median CI, exact RMST variance), Nelson–Aalen, Fleming–Harrington, stratified $K$-sample weighted Log-Rank ($G^{\rho,\gamma}$) & Log-Rank Trend test; Cox PH (Breslow, cancellation-free Efron, log-space mixture-DP Exact ties, strata, proximal-Newton L1/L2, Lin–Wei cluster SEs, Grambsch–Therneau `cox_zph_test`) & Andersen–Gill `CoxTimeVarying`; right/left/interval-censored AFT (6 families incl. Prentice Generalized Gamma) & Royston–Parmar splines; Aalen–Johansen CIF & Fine–Gray competing risks; $O(n\log n)$ Fenwick Harrell C-index, Uno C-index, IPCW Brier/IBS & time-dependent AUC | `lifelines`, R `survival`/`flexsurv`/`cmprsk` | W5 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-multivar` | Exact SVD PCA, Halko–Martinsson–Tropp Randomized PCA, Probabilistic PCA, Sparse PCA, FastICA (Parallel/Deflation), NIPALS PLS Regression (PLS1/PLS2), Jöreskog ML/MinRes EFA (Varimax/Quartimax/Promax/Oblimin), regularized CCA (Wilks' $\Lambda$ Rao $F$); `lavaan`-syntax SEM with RAM analytic gradients/Jacobians (ML/GLS/ULS/DWLS), Satorra–Bentler scaled $\chi^2$/robust SEs & Modification Indices; Hotelling $T^2$, Cholesky-whitened MANOVA, Box's $M$, Mardia & Henze–Zirkler tests, LDA/QDA, parallel GMM-EM (BIC/ICL), Ledoit–Wolf/OAS shrinkage & Graphical Lasso; Elliptical/Archimedean/Dißmann Vine Copulas; EVT (GEV/GPD/return levels/MRL/Hill/Pickands) | `lavaan`, `scikit-learn`, `scipy`, R `MASS`/`VineCopula` | W5 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-bayes` | Pure-Rust PPL `ModelBuilder` &rarr; 3-tape `CompiledBayesModel` (joint/prior/likelihood) with automatic `Bijector` Jacobians & fused likelihood nodes; zero-alloc non-recursive Rayon-parallel dynamic multinomial NUTS (Betancourt U-turn + Stan windowed Welford mass matrix), static HMC, Slice, adaptive MH & adaptive-tempering SMC ($\ln Z$); Mean-Field & Full-Rank ADVI, multi-path Pathfinder (PSIS), HVP-exact Laplace; `ArviZ`-grade diagnostics (rank-$\hat{R}$, Bulk/Tail ESS, MCSE, HDI/ETI, BFMI, Zhang–Stephens PSIS-LOO, WAIC, Stacking, Bayes Factors, PPC) | `PyMC`, `ArviZ`, Stan | W5 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-stats` | Descriptive/robust stats (`R1`–`R9` quantiles, $S_n$/$Q_n$, Huber), Box–Cox & Yeo–Johnson, Shannon & differential entropy, Pearson/Spearman/Knight Kendall $\tau$/Somers' $D$/Chatterjee $\xi$/dCor/HSIC, parametric/normality/GoF/ANOVA & Tukey/Games–Howell/Dunnett (multi-dist AD, $k$-sample AD, Lilliefors, Epps–Singleton, BWS), exact nonparametric/scale/contingency/proportion/TOST tests, Cohen & Fleiss $\kappa$, fixed/random-effects meta-analysis (DL/PM/REML), 9 multiple-testing + Romano–Wolf, FFT-KDE (Sheather–Jones), deterministic BCa bootstrap/permutation, A/B experimentation (CUPED/Lin CUPAC/ratio Delta/mSPRT/Lan–DeMets), Conformal Prediction (Split/CQR/Jackknife+/APS) | `SciPy.stats`, `statsmodels`, R `stats`, NIST StRD | W2 | **Shipped (`0.4.0`)** |
+| `so-reg` | `ColPivQR` OLS/WLS/GLS/GLSAR/RLS/Rolling/Recursive LS (confidence/prediction intervals, nested `anova_lm`, `dfbetas`/`covratio`/studentized residuals), unified HC0–HC4/HAC/CGM multi-way cluster/CR2/Wild Cluster Bootstrap SEs, diagnostics, GLM (9 families, AME/MEM), GEE (QIC) & Ferrari–Cribari-Neto Beta Regression, Discrete/Count/Tobit/Heckman MLE, RLM/MM & IPM QuantReg, `lme4`-profiled MixedLM & AGQ GLMM, Ridge GCV/ElasticNet CV/Debiased Lasso, LOWESS/KernelReg/Reinsch $O(n)$ Splines/P-Spline GAM | `statsmodels`, `sandwich`, `lme4`, `glmnet`, R `MASS`/`mgcv`, NIST StRD | W2 | **Shipped (`0.4.0`)** |
+| `so-panel` | Multi-way weighted HDFE Panel OLS/WLS (`fixest` formulas & nested-FE cluster DOF), Random Effects (Swamy–Arora/Wallace–Hussain/Nerlove), FD/Between/Pooled OLS, Hausman & Pesaran CD, Dynamic Panel GMM (Arellano–Bond/Blundell–Bond + Windmeijer SEs), IV (2SLS/LIML/Fuller/GMM/CUE/JIVE/UJIVE + CD/KP $rk$/1D AR CI + GMM endogeneity/orthogonality $C$-statistics), SUR/3SLS, Fama–MacBeth (HAC/Shanken/GRS), Staggered DiD (CS/SA/BJS + HonestDiD LP), SCM/SDID/Ridge-ASCM, Sharp/Fuzzy CCT RDD & CJM density test | `linearmodels`, `fixest`, R `did`/`rdrobust`/`plm` | W3 | **Shipped (`0.4.0`)** |
+| `so-tsa` | FFT ACF/CCF & Levinson–Durbin PACF, Yule–Walker/Burg, BDS nonlinearity, ADF (MacKinnon response surfaces)/KPSS/PP/DF-GLS/Zivot–Andrews/VR/Engle–Granger/Phillips–Ouliaris & DOLS/FMOLS/CCR cointegrating regressions + Andrews HAC bandwidth, Classical/STL/MSTL, $O(n)$ HP/BK/CF/Hamilton & Welch PSD, Durbin–Koopman Kalman filter/smoother/simulation smoother (`NaN`-native), UC/EM DFM, Harvey–Gardner ARIMA/SARIMAX, Auto-ARIMA/ETS/Theta, VAR/SVAR (Blanchard–Quah)/Johansen VECM/Local Projections, Hamilton–Kim Markov Switching, GARCH family (QML SEs)/DCC-GARCH/RV/BV/BNS/RK, Block/Stationary Bootstraps, Hansen SPA & MCS | `statsmodels.tsa`, `arch`, `scipy.signal`, R `forecast`/`vars`/`rugarch` | W3 | **Shipped (`0.4.0`)** |
+| `so-learners` | 100% pure-Rust zero-FFI `Predictor`/`ProbPredictor`/`RegressorFactory`/`ClassifierFactory` traits & `LearnerSpec`; weighted SVD Ridge, ElasticNet CV, Penalized Logit, adaptive Spline GAM; cache-friendly flat CART; Breiman & Athey–Imbens Honest RF with sparse kernel weights; Generalized Random Forests (`GrfRegressionForest`, `GrfQuantileForest`, `GrfCausalForest`, `GrfIvForest` + BLB SEs); 256-bin Histogram GBDT (`HistGbdtRegressor`/`Classifier`, monotone constraints, early stopping) | `LightGBM`, R `grf`, `scikit-learn`, `glmnet` | W4 | **Shipped (`0.4.0`)** |
+| `so-causal` | Structural Causal Models (`CausalGraph` ADMG, DOT parser, $O(\|V\|+\|E\|)$ Bayes-Ball $m$-separation, complete 7-line Shpitser–Pearl `ID` + Hedge certificates), 5 Rayon-parallel refuters, E-Value, Cinelli–Hazlett & Chernozhukov et al. DML sensitivity bounds; Matching/IPW/AIPW/TMLE & Crump overlap; full DoubleML (PLR/PLIV/IRM/IIVM/DiD/DiD-CS/SSM/APO + Multiplier Bootstrap); EconML CATE (`LinearDml`, `SparseLinearDml`, `NonParamDml`, `CausalForestDml`, `DrLearner`, `RLearner`, S/T/X-Learners); BLP/GATES/Qini/AUTOC & exact depth-2 `PolicyTree` | `DoWhy`, `DoubleML`, `EconML`, R `grf`/`sensemakr`/`policytree` | W4 | **Shipped (`0.4.0`)** |
+| `so-survival` | Log-space Kaplan–Meier (Greenwood SE, log-log CI, Brookmeyer–Crowley median CI, exact RMST variance), Nelson–Aalen, Fleming–Harrington, stratified $K$-sample weighted Log-Rank ($G^{\rho,\gamma}$) & Log-Rank Trend test; Cox PH (Breslow, cancellation-free Efron, log-space mixture-DP Exact ties, strata, proximal-Newton L1/L2, Lin–Wei cluster SEs, Grambsch–Therneau `cox_zph_test`) & Andersen–Gill `CoxTimeVarying`; right/left/interval-censored AFT (6 families incl. Prentice Generalized Gamma) & Royston–Parmar splines; Aalen–Johansen CIF & Fine–Gray competing risks; $O(n\log n)$ Fenwick Harrell C-index, Uno C-index, IPCW Brier/IBS & time-dependent AUC | `lifelines`, R `survival`/`flexsurv`/`cmprsk` | W5 | **Shipped (`0.4.0`)** |
+| `so-multivar` | Exact SVD PCA, Halko–Martinsson–Tropp Randomized PCA, Probabilistic PCA, Sparse PCA, FastICA (Parallel/Deflation), NIPALS PLS Regression (PLS1/PLS2), Jöreskog ML/MinRes EFA (Varimax/Quartimax/Promax/Oblimin), regularized CCA (Wilks' $\Lambda$ Rao $F$); `lavaan`-syntax SEM with RAM analytic gradients/Jacobians (ML/GLS/ULS/DWLS), Satorra–Bentler scaled $\chi^2$/robust SEs & Modification Indices; Hotelling $T^2$, Cholesky-whitened MANOVA, Box's $M$, Mardia & Henze–Zirkler tests, LDA/QDA, parallel GMM-EM (BIC/ICL), Ledoit–Wolf/OAS shrinkage & Graphical Lasso; Elliptical/Archimedean/Dißmann Vine Copulas; EVT (GEV/GPD/return levels/MRL/Hill/Pickands) | `lavaan`, `scikit-learn`, `scipy`, R `MASS`/`VineCopula` | W5 | **Shipped (`0.4.0`)** |
+| `so-bayes` | Pure-Rust PPL `ModelBuilder` &rarr; 3-tape `CompiledBayesModel` (joint/prior/likelihood) with automatic `Bijector` Jacobians & fused likelihood nodes; zero-alloc non-recursive Rayon-parallel dynamic multinomial NUTS (Betancourt U-turn + Stan windowed Welford mass matrix), static HMC, Slice, adaptive MH & adaptive-tempering SMC ($\ln Z$); Mean-Field & Full-Rank ADVI, multi-path Pathfinder (PSIS), HVP-exact Laplace; `ArviZ`-grade diagnostics (rank-$\hat{R}$, Bulk/Tail ESS, MCSE, HDI/ETI, BFMI, Zhang–Stephens PSIS-LOO, WAIC, Stacking, Bayes Factors, PPC) | `PyMC`, `ArviZ`, Stan | W5 | **Shipped (`0.4.0`)** |
 
 ### Tier 3 — Surfaces (`surface`, 2 Crates)
 
 | Crate | Scope | Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo features (`full`, `kernel`, `domain`, and 15 per-crate flags) exposing all 16 kernel & domain crates and **753** curated `prelude` symbols | W1–W5 | **Shipped (`0.3.0-alpha.1`)** |
-| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing **535** unique symbols across **14** Python submodules (`special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes`) + `statoxide.bayes_dsl.Model`, zero-copy NumPy & Arrow PyCapsule interop, Python `NuisanceLearner` callback bridge, and AST-verified `.pyi` stubs (`py.typed`) | W1–W5 | **Shipped (`0.3.0-alpha.1`)** |
+| `statoxide` | Pure-Rust first-class umbrella crate with granular Cargo features (`full`, `kernel`, `domain`, and 15 per-crate flags) exposing all 16 kernel & domain crates and **753** curated `prelude` symbols | W1–W5 | **Shipped (`0.4.0`)** |
+| `so-py` (`crates/so-py/`, `py-statoxide/`) | Independent ultra-thin PyO3 `abi3-py311` facade exposing **535** unique symbols across **14** Python submodules (`special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes`) + `statoxide.bayes_dsl.Model` (`so.bayes_dsl`), zero-copy NumPy & Arrow PyCapsule interop, Python `NuisanceLearner` callback bridge, and AST-verified `.pyi` stubs (`py.typed`) | W1–W5 | **Shipped (`0.4.0`)** |
 
 ---
 
@@ -122,7 +122,11 @@ Headline verified `--release` speedups measured under a fair 4-thread budget (`R
 
 ### 1. Pure-Rust Quickstart (`statoxide`)
 
-Enable all crates by default (`statoxide = "0.3.0-alpha.1"`), or pick granular Cargo features (`default-features = false, features = ["reg", "causal", "bayes"]`):
+Install from crates.io (`cargo add statoxide`), or pick granular Cargo features in `Cargo.toml` (`statoxide = { version = "0.4.0", default-features = false, features = ["reg", "causal", "bayes"] }`):
+
+```bash
+cargo add statoxide
+```
 
 ```rust
 use statoxide::prelude::*;
@@ -179,6 +183,12 @@ fn main() -> SoResult<()> {
 
 ### 2. Python Quickstart (`statoxide` + Arrow PyCapsule + `bayes_dsl`)
 
+Install the pre-built `abi3-py311` wheel from PyPI (compatible with Python 3.11+ with zero mandatory runtime dependencies):
+
+```bash
+pip install statoxide
+```
+
 ```python
 import numpy as np
 import polars as pl
@@ -233,8 +243,8 @@ print(idata.psis_loo())
 ### Local Build & Verification Gates
 
 ```bash
-git clone https://github.com/EthanNOV56/so-dev.git
-cd so-dev
+git clone https://github.com/EthanNOV56/StatOxide.git
+cd StatOxide
 
 # Sync Python dev environment (maturin, pytest, ruff)
 make sync
@@ -256,7 +266,7 @@ All `Makefile` targets default to `CARGO_BUILD_JOBS=4`. See [Makefile](Makefile)
 ## Documentation
 
 - **[Documentation Hub](docs/README.md)** — Central entry point for users and contributors
-- **[User Guide](docs/user-guide/README.md)** — Practical Rust & Python recipes across all 9 domains, Cargo features, and Arrow PyCapsule / NumPy zero-copy interop
+- **[User Guide](docs/user-guide/README.md)** — Practical Rust & Python recipes across the kernel and all 9 modeling domains, Cargo features, API conventions, and Arrow PyCapsule / NumPy zero-copy interop
 - **[Developer Documentation](docs/developer/README.md)**
   - [Architecture Overview](docs/developer/architecture/overview.md) — 18-crate 3-tier DAG, zero-copy memory model, numerical & AD architecture
   - [Verification & Oracle Parity Framework](docs/developer/architecture/verification-and-oracles.md) — Authoritative oracles, tolerances, benchmarks, and policy gates
@@ -270,4 +280,4 @@ All `Makefile` targets default to `CARGO_BUILD_JOBS=4`. See [Makefile](Makefile)
 
 ## License
 
-StatOxide is dual-licensed under **MIT OR Apache-2.0**. See [LICENSE](LICENSE) for details.
+StatOxide is dual-licensed under **MIT OR Apache-2.0**. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE) for details.

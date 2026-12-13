@@ -1,6 +1,6 @@
 # Crate Specification: `so-optim`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 (Stage 1B-1) &bull; **Status:** Active Implementation
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
 `so-optim` is the unified numerical optimization kernel for StatOxide. It provides first-principles, pure-Rust continuous, box-constrained, nonlinear least-squares, iteratively reweighted least-squares (IRLS), proximal/coordinate-descent, and primal-dual interior-point (LP/QP) solvers powering all higher-tier statistical estimation crates (`so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-causal`, `so-bayes`).
 
@@ -47,7 +47,7 @@
 
 - No model-specific statistical inference (p-values, sandwich covariances, GLM families/links, quantile standard errors, or synthetic-control placebo inference belong in `so-reg`, `so-panel`, and `so-causal`).
 - No direct `faer` dependency: all matrix types and dense decompositions come exclusively from [so-linalg.md](so-linalg.md).
-- No reverse-mode automatic differentiation graph (reserved for `so-autodiff` in Wave 5, which will plug directly into `TwiceDiffObjective::hvp`).
+- No reverse-mode automatic differentiation graph (implemented cleanly in sibling kernel crate `so-autodiff`, which plugs directly into `TwiceDiffObjective::hvp` and `so-bayes`).
 - No `unsafe` code (`#![forbid(unsafe_code)]`) and zero panics/unwraps in library code.
 
 ### Dependency Boundary
@@ -108,8 +108,8 @@ Detailed mathematical derivations and stability proofs are documented in [Optimi
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** `so-optim` is primarily consumed internally by domain crates (`so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-causal`, `so-bayes`). Selective re-export of core solver traits/configs (`OptimConfig`, `OptimResult`, `OptimStatus`, `Bounds`) for custom user MLE objectives is handled in the Wave 1–2 surface integration slice.
-- **Python Facade (`so-py`):** Higher-level estimators configure solver budgets via `OptimConfig` / `IrlsConfig` / `IpmConfig` options exposed at domain estimator boundaries while executing all optimization loops in Rust with the GIL released.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::optim` behind the `optim` Cargo feature (included in `kernel` and default `full`), with core traits and configs (`ScalarObjective`, `DiffObjective`, `TwiceDiffObjective`, `Bounds`, `OptimConfig`, `OptimResult`, `OptimStatus`, `LbfgsConfig`, `CoordinateDescentConfig`, `IpmConfig`) in `statoxide::prelude`.
+- **Python Facade (`so-py`):** Shipped as `statoxide.optim` (`so.optim`), exposing 1D root/minimization (`brent_root`, `brent_min`, `golden_section_min`), unconstrained/box/second-order/NLS solvers (`nelder_mead`, `powell`, `minimize_bfgs`, `minimize_lbfgs`, `minimize_lbfgs_b`, `minimize_trust_region_ncg`, `minimize_levenberg_marquardt`), non-smooth solvers (`project_simplex`, `compute_lambda_max`, `solve_elastic_net_cd`, `solve_elastic_net_path`, `minimize_fista`), and Mehrotra IPM solvers (`solve_lp`, `solve_quantile_lp`, `solve_qp`).
 
 ---
 

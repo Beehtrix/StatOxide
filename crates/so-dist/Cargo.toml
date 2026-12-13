@@ -2,10 +2,15 @@
 name = "so-dist"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/so-dist"
+readme = "README.md"
 description = "First-principles continuous, discrete, and multivariate probability distributions, unconstrained parameter bijectors, and differentiable AD log-density primitives for StatOxide."
+categories = ["science", "mathematics", "simulation"]
+keywords = ["distributions", "probability", "statistics", "bijectors", "sampling"]
 
 [dependencies]
 serde.workspace = true

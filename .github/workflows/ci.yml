@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "4"
+  RAYON_NUM_THREADS: "4"
+
+jobs:
+  lint-and-policy:
+    name: Format, Clippy, Policy & Ruff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --lib --no-deps -- -D warnings
+
+      - name: Run workspace policy guard
+        run: python3 tools/check_policy.py
+
+      - name: Run Ruff checks
+        run: uvx ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ tools/
+
+  cargo-deny:
+    name: Cargo Deny (Advisories, Bans, Licenses, Sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check supply-chain & license policy
+        run: cargo deny check advisories bans sources licenses
+
+  rust-test:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & integration tests
+        run: cargo test --workspace --exclude so-py
+
+      - name: Run rustdoc tests
+        run: cargo test --doc --workspace --exclude so-py
+
+  python-test:
+    name: Python abi3 Extension & Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python test dependencies
+        working-directory: py-statoxide
+        run: |
+          uv venv
+          uv pip install "maturin>=1.9,<2.0" "pytest>=8.0" numpy pandas polars pyarrow
+
+      - name: Build so-py extension module (release)
+        working-directory: py-statoxide
+        run: uv run --no-sync maturin develop --release
+
+      - name: Run non-oracle pytest suite
+        working-directory: py-statoxide
+        run: uv run --no-sync pytest tests/ -m "not oracle" -q

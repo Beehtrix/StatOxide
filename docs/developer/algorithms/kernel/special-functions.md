@@ -2,7 +2,8 @@
 
 **Crates:** `so-special` (consumed by `so-dist`, `so-stats`, `so-reg`, `so-tsa`, `so-survival`, `so-multivar`, `so-bayes`)  
 **Specification:** [so-special Specification](../../specifications/kernel/so-special.md)  
-**Target Wave:** Wave 1 (Stage 1A)
+**Wave:** Wave 1  
+**Status:** Shipped (`0.4.0`)
 
 ---
 

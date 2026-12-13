@@ -1,8 +1,8 @@
 # Crate Specification: `so-multivar`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 5A (Multivariate Analysis, Structural Equation Modeling, Copulas & Extreme Value Theory)
-> **Status:** Implemented (Wave 5A)
+> **Wave:** Wave 5 (Multivariate Analysis, Structural Equation Modeling, Copulas & Extreme Value Theory)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -89,8 +89,8 @@ Detailed mathematical derivations are documented in [multivariate-sem-copulas-ev
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned re-export of `so_multivar` under the `multivar` feature flag during Wave 5 surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned zero-copy NumPy/Arrow wrappers releasing the GIL around `so-multivar` compute during Wave 5 Python integration.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::multivar` behind the `multivar` Cargo feature (included in `domain` and default `full`), with PCA/FastICA/PLS/EFA/CCA, `SemModel`, multivariate tests, LDA/QDA/GMM, shrinkage/GLasso, Copulas, and EVT estimators in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.multivar` (`so.multivar`), providing zero-copy NumPy wrappers releasing the GIL around `so-multivar` compute (`fit_pca`, `fit_randomized_pca`, `fit_probabilistic_pca`, `fit_sparse_pca`, `fit_factor_analysis`, `fit_cca`, `fit_pls`, `fit_fast_ica`, `fit_sem`, `hotelling_t2_1samp`, `hotelling_t2_2samp`, `manova`, `box_m_test`, `mardia_normality_test`, `henze_zirkler_test`, `fit_lda`, `fit_qda`, `fit_gmm`, `ledoit_wolf_cov`, `oas_cov`, `graphical_lasso`, `pseudo_observations`, `fit_bivariate_copula`, `fit_gaussian_copula`, `fit_student_t_copula`, `fit_vine_copula`, `fit_gev`, `fit_gpd`, `mean_residual_life`, `hill_estimator`, `pickands_estimator`).
 
 ---
 

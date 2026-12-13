@@ -1,7 +1,7 @@
 # `so-core` Crate Specification
 
 - **Tier:** `kernel` (Rank 0, workspace root primitive crate)
-- **Status:** Active (`Wave 0` errors/policies + `Wave 1 / Stage 1A` RNG, tabular views, weights, and inference contracts)
+- **Status:** Shipped (`0.4.0`) (Wave 1)
 - **Source Root:** [crates/so-core/src/lib.rs](../../../../crates/so-core/src/lib.rs)
 - **Related Design:** [Architecture Overview](../../architecture/overview.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Verification & Oracles](../../architecture/verification-and-oracles.md)
 
@@ -96,9 +96,9 @@ All structs and enums derive `Debug, Clone, PartialEq, Serialize, Deserialize`:
 
 - **Pure-Rust Umbrella (`statoxide`):** Re-exports `so-core` error, policy, RNG, data view, weight, and inference types unconditionally (always available regardless of domain Cargo features).
 - **Python Facade (`so-py` / `py-statoxide/`):**
-  - Maps `SoError` variants to typed Python exceptions (`ValueError`, `RuntimeError`, etc.) at the PyO3 boundary.
-  - Borrows contiguous NumPy arrays and (in Wave 1B+/Wave 2) Arrow PyCapsule columns directly into `ColumnView` / `TableView` without copying before releasing the GIL.
-  - Wraps `HypothesisTest`, `ConfInt`, `FitDiagnostics`, and `SummaryTable` as immutable Python result objects supporting `__str__`, `to_markdown()`, and JSON/dict export.
+  - Maps `SoError` variants to `statoxide.StatOxideError` / typed Python exceptions at the PyO3 boundary.
+  - Borrows contiguous NumPy arrays and Arrow PyCapsule columns (`__arrow_c_array__` / `__arrow_c_stream__` for Polars, PyArrow, and Pandas) directly into `ColumnView` / `TableView` without copying before releasing the GIL (`py.detach`).
+  - Exposes `version()`, `__version__`, `StatOxideError`, and `ingest_table_summary` at top level alongside structured summary/result outputs across all 14 Python submodules.
 
 ---
 

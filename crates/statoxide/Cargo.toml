@@ -2,10 +2,19 @@
 name = "statoxide"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust statistical computing umbrella crate for StatOxide."
+documentation = "https://docs.rs/statoxide"
+readme = "README.md"
+description = "First-principles pure-Rust statistical computing ecosystem covering econometrics, time series, causal inference, survival, multivariate, and Bayesian modeling."
+categories = ["science", "mathematics"]
+keywords = ["statistics", "econometrics", "causal-inference", "bayesian", "time-series"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["full"]

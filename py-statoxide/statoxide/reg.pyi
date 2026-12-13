@@ -340,7 +340,7 @@ def fit_gam(
     x_new: Any | None = None,
 ) -> dict[str, Any]: ...
 
-# Wave 2 extended bindings (previously unbound + Tier-B)
+# Hurdle, kernel, constrained/rolling/penalized, beta regression, and inference diagnostics
 def fit_hurdle(
     x_count: Any,
     y: Any,

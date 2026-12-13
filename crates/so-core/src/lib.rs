@@ -1,5 +1,39 @@
-//! Kernel error types, policies, deterministic RNG, zero-copy tabular views,
-//! and unified statistical inference contracts for StatOxide.
+//! Root kernel crate for the **StatOxide** statistical computing ecosystem.
+//!
+//! `so-core` has zero workspace dependencies, no `build.rs`, and forbids unsafe code.
+//! It defines the shared types and invariants relied on by every `kernel`, `domain`,
+//! and `surface` crate in StatOxide:
+//!
+//! - [`error`] — typed [`SoError`] diagnostics and [`SoResult`] alias (zero silent corruption).
+//! - [`policy`] — [`MissingPolicy`] and finite/domain slice validators.
+//! - [`rng`] — deterministic ChaCha20 [`SoRng`] with order-independent stream splitting,
+//!   bootstrap index samplers, and stratified K-fold partitioning.
+//! - [`data`] — zero-copy columnar views ([`ColumnView`], [`TableView`]), owned [`Table`]
+//!   containers, and validated observation [`Weights`].
+//! - [`inference`] — unified [`HypothesisTest`], [`ConfInt`], [`VcovKind`], [`HacKernel`],
+//!   [`FitDiagnostics`], [`CoefficientRow`], and [`SummaryTable`] contracts with Serde support.
+//!
+//! # Example
+//!
+//! ```rust
+//! use so_core::{OwnedColumn, SoResult, SoRng, Table, validate_finite_slice};
+//!
+//! fn main() -> SoResult<()> {
+//!     let table = Table::from_columns([
+//!         ("y", OwnedColumn::F64(vec![1.0, 2.5, 4.0])),
+//!         ("grp", OwnedColumn::from_strings(&["a", "b", "a"])),
+//!     ])?;
+//!
+//!     let view = table.as_view();
+//!     validate_finite_slice("y", view.f64_column("y")?)?;
+//!     assert_eq!(view.nrows(), 3);
+//!
+//!     let mut rng = SoRng::seed(42);
+//!     let folds = rng.kfold_indices(10, 5)?;
+//!     assert_eq!(folds.len(), 5);
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

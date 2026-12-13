@@ -9,8 +9,8 @@ This document defines the non-negotiable engineering standards, architectural in
 ## 1. Project Identity & Zero-Legacy Policy
 
 - **Identity:** StatOxide is a first-principles statistical computing ecosystem built in **Rust as a first-class library**, paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with Rust extension crate in `crates/so-py/` and Python packaging/tests in `py-statoxide/`).
-- **Reboot baseline:** Version `0.3.0-alpha.1` is a clean-slate rewrite. Legacy `v0.2` is archived on git tag `archive/v0.2-final`.
-- **License:** Dual-licensed under `MIT OR Apache-2.0` (see [LICENSE](LICENSE)).
+- **Reboot baseline:** Version `0.4.0` is the clean-slate rewrite public release baseline (superseding pre-reboot `0.3.0`, archived on `archive/v0.3.0-legacy` / `archive/v0.3-pre-reboot`, and legacy `v0.2`, archived on `archive/v0.2-final`).
+- **License:** Dual-licensed under `MIT OR Apache-2.0` (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
 - **Permanent zero-legacy rule:** Never introduce compatibility shims, deprecated wrappers, or parallel legacy paths. **Replace, don't append.**
 
 ---

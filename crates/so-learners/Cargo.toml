@@ -2,10 +2,15 @@
 name = "so-learners"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/so-learners"
+readme = "README.md"
 description = "Pure-Rust nuisance learners, CART trees, Honest Random Forests, Generalized Random Forests (Causal, Quantile, IV), and 256-bin Histogram GBDT for StatOxide."
+categories = ["science", "mathematics", "algorithms"]
+keywords = ["machine-learning", "random-forest", "gbdt", "causal-forest", "trees"]
 
 [dependencies]
 rayon.workspace = true

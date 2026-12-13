@@ -27,7 +27,7 @@ Every vertical wave (**Waves 1–5**) must clear four independent verification g
 | `so-dist` | `scipy.stats`, R `stats` | Log-PDF/PMF, CDF/SF/ICDF across extreme tails, moments, entropy, KS/chi-square goodness-of-fit on samplers |
 | `so-stats` | NIST StRD (Univariate & ANOVA), `scipy.stats`, R `stats` | Moments on ill-conditioned shifts (e.g., `Michelso`, `NumAcc1–4`), exact/asymptotic test stats & $p$-values, CUPED/mSPRT, BH/BY/Romano-Wolf, conformal coverage |
 | `so-reg` | NIST StRD (Linear/Nonlinear Reg: `Norris`, `Pontius`, `Filip`, `Longley`, `Wampler`), `statsmodels`, R `stats`/`MASS`/`sandwich`/`lmtest`/`quantreg`/`nlme`/`lme4`/`mgcv`/`glmnet`, Stata | Point estimates, log-likelihood/deviance/AIC/BIC, HC0–HC3/HAC/Driscoll-Kraay/multi-way cluster SEs (including small-sample DoF corrections), QuantReg LP, MixedLM REML/ML, GAM GCV/REML, Lasso paths |
-| `so-panel` | `linearmodels`, R `fixest`/`did`/`rdrobust`/`synthdid`, Stata (`reghdfe`, `ivreg2`, `csdid`, `rdrobust`) | Multi-way HDFE absorption & DoF adjustment, PPMLHDFE, 2SLS/LIML/GMM/CUE/Hansen $J$, Staggered DiD group-time ATTs & event-study aggregation, SDID weights, RDD MSE-optimal bandwidths & bias-corrected CIs |
+| `so-panel` | `linearmodels`, R `fixest`/`did`/`rdrobust`/`synthdid`, Stata (`reghdfe`, `ivreg2`, `csdid`, `rdrobust`) | Multi-way HDFE absorption & DoF adjustment, 2SLS/LIML/Fuller/GMM/CUE/JIVE/UJIVE/Hansen $J$/GMM $C$-statistics, Staggered DiD group-time ATTs & event-study aggregation, SDID weights, RDD MSE-optimal bandwidths & bias-corrected CIs |
 | `so-tsa` | `statsmodels.tsa`, `arch`, R `forecast`/`rugarch`/`urca`/`vars`/`dlm` | Exact Kalman log-likelihood & smoothed states, ARIMA/SARIMAX roots & forecasts, VAR/SVAR IRFs & FEVD, Johansen trace/max-eigen, STL/HP, ADF/KPSS/PP critical values, GARCH/EGARCH/GJR/APARCH/FIGARCH/DCC conditional variance & QML SEs |
 | `so-survival` | `lifelines`, R `survival`/`cmprsk`, Stata (`stcox`, `streg`, `stcrreg`) | KM survival & Greenwood/log-log CIs, weighted Log-Rank, Cox PH Breslow/Efron partial likelihood, strata & time-varying covariates, Schoenfeld residuals, AFT parameterizations, Fine-Gray subdistribution hazards |
 | `so-multivar` | `scipy`, R `lavaan`/`MASS`/`psych`/`VineCopula`/`ismev` | PCA/PPCA/SparsePCA loadings & variance explained, EFA/CFA/SEM ML fit indices (CFI/TLI/RMSEA/SRMR), GMM EM log-likelihoods, MANOVA Pillai/Wilks/Hotelling/Roy, Copula Kendall-$\tau$/tail dependence, GEV/GPD return levels |
@@ -98,6 +98,19 @@ Every commit and pull request must pass automated repository-wide checks (orches
 - **Strict Lint Ratchet:** `make fmt` and `make lint` (`cargo clippy --workspace --lib --no-deps -- -D warnings` + `ruff check`) enforce zero warnings, no panics/unwraps in library code, and documented `unsafe` boundaries.
 - **Supply-Chain & License Gate:** `make deny` (`cargo deny check advisories bans sources licenses`) validates [deny.toml](../../../deny.toml) for `MIT OR Apache-2.0`-compatible licenses, security advisories, and banned crates.
 - **Test & Oracle Gates:** `make test-rust` (`cargo test --workspace --exclude so-py`), `make test-py`, and `make oracle` (`pytest -m oracle`) run offline golden vectors and live cross-ecosystem oracle parity checks.
+
+---
+
+## 8. Shipped Verification Inventory (`0.4.0`)
+
+Release `0.4.0` passes **900/900** verified tests with **0 failed, 0 xfailed, and 0 skipped**, paired with five reproducible `--release` benchmark suites:
+
+| Verification Layer | Suite Count & Scope | Verified Count | Location |
+| :--- | :--- | :---: | :--- |
+| **Live External Oracle Suites** | **13** cross-ecosystem suites (27,671 LOC) running side-by-side against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `DoWhy`, `DoubleML`, `EconML`, `lifelines`, `PyMC`, `ArviZ`, live `R` (`stats`, `MASS`, `sandwich`, `survival`), and NIST StRD | **597** (`0 xfail`) | `py-statoxide/tests/oracles/test_*.py` |
+| **Rust Unit & Offline Ecosystem Tests** | **221** unit tests + **56** offline integration tests across **15** `ecosystem_*.rs` suites (including NIST StRD univariate, ANOVA, and linear/nonlinear regression benchmarks across every kernel & domain crate) | **277** | `crates/*/src/**` & `crates/*/tests/ecosystem_*.rs` |
+| **Python Surface, Arrow & Policy Tests** | Zero-copy Arrow PyCapsule interop (Polars, PyArrow, Pandas), AST-verified `.pyi` stub parity, and workspace policy guard checks | **26** | `py-statoxide/tests/{test_surface.py, test_arrow_interop.py, test_policy_guard.py}` |
+| **`--release` Benchmark Suites** | **5** end-to-end Wave 1–5 benchmark scripts comparing StatOxide against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `doubleml`, `econml`, `lifelines`, and `pymc` under a 4-thread budget | **5 scripts** | `py-statoxide/benches/bench_wave*.py` |
 
 ---
 

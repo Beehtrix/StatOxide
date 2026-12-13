@@ -19,32 +19,32 @@ Every design note follows five core sections:
 ## Algorithm Design Note Registry
 
 > [!NOTE]
-> **All 15 Algorithm Design Notes Shipped (`0.3.0-alpha.1`):** All **6 Tier 1 Kernel (`kernel/`)** design notes and all **9 Tier 2 Modeling Domain (`domain/`)** design notes (covering every single modeling crate across Waves 1–5) are authored, implemented, and verified against live external oracles.
+> **All 15 Algorithm Design Notes Shipped (`0.4.0`):** All **6 Tier 1 Kernel (`kernel/`)** design notes and all **9 Tier 2 Modeling Domain (`domain/`)** design notes (covering every modeling crate across Waves 1–5) are authored, implemented, and verified against **597 live external oracle tests (0 xfail)**.
 
 ### Tier 1 — Kernel (`kernel/`, 6 Notes)
 
 | Topic | Crate | Design Note | Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
-| Special Functions, Tail Asymptotics, Inverses, Quadrature & Bluestein FFT | `so-special` | [kernel/special-functions.md](kernel/special-functions.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| Rank-Revealing Decompositions, Matrix Equations, Banded/Sparse Cholesky & CG-Accelerated HDFE | `so-linalg` | [kernel/hdfe-and-decompositions.md](kernel/hdfe-and-decompositions.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| Dual/Hyper-Dual Arithmetic, Static Compiled Reverse-Mode AD, Cholesky Pullback & Forward-over-Reverse HVP | `so-autodiff` | [kernel/autodiff-graph.md](kernel/autodiff-graph.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| Optimization Solvers: Strong Wolfe, L-BFGS-B, Trust-Region Newton-CG, QR-IRLS, Strong-Rules CD, FISTA & Mehrotra IPM LP/QP | `so-optim` | [kernel/optimization-solvers.md](kernel/optimization-solvers.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts & QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
-| Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors & Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| Special Functions, Tail Asymptotics, Inverses, Quadrature & Bluestein FFT | `so-special` | [kernel/special-functions.md](kernel/special-functions.md) | W1 | **Shipped (`0.4.0`)** |
+| Rank-Revealing Decompositions, Matrix Equations, Banded/Sparse Cholesky & CG-Accelerated HDFE | `so-linalg` | [kernel/hdfe-and-decompositions.md](kernel/hdfe-and-decompositions.md) | W1 | **Shipped (`0.4.0`)** |
+| Dual/Hyper-Dual Arithmetic, Static Compiled Reverse-Mode AD, Cholesky Pullback & Forward-over-Reverse HVP | `so-autodiff` | [kernel/autodiff-graph.md](kernel/autodiff-graph.md) | W1 | **Shipped (`0.4.0`)** |
+| Optimization Solvers: Strong Wolfe, L-BFGS-B, Trust-Region Newton-CG, QR-IRLS, Strong-Rules CD, FISTA & Mehrotra IPM LP/QP | `so-optim` | [kernel/optimization-solvers.md](kernel/optimization-solvers.md) | W1 | **Shipped (`0.4.0`)** |
+| Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts & QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Shipped (`0.4.0`)** |
+| Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors & Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Shipped (`0.4.0`)** |
 
 ### Tier 2 — Modeling Domains (`domain/`, 9 Notes)
 
 | Topic | Crate | Design Note | Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
-| Statistical Tests, FFT-KDE, Deterministic Resampling, Online A/B Experimentation & Conformal Prediction | `so-stats` | [domain/stats-and-experiments.md](domain/stats-and-experiments.md) | W2 | **Shipped (`0.3.0-alpha.1`)** |
-| Regression, Unified Sandwich/Cluster/CR2 & Wild Bootstrap Inference, Mixed-Effects, Debiased Lasso & Smoothing Splines/GAM | `so-reg` | [domain/regression-and-inference.md](domain/regression-and-inference.md) | W2 | **Shipped (`0.3.0-alpha.1`)** |
-| Panel HDFE/RE/Dynamic GMM, IV (2SLS/LIML/GMM/CUE), SUR/3SLS/Fama–MacBeth, Staggered DiD (CS/SA/BJS)/HonestDiD, SCM/SDID/ASCM & CCT RDD/CJM Density | `so-panel` | [domain/panel-and-quasi-experiments.md](domain/panel-and-quasi-experiments.md) | W3 | **Shipped (`0.3.0-alpha.1`)** |
-| Unit-Root/Cointegration Tests, STL/HP/Spectral, Durbin–Koopman State-Space, SARIMAX/ETS, VAR/SVAR/Johansen VECM/LP, Markov Switching, GARCH/DCC/RV & SPA/MCS | `so-tsa` | [domain/tsa-statespace-and-garch.md](domain/tsa-statespace-and-garch.md) | W3 | **Shipped (`0.3.0-alpha.1`)** |
-| Generalized Random Forests, Honest Forests & 256-Bin Histogram GBDT | `so-learners` | [domain/grf-and-hist-gbdt.md](domain/grf-and-hist-gbdt.md) | W4 | **Shipped (`0.3.0-alpha.1`)** |
-| Causal Identification (`do`-Calculus / Shpitser–Pearl ID), Sensitivity Analysis, DoubleML, EconML & Optimal Policy Trees | `so-causal` | [domain/causal-identification-dml-econml.md](domain/causal-identification-dml-econml.md) | W4 | **Shipped (`0.3.0-alpha.1`)** |
-| Survival Analysis: Non-Parametric Estimators, Cox PH (Efron/Breslow/Exact), Parametric AFT, Royston–Parmar Splines & Competing Risks | `so-survival` | [domain/survival-cox-aft-competing-risks.md](domain/survival-cox-aft-competing-risks.md) | W5 | **Shipped (`0.3.0-alpha.1`)** |
-| Multivariate Analysis (PCA/EFA/CCA/MANOVA/GMM/GLasso), Lavaan SEM, Elliptical/Archimedean/Vine Copulas & Extreme Value Theory | `so-multivar` | [domain/multivariate-sem-copulas-evt.md](domain/multivariate-sem-copulas-evt.md) | W5 | **Shipped (`0.3.0-alpha.1`)** |
-| Bayesian PPL, Non-Recursive Dynamic Multinomial NUTS, ADVI/Pathfinder, Adaptive-Tempering SMC & ArviZ-Grade PSIS-LOO | `so-bayes` | [domain/bayesian-ppl-nuts-vi-psis.md](domain/bayesian-ppl-nuts-vi-psis.md) | W5 | **Shipped (`0.3.0-alpha.1`)** |
+| Statistical Tests, FFT-KDE, Deterministic Resampling, Online A/B Experimentation & Conformal Prediction | `so-stats` | [domain/stats-and-experiments.md](domain/stats-and-experiments.md) | W2 | **Shipped (`0.4.0`)** |
+| Regression, Unified Sandwich/Cluster/CR2 & Wild Bootstrap Inference, Mixed-Effects, Debiased Lasso & Smoothing Splines/GAM | `so-reg` | [domain/regression-and-inference.md](domain/regression-and-inference.md) | W2 | **Shipped (`0.4.0`)** |
+| Panel HDFE/RE/Dynamic GMM, IV (2SLS/LIML/GMM/CUE/JIVE/UJIVE), SUR/3SLS/Fama–MacBeth, Staggered DiD (CS/SA/BJS)/HonestDiD, SCM/SDID/ASCM & CCT RDD/CJM Density | `so-panel` | [domain/panel-and-quasi-experiments.md](domain/panel-and-quasi-experiments.md) | W3 | **Shipped (`0.4.0`)** |
+| Unit-Root/Cointegration Tests, STL/HP/Spectral, Durbin–Koopman State-Space, SARIMAX/ETS, VAR/SVAR/Johansen VECM/LP, Markov Switching, GARCH/DCC/RV & SPA/MCS | `so-tsa` | [domain/tsa-statespace-and-garch.md](domain/tsa-statespace-and-garch.md) | W3 | **Shipped (`0.4.0`)** |
+| Generalized Random Forests, Honest Forests & 256-Bin Histogram GBDT | `so-learners` | [domain/grf-and-hist-gbdt.md](domain/grf-and-hist-gbdt.md) | W4 | **Shipped (`0.4.0`)** |
+| Causal Identification (`do`-Calculus / Shpitser–Pearl ID), Sensitivity Analysis, DoubleML, EconML & Optimal Policy Trees | `so-causal` | [domain/causal-identification-dml-econml.md](domain/causal-identification-dml-econml.md) | W4 | **Shipped (`0.4.0`)** |
+| Survival Analysis: Non-Parametric Estimators, Cox PH (Efron/Breslow/Exact), Parametric AFT, Royston–Parmar Splines & Competing Risks | `so-survival` | [domain/survival-cox-aft-competing-risks.md](domain/survival-cox-aft-competing-risks.md) | W5 | **Shipped (`0.4.0`)** |
+| Multivariate Analysis (PCA/EFA/CCA/MANOVA/GMM/GLasso), Lavaan SEM, Elliptical/Archimedean/Vine Copulas & Extreme Value Theory | `so-multivar` | [domain/multivariate-sem-copulas-evt.md](domain/multivariate-sem-copulas-evt.md) | W5 | **Shipped (`0.4.0`)** |
+| Bayesian PPL, Non-Recursive Dynamic Multinomial NUTS, ADVI/Pathfinder, Adaptive-Tempering SMC & ArviZ-Grade PSIS-LOO | `so-bayes` | [domain/bayesian-ppl-nuts-vi-psis.md](domain/bayesian-ppl-nuts-vi-psis.md) | W5 | **Shipped (`0.4.0`)** |
 
 ---
 

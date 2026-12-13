@@ -2,10 +2,15 @@
 name = "so-causal"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles causal inference for StatOxide: SCM/ADMG identification (Shpitser-Pearl ID), DoWhy refuters & sensitivity analysis, IPW/AIPW/TMLE/Abadie-Imbens matching, DoubleML (PLR/PLIV/IRM/IIVM/DiD/SSM), and EconML CATE, heterogeneity tests & optimal PolicyTree."
+documentation = "https://docs.rs/so-causal"
+readme = "README.md"
+description = "Pure-Rust causal inference for StatOxide: SCM/ADMG identification (Shpitser-Pearl ID), DoWhy refuters, sensitivity, IPW/AIPW/TMLE/matching, DoubleML, CATE learners, and optimal PolicyTree."
+categories = ["science", "mathematics"]
+keywords = ["causal-inference", "doubleml", "cate", "econometrics", "tmle"]
 
 [dependencies]
 indexmap.workspace = true

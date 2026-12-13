@@ -914,7 +914,7 @@ impl Wishart {
             - ln_multivariate_gamma(d, 0.5 * self.df))
     }
 
-    /// Exact mean matrix $E[W] = \nu V$.
+    /// Exact mean matrix $E\[W\] = \nu V$.
     #[must_use]
     pub fn mean_mat(&self) -> Mat<f64> {
         let d = self.scale.nrows();
@@ -1072,7 +1072,7 @@ impl InverseWishart {
             - 0.5 * tr)
     }
 
-    /// Exact mean matrix $E[X] = \Psi / (\nu - d - 1)$ when $\nu > d + 1$, else `None`.
+    /// Exact mean matrix $E\[X\] = \Psi / (\nu - d - 1)$ when $\nu > d + 1$, else `None`.
     #[must_use]
     pub fn mean_mat(&self) -> Option<Mat<f64>> {
         let d = self.scale.nrows();

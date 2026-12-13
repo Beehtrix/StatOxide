@@ -199,7 +199,7 @@ def cqr_intervals(
     alpha: float = 0.1,
 ) -> dict[str, Any]: ...
 
-# Wave 2 extended bindings (previously unbound + Tier-B)
+# Goodness-of-fit, variance/scale, rank, correlation, resampling, power, and meta-analysis
 def cramer_von_mises_1samp(
     x: Any,
     dist: Any | None = None,

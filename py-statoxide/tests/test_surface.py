@@ -34,6 +34,8 @@ EXPECTED_SUBMODULES = (
     "bayes",
 )
 
+EXPECTED_PY_SUBMODULES = ("bayes_dsl",)
+
 
 def _registered_pyclasses(path: Path) -> set[str]:
     source = path.read_text(encoding="utf-8")
@@ -152,7 +154,7 @@ def test_three_place_surface_sync() -> None:
     assert runtime_core == rust_registered
     assert init_imported == runtime_core
     assert len(init_all_list) == len(init_all), "duplicate entries in statoxide.__all__"
-    assert init_all == init_imported
+    assert init_all == init_imported | set(EXPECTED_PY_SUBMODULES)
     assert pyi_declared == init_all
     assert len(pyi_all_list) == len(pyi_all), "duplicate entries in __init__.pyi __all__"
     assert pyi_all == init_all
@@ -161,7 +163,10 @@ def test_three_place_surface_sync() -> None:
         "version",
         "ingest_table_summary",
         *EXPECTED_SUBMODULES,
+        *EXPECTED_PY_SUBMODULES,
     }
+    for py_sub in EXPECTED_PY_SUBMODULES:
+        assert getattr(so, py_sub) is importlib.import_module(f"statoxide.{py_sub}")
 
     # Verify exact 3-place sync for every mounted submodule
     for sub_name in EXPECTED_SUBMODULES:
@@ -504,6 +509,8 @@ def test_wave4_and_wave5_surface_smoke() -> None:
     """Smoke tests for learners, causal, survival, multivar, bayes, and bayes_dsl.Model."""
     from statoxide.bayes_dsl import Model
 
+    assert so.bayes_dsl.Model is Model
+
     rng = np.random.default_rng(2026)
 
     # 1. Learners: HistGBDT + GRF CausalForest
@@ -548,13 +555,20 @@ def test_wave4_and_wave5_surface_smoke() -> None:
     )
     assert abs(plr_py["coef"][0] - 2.0) < 0.25
 
-    # 3. Survival: Kaplan-Meier + Cox PH + Harrell C-index
+    # 3. Survival: Kaplan-Meier + Cox PH + Harrell C-index (`predicted_scores` kwarg)
     t_surv = rng.exponential(scale=np.exp(-0.5 * x[:, 0]), size=n)
     e_surv = (rng.uniform(size=n) < 0.8).astype(float)
     km = so.survival.kaplan_meier(t_surv, e_surv)
     assert km["survival"][0] <= 1.0 and km["survival"][-1] >= 0.0
     cox = so.survival.fit_cox_ph(t_surv, e_surv, x[:, :2])
     assert cox["converged"] and cox["concordance"] > 0.55
+    c_idx = so.survival.concordance_index(
+        time=t_surv, event=e_surv, predicted_scores=-x[:, 0]
+    )
+    c_det = so.survival.concordance_index_details(
+        time=t_surv, event=e_surv, predicted_scores=-x[:, 0]
+    )
+    assert abs(c_idx - c_det["c_index"]) < 1e-12 and c_idx > 0.5
 
     # 4. Multivar: PCA + SEM + GEV
     pca = so.multivar.fit_pca(x, n_components=2)
@@ -562,13 +576,22 @@ def test_wave4_and_wave5_surface_smoke() -> None:
     gev = so.multivar.fit_gev(rng.gumbel(loc=10.0, scale=2.0, size=120))
     assert abs(gev["loc"] - 10.0) < 1.0
 
-    # 5. Bayes: Ergonomic `with Model() as m:` context manager + NUTS + ArviZ summary/PSIS-LOO
+    # 5. Bayes: Ergonomic `with so.bayes_dsl.Model() as m:` + NUTS + ArviZ summary/PSIS-LOO
     y_norm = rng.normal(loc=3.0, scale=1.0, size=40)
-    with Model() as m:
+    with so.bayes_dsl.Model() as m:
         mu = m.normal("mu", 0.0, 10.0)
         sigma = m.half_normal("sigma", 5.0)
         m.observe_normal("y", mu, sigma, y_norm)
+        assert m.param_names == ["mu", "sigma"]
+        assert len(m.unconstrained_names) == 2
+        assert m.unconstrained_dim == 2
+        assert m.n_obs == len(y_norm)
+        assert m.obs_names == ["y"]
+        prior_u = m.sample_prior_unconstrained(n_draws=4, seed=42)
+        assert prior_u.shape == (4, 2)
         idata = m.sample_nuts(n_draws=200, n_warmup=200, n_chains=2, seed=42)
+        pw_ll = m.eval_pointwise_log_lik(idata)
+        assert pw_ll.shape == (2, 200, len(y_norm))
     summ = idata.summary()
     mu_row = next(row for row in summ if row["name"] == "mu")
     assert abs(mu_row["mean"] - float(np.mean(y_norm))) < 0.35

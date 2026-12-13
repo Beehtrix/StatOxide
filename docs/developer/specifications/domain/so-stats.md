@@ -1,6 +1,6 @@
 # Crate Specification: `so-stats`
 
-**Tier:** `domain` (Rank 1) &bull; **Wave:** Wave 2A &bull; **Status:** Active Implementation
+**Tier:** `domain` (Rank 1) &bull; **Wave:** Wave 2 &bull; **Status:** Shipped (`0.4.0`)
 
 `so-stats` is StatOxide's first-principles statistical testing, exploratory inference, nonparametric density estimation, deterministic resampling, online A/B experimentation, and distribution-free conformal prediction crate. It builds cleanly over StatOxide's Tier 1 kernel crates (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) with zero direct `libm` or `faer` dependencies and `#![forbid(unsafe_code)]`.
 
@@ -106,8 +106,8 @@ Detailed derivations and complexity analyses live in [Stats, Resampling, Experim
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** Re-exported under `statoxide::stats` behind feature `stats` (planned Wave 2B).
-- **Python Facade (`so-py`):** Exposed as zero-copy NumPy/Arrow-backed functions releasing the GIL around Rust compute (planned Wave 2B). Zero statistical algorithms will be duplicated in `so-py`.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::stats` behind the `stats` Cargo feature (included in `domain` and default `full`), with core descriptive, testing, KDE, resampling, experimentation, and conformal symbols in `statoxide::prelude`.
+- **Python Facade (`so-py`):** Shipped as `statoxide.stats` (`so.stats`), exposing zero-copy NumPy-backed functions releasing the GIL around Rust compute (including Box–Cox/Yeo–Johnson, entropy, inter-rater $\kappa$, meta-analysis, multi-distribution Anderson–Darling, $k$-sample AD, Lilliefors, Epps–Singleton, BWS, Dunnett, TOST, CUPED/CUPAC, mSPRT, Lan–DeMets, and Conformal Prediction) with zero statistical algorithms duplicated in Python.
 
 ---
 

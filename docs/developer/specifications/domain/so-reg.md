@@ -1,8 +1,8 @@
 # Crate Specification: `so-reg`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 2A (Regression, GLM/GEE, Discrete Choice, Robust/Quantile, Mixed-Effects, Penalized/Debiased, Nonparametric/GAM)
-> **Status:** Implemented (Wave 2A)
+> **Wave:** Wave 2 (Regression, GLM/GEE/BetaReg, Discrete Choice, Robust/Quantile, Mixed-Effects, Penalized/Debiased, Nonparametric/GAM)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -24,8 +24,8 @@
 
 ### Explicit Non-Goals & Tier Boundaries
 
-- **No panel HDFE / IV / GMM / causal quasi-experiments:** High-dimensional absorbed fixed effects (`feols`/`fepois`), 2SLS/LIML/GMM, and DiD/RDD belong in `so-panel` (Wave 2B).
-- **No descriptive statistics / nonparametric hypothesis tests:** Core tests and multiple-testing adjustments belong in `so-stats` (Wave 2A sibling); `so-reg` has **zero dependency on `so-stats`**.
+- **No panel HDFE / IV / GMM / causal quasi-experiments:** High-dimensional absorbed fixed effects (`FeOlsModel`), 2SLS/LIML/GMM/JIVE, and DiD/RDD belong in `so-panel` (Wave 3).
+- **No descriptive statistics / nonparametric hypothesis tests:** Core tests and multiple-testing adjustments belong in `so-stats` (Wave 2 sibling); `so-reg` has **zero dependency on `so-stats`**.
 - **Strict kernel-only dependency boundary:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, `rayon`, and `serde`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
@@ -71,8 +71,8 @@
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Re-exports `so_reg` under the `reg` (and default) feature flag in Wave 2 surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned thin zero-copy NumPy/Arrow wrappers releasing the GIL around `so-reg` Rust compute, exposing typed fit objects (`LinearFit`, `GlmFit`, `GeeFit`, `LmmFit`, `QuantRegFit`, `DebiasedLassoFit`, `GamFit`) with `.summary()`, `.predict()`, and `.with_vcov()`.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::reg` behind the `reg` Cargo feature (included in `domain` and default `full`), with primary estimators, configs, and diagnostics in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.reg` (`so.reg`), providing thin zero-copy NumPy and Arrow PyCapsule formula wrappers releasing the GIL around `so-reg` Rust compute (`fit_ols`, `fit_ols_formula`, `fit_glm`, `fit_glm_formula`, `fit_gee`, `fit_beta_reg`, `fit_logit`/`fit_probit`/`fit_mnlogit`/`fit_ordered`/`fit_negbin`/`fit_zip`/`fit_zinb`/`fit_hurdle`/`fit_tobit`/`fit_heckman`, `fit_rlm`/`fit_mm`/`fit_quantreg`, `fit_lmm`/`fit_glmm`, `fit_ridge_cv`/`fit_elastic_net_cv`/`fit_debiased_lasso`, `lowess`/`fit_kernel_reg`/`fit_smoothing_spline`/`fit_gam`, `ols_influence_diagnostics`, `anova_lm_nested`, `compute_cr2_vcov`, `wild_cluster_bootstrap`).
 
 ---
 

@@ -1,6 +1,6 @@
 # Crate Specification: `so-dist`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 (Stage 1B-2) &bull; **Status:** Active Implementation
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
 `so-dist` is StatOxide's first-principles probability distribution, unconstrained parameter bijector, and differentiable log-density kernel. It provides SciPy/`arch`/`lifelines`/EVT/PyMC/Stan-grade continuous, discrete, and multivariate distributions alongside exact Jacobian bijectors and symbolic `so-autodiff` log-density lowering for downstream frequentist MLE, survival, volatility, causal, and Bayesian inference crates.
 
@@ -102,8 +102,9 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 ## 4. Surface Exposure Contract
 
-- **Kernel & Domain Consumers:** `so-stats` (hypothesis tests & p-values), `so-reg` (GLM/NB2/ZIP/ZINB/Tobit/Probit), `so-tsa` (GARCH Hansen Skew-$t$ and GED innovations), `so-survival` (Weibull/LogLogistic/Gompertz/GeneralizedGamma/InverseGaussian AFT & frailty), `so-multivar` (copulas, GEV/GPD EVT, multivariate models), and `so-bayes` (priors, bijectors, and compiled AD log-posterior graphs).
-- **Rust Umbrella (`statoxide`) & Python Facade (`so-py`):** Exposed selectively alongside Wave 1–5 domain surfaces with zero duplicated statistical math.
+- **Kernel & Domain Consumers:** `so-stats` (hypothesis tests & p-values), `so-reg` (GLM/NB2/ZIP/ZINB/Tobit/Probit/BetaReg), `so-tsa` (GARCH Hansen Skew-$t$ and GED innovations), `so-survival` (Weibull/LogLogistic/Gompertz/GeneralizedGamma/InverseGaussian AFT), `so-multivar` (copulas, GEV/GPD EVT, multivariate models), and `so-bayes` (priors, bijectors, and compiled AD log-posterior graphs).
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::dist` behind the `dist` Cargo feature (included in `kernel` and default `full`), with traits, `Bijector`, and high-frequency distributions in `statoxide::prelude`.
+- **Python Facade (`so-py`):** Shipped as `statoxide.dist` (`so.dist`), exposing `eval_continuous`, `eval_discrete`, `eval_multivariate`, `sample_continuous`, `sample_discrete`, `sample_multivariate`, `bijector_forward`, `bijector_inverse`, and `lkj_log_normalizer` across all 55 distributions and 9 bijectors with zero duplicated statistical math.
 
 ---
 

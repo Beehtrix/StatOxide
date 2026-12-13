@@ -1,8 +1,8 @@
 # Crate Specification: `so-panel`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 3A (Panel Econometrics, Instrumental Variables, Equation Systems & Quasi-Experiments)
-> **Status:** Implemented (Wave 3A)
+> **Wave:** Wave 3 (Panel Econometrics, Instrumental Variables, Equation Systems & Quasi-Experiments)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -64,8 +64,8 @@ Detailed derivations are documented in [panel-and-quasi-experiments.md](../../al
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned re-export of `so_panel` under the `panel` feature flag in Wave 3B surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned thin zero-copy NumPy/Arrow wrappers releasing the GIL around `so-panel` compute in Wave 3B.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::panel` behind the `panel` Cargo feature (included in `domain` and default `full`), with primary panel, IV, DiD, synthetic-control, and RDD types in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.panel` (`so.panel`), providing thin zero-copy NumPy and Arrow PyCapsule formula wrappers releasing the GIL around `so-panel` compute (`fit_fe_ols`, `fit_fe_ols_formula`, `fit_random_effects`, `fit_first_difference`, `fit_between`, `fit_pooled_ols`, `hausman_test`, `pesaran_cd_test`, `fit_dynamic_panel_gmm`, `fit_iv`, `fit_iv_formula`, `iv_c_statistic`, `iv_endogeneity_c_statistic`, `fit_sur`, `fit_three_sls`, `fit_fama_macbeth`, `fit_callaway_santanna`, `fit_sun_abraham`, `fit_borusyak_imputation`, `fit_event_study`, `honest_did_sensitivity`, `fit_synthetic_control`, `fit_synthetic_did`, `fit_augmented_synth`, `fit_rdd`, `rdd_density_test`).
 
 ---
 

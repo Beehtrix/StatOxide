@@ -1,8 +1,8 @@
 # Crate Specification: `so-causal`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 4B (Causal Inference: `DoWhy` + `DoubleML` + `EconML`)
-> **Status:** Implemented (Wave 4B)
+> **Wave:** Wave 4 (Causal Inference: `DoWhy` + `DoubleML` + `EconML`)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -71,8 +71,8 @@ Detailed derivations are documented in [causal-identification-dml-econml.md](../
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned re-export of `so_causal` under the `causal` feature flag in Wave 4C surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned zero-copy NumPy/Arrow wrappers releasing the GIL around `so-causal` compute plus optional Python `RegressorFactory`/`ClassifierFactory` callback bridging in Wave 4C.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::causal` behind the `causal` Cargo feature (included in `domain` and default `full`), with `CausalGraph`, refuters, sensitivity bounds, classical estimators, DoubleML models (including `DmlApo`), EconML CATE learners, and `PolicyTree` in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.causal` (`so.causal`), providing zero-copy NumPy wrappers releasing the GIL around `so-causal` compute plus seamless Python `RegressorFactory`/`ClassifierFactory` callback bridging for scikit-learn and custom estimators (`CausalGraph`, refuters, `e_value`, `cinelli_hazlett_sensitivity`, `dml_sensitivity_bounds`, `fit_matching`/`ipw`/`aipw`/`tmle`, `fit_dml_*`, `multiplier_bootstrap`, `fit_linear_dml`/`sparse_linear_dml`/`nonparam_dml`/`causal_forest_dml`/`dr_learner`/`s_learner`/`t_learner`/`x_learner`/`r_learner`, `blp_test`/`gates_test`/`uplift_qini_autoc`, `fit_policy_tree`).
 
 ---
 

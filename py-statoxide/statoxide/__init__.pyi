@@ -3,6 +3,7 @@
 from typing import Any
 
 from . import bayes as bayes
+from . import bayes_dsl as bayes_dsl
 from . import causal as causal
 from . import dist as dist
 from . import formula as formula
@@ -28,6 +29,7 @@ def ingest_table_summary(data: Any) -> dict[str, Any]: ...
 __all__ = [
     "StatOxideError",
     "bayes",
+    "bayes_dsl",
     "causal",
     "dist",
     "formula",

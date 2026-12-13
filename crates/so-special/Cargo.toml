@@ -2,10 +2,15 @@
 name = "so-special"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/so-special"
+readme = "README.md"
 description = "Audited pure-Rust special functions, tail-accurate inverses, quadrature, and FFT primitives for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["special-functions", "gamma", "bessel", "fft", "quadrature"]
 
 [dependencies]
 libm.workspace = true

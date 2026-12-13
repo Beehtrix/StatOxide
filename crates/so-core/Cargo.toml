@@ -2,10 +2,15 @@
 name = "so-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/so-core"
+readme = "README.md"
 description = "Kernel error types, policies, deterministic RNG, zero-copy tabular views, and unified inference contracts for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["statistics", "econometrics", "rng", "data", "statoxide"]
 
 [dependencies]
 indexmap.workspace = true

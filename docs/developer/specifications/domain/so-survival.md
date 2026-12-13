@@ -1,8 +1,8 @@
 # Crate Specification: `so-survival`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 5A (Survival & Reliability Analysis)
-> **Status:** Implemented (Wave 5A)
+> **Wave:** Wave 5 (Survival & Reliability Analysis)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -65,8 +65,8 @@ Detailed derivations are documented in [survival-cox-aft-competing-risks.md](../
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned re-export of `so_survival` under the `survival` feature flag in Wave 5B surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned thin zero-copy NumPy/Arrow wrappers releasing the GIL around `so-survival` compute in Wave 5B.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::survival` behind the `survival` Cargo feature (included in `domain` and default `full`), with nonparametric curves, log-rank/trend tests, Cox PH/time-varying, AFT/Royston–Parmar, competing risks, and concordance/Brier/AUC metrics in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.survival` (`so.survival`), providing thin zero-copy NumPy and Arrow PyCapsule formula wrappers releasing the GIL around `so-survival` compute (`kaplan_meier`, `nelson_aalen`, `fleming_harrington`, `logrank_test`, `logrank_trend_test`, `fit_cox_ph`, `fit_cox_ph_formula`, `fit_cox_time_varying`, `cox_zph_test`, `fit_aft`, `fit_royston_parmar`, `aalen_johansen`, `fit_fine_gray`, `concordance_index`, `concordance_index_details`, `uno_c_index`, `ipcw_brier_score`, `integrated_brier_score`, `time_dependent_auc`).
 
 ---
 

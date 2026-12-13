@@ -2,10 +2,15 @@
 name = "so-optim"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles numerical optimization kernel for StatOxide (1D root/min, Wolfe line search, Nelder-Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Trust-Region Newton-CG, Levenberg-Marquardt, QR-IRLS, ElasticNet CD, FISTA, and Mehrotra IPM LP/QP)."
+documentation = "https://docs.rs/so-optim"
+readme = "README.md"
+description = "Pure-Rust numerical optimization kernel for StatOxide: 1D root/min, L-BFGS-B, Trust-Region Newton-CG, Levenberg-Marquardt, IRLS, ElasticNet CD, FISTA, and Mehrotra IPM LP/QP."
+categories = ["science", "mathematics", "algorithms"]
+keywords = ["optimization", "lbfgs", "linear-programming", "qp", "irls"]
 
 [dependencies]
 serde.workspace = true

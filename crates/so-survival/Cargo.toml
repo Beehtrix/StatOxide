@@ -2,10 +2,15 @@
 name = "so-survival"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles survival and reliability analysis (Kaplan-Meier, Nelson-Aalen, Fleming-Harrington, RMST, stratified weighted log-rank, Cox PH & Andersen-Gill time-varying, parametric AFT, Royston-Parmar splines, Aalen-Johansen CIF, Fine-Gray competing risks, and survival evaluation metrics) for StatOxide."
+documentation = "https://docs.rs/so-survival"
+readme = "README.md"
+description = "Pure-Rust survival and reliability analysis for StatOxide: Kaplan-Meier, Nelson-Aalen, weighted log-rank, Cox PH and time-varying, AFT, Royston-Parmar splines, Fine-Gray, and survival C-index."
+categories = ["science", "mathematics"]
+keywords = ["survival-analysis", "cox", "kaplan-meier", "competing-risks", "statistics"]
 
 [dependencies]
 serde.workspace = true

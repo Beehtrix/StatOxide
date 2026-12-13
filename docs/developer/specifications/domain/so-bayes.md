@@ -1,8 +1,8 @@
 # Crate Specification: `so-bayes`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 5B (Probabilistic Programming, Hamiltonian MCMC, Variational / Pathfinder / Laplace Inference, Adaptive-Tempering SMC & `ArviZ`-Grade Diagnostics)
-> **Status:** Implemented (Wave 5B)
+> **Wave:** Wave 5 (Probabilistic Programming, Hamiltonian MCMC, Variational / Pathfinder / Laplace Inference, Adaptive-Tempering SMC & `ArviZ`-Grade Diagnostics)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -87,8 +87,8 @@ Detailed mathematical derivations are documented in [bayesian-ppl-nuts-vi-psis.m
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned re-export of `so_bayes` under the `bayes` feature flag during Wave 5 surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned zero-copy NumPy/Arrow wrappers releasing the GIL around `so-bayes` MCMC/VI/SMC/diagnostic execution during Wave 5 Python integration.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::bayes` behind the `bayes` Cargo feature (included in `domain` and default `full`), with `ModelBuilder`, `CompiledBayesModel`, MCMC/VI/SMC samplers, presets, and `ArviZ`-grade diagnostics in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.bayes` (`so.bayes`) paired with the ergonomic zero-math context manager `statoxide.bayes_dsl.Model` (also re-exported at top level as `so.bayes_dsl`), releasing the GIL around `so-bayes` Rayon-parallel MCMC, ADVI, Pathfinder, Laplace, SMC, presets (`bayesian_linear_regression`, `bayesian_logistic_regression`, `fit_hierarchical_normal`, `hierarchical_normal_model`), and diagnostic execution (`r_hat`, `ess_bulk`, `ess_tail`, `mcse_mean`, `mcse_sd`, `hdi`, `eti`, `bfmi`, `psis_loo`, `waic`, `compare_models`, `bayes_factor`, `savage_dickey_bf`).
 
 ---
 

@@ -235,7 +235,7 @@ pub fn dirichlet_logpdf_var(gb: &mut GraphBuilder, x: &[Var], alpha: &[Var]) -> 
 /// Exact LKJ Cholesky-factor log-PDF $\ln p_L(L \mid \eta)$ in `gb` (including the exact
 /// differentiable normalizing constant $\ln c_d(\eta)$), where `chol_lower` holds the
 /// packed row-major lower triangle of length `lower_tri_len(dim)` (matching
-/// [`crate::Bijector::CholeskyCorr::forward_vars`]).
+/// [`crate::Bijector::forward_vars`] for [`crate::Bijector::CholeskyCorr`]).
 ///
 /// # Errors
 ///

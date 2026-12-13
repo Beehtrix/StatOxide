@@ -1,6 +1,6 @@
 # StatOxide Architecture Overview
 
-StatOxide (`0.3.0-alpha.1`) is a first-principles statistical computing ecosystem built in **Rust as a first-class library**, paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with its Rust extension crate in `crates/so-py/` and Python packaging in `py-statoxide/`).
+StatOxide (`0.4.0`) is a first-principles statistical computing ecosystem built in **Rust as a first-class library**, paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with its Rust extension crate in `crates/so-py/` and Python packaging in `py-statoxide/`). All **18 crates** across the three-tier topology are shipped in `0.4.0`.
 
 This document defines the three-tier 18-crate topology, the zero-copy columnar data and Python interop model, the single-engine numerical and automatic differentiation architecture, and the unified API & surface synchronization contract.
 
@@ -22,7 +22,7 @@ Kernel (kernel)  ──▶  Modeling Domains (domain)  ──▶  Surfaces (surf
 
 ## 2. 18-Crate Dependency DAG
 
-The diagram below shows the target 18-crate architecture across all waves (Wave 0 bootstraps the workspace, policy gates, and surface/core skeleton; Waves 1–5 populate each crate vertically).
+The diagram below shows the shipped 18-crate architecture across all three tiers (delivered across Waves 0–5 and shipped in `0.4.0`).
 
 ```mermaid
 flowchart TD
@@ -50,7 +50,7 @@ flowchart TD
         stats["so-stats: Tests, A/B, CUPED, mSPRT, Conformal"]
         reg["so-reg: OLS/GLM/GEE/Discrete/QuantReg/Mixed/GAM"]
         panel["so-panel: HDFE, IV/GMM, Staggered DiD, SDID, RDD"]
-        tsa["so-tsa: ARIMA, Kalman, VAR/SVAR, GARCH/MIDAS/DCC"]
+        tsa["so-tsa: ARIMA, Kalman, VAR/SVAR, GARCH/DCC"]
         survival["so-survival: KM, Cox PH, AFT, Fine-Gray"]
         multivar["so-multivar: PCA, EFA/CFA, SEM, GMM, Copulas, EVT"]
         learners["so-learners: Pure-Rust RF, GRF, Histogram GBDT"]
@@ -125,28 +125,28 @@ flowchart TD
 
 > **Sibling & Isolation Guarantees (enforced by [tools/policy.toml](../../../tools/policy.toml)):** `statoxide` and `so-py` are enforced as `independent_siblings`—`so-py` binds directly to `kernel` and `domain` crates rather than routing through `statoxide`. `so-core` has zero workspace dependencies and no `build.rs`. Heavy dependencies are strictly isolated: `libm` → `so-special`, `faer` → `so-linalg`, and `pyo3`/`numpy` → `so-py`.
 
-### Crate Responsibility Matrix
+### Crate Responsibility Matrix (Shipped in `0.4.0`)
 
-| Tier | Crate | Primary Responsibilities | Target Wave |
+| Tier | Crate | Primary Responsibilities | Shipped Wave |
 | :--- | :--- | :--- | :---: |
-| `kernel` | `so-core` | `SoError`/`SoResult`, zero-copy `ColumnView`/`TableView` & validity masks, deterministic `SoRng`, unified model/result/covariance traits | W0 / W1 |
-| `kernel` | `so-special` | Audited pure-Rust `libm`-backed special functions (gamma/beta/polygamma/erf/Bessel/non-central tail CDFs & inverses, stable log-sum-exp); zero `statrs` | W1 |
-| `kernel` | `so-linalg` | Single authoritative `faer` dense & sparse linalg backend (pivoted QR, SVD, Cholesky/LDLT, Bunch-Kaufman, eigen, CSC/CSR solvers, sandwich contractions) | W1 |
-| `kernel` | `so-optim` | L-BFGS / L-BFGS-B, Trust-Region Newton/Dogleg, IRLS, Active-Set Coordinate Descent, Brent/Nelder-Mead, Mehrotra Interior-Point LP/QP | W1 / W2 |
-| `kernel` | `so-dist` | Continuous, discrete & multivariate probability distributions (log-PDF/PMF, CDF/SF/ICDF, entropy, moments, exact sampling, support/bijector metadata) | W1 |
-| `kernel` | `so-formula` | R/Wilkinson formula AST, categorical contrasts, spline/polynomial terms, HDFE blocks (`\| fe1 + fe2`), IV blocks (`\| endo ~ inst`), mixed-effects random terms | W1 |
-| `kernel` | `so-autodiff` | Pure-Rust static compiled computation graph, forward/reverse AD & Hessian-vector products (HVP), pre-allocated zero-alloc hot buffers, extensible backend trait | W5 |
-| `domain` | `so-stats` | Descriptive & robust stats, parametric & nonparametric tests, ANOVA, exact/contingency tests, power analysis, A/B testing (CUPED/CUPAC, mSPRT), multiple testing (Bonferroni/Holm/BH/BY/Romano-Wolf), bootstrap/permutation resampling, Conformal Prediction | W1 |
-| `domain` | `so-reg` | OLS/WLS/GLS/GLSAR, GLM/GEE, Discrete Choice (Logit/Probit/MNLogit/Ordered/ZI/Hurdle), Robust M/MM, QuantReg (interior-point LP), MixedLM/GLMM, Penalized + Debiased Lasso, Nonparam/GAM, unified HC0–HC3/HAC/Driscoll-Kraay/multi-way Cluster SEs | W1 |
-| `domain` | `so-panel` | Multi-way HDFE (`fixest`-grade, including PPMLHDFE), Panel FE/RE/FD/Between, 2SLS/LIML/Fuller/GMM/CUE, Fama-MacBeth, SUR, Staggered DiD (Callaway-Sant'Anna, Sun-Abraham, Borusyak-Jaravel-Spiess), Synthetic Control & SDID, Sharp/Fuzzy RDD, Event Study | W2 |
-| `domain` | `so-tsa` | ARIMA/SARIMAX/Auto-ARIMA, Kalman Filter/Smoother & State-Space MLE, ETS/UCM/DFM/Markov-Switching, VAR/SVAR/VECM/Johansen/Local Projections, STL/MSTL/HP, Unit Root & Cointegration, ARCH/GARCH/EGARCH/GJR/TARCH/APARCH/FIGARCH/MIDAS/DCC-GARCH, Realized Vol, TS Bootstrap & MCS | W2 |
-| `domain` | `so-survival` | Kaplan-Meier, Nelson-Aalen, weighted/stratified Log-Rank, Cox PH (Breslow/Efron ties, strata, time-varying covariates, penalized Cox, Schoenfeld/martingale residuals), Parametric AFT, Fine-Gray competing risks | W3 |
-| `domain` | `so-multivar` | PCA/PPCA/SparsePCA, EFA/CFA, CCA, Structural Equation Modeling (SEM), GMM/EM, MANOVA, Elliptical/Archimedean/Vine Copulas, Extreme Value Theory (GEV/GPD/POT) | W3 |
-| `domain` | `so-learners` | Pure-Rust zero-FFI nuisance learners: CV Penalized Linear, Splines/Basis, CART, Honest RF, GRF Causal/Quantile/IV Forests, Histogram GBDT + extensible `NuisanceLearner` trait | W3 |
-| `domain` | `so-causal` | SCM/DAG (`d`-separation, backdoor/frontdoor/IV/`do`-calculus ID, refuters, E-value, Cinelli-Hazlett), Matching/IPW/AIPW/TMLE, DoubleML (PLR/PLIV/IRM/IIVM/DiD/SSM), Heterogeneous CATE (Linear/Sparse/NonParam/CausalForest DML, DR/OrthoForest/Meta-learners), PolicyTree, BLP/GATES | W4 |
-| `domain` | `so-bayes` | Pure-Rust first-class PPL DSL, Bijectors, Rayon-parallel NUTS/HMC/Slice/MH/SMC, Mean-Field & Full-Rank ADVI, Pathfinder, Laplace, rank-normalized $\hat{R}$, Bulk/Tail ESS, MCSE, BFMI, PSIS-LOO, WAIC, Posterior Predictive Checks (PPC) | W5 |
-| `surface` | `statoxide` | Pure-Rust first-class umbrella crate re-exporting unified APIs with granular Cargo features (`stats`, `reg`, `panel`, `tsa`, `survival`, `multivar`, `learners`, `causal`, `bayes`, `full`) | W0–W5 |
-| `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) binding directly to kernel/domain crates with zero-copy NumPy buffer & Arrow PyCapsule interop, GIL-free Rust execution, and optional Python `NuisanceLearner` callback adapter | W0–W5 |
+| `kernel` | `so-core` | `SoError`/`SoResult`, zero-copy `ColumnView`/`TableView` & `Weights`, `MissingPolicy`, deterministic stream-splittable `SoRng`, unified inference/covariance/summary contracts | W1 |
+| `kernel` | `so-special` | Audited pure-Rust `libm`-backed special functions (gamma/beta/polygamma/erf/Bessel/Lambert $W$/Wright $\omega$/zeta/non-central tail CDFs & inverses, Gauss–Kronrod quadrature, Bluestein FFT); zero `statrs` | W1 |
+| `kernel` | `so-linalg` | Single authoritative `faer` dense & sparse linalg backend (pivoted QR, SVD, Cholesky, LU, symmetric eigen, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, CG-accelerated weighted HDFE) | W1 |
+| `kernel` | `so-autodiff` | Pure-Rust forward-mode `Dual`/`HyperDual` and static compiled reverse-mode `CompiledGraph` with fused likelihood nodes, Cholesky pullback, exact Forward-over-Reverse HVP, zero-alloc `EvalWorkspace`, and `ComputeBackend` trait | W1 |
+| `kernel` | `so-optim` | Brent/Golden 1D solvers, Strong Wolfe/Armijo line search, Nelder–Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Steihaug–Toint Trust-Region Newton-CG, QR Levenberg–Marquardt, QR-IRLS, Strong-Rules ElasticNet CD, FISTA, Mehrotra Interior-Point LP/Quantile LP/QP | W1 |
+| `kernel` | `so-dist` | 55 probability distributions (33 continuous, 14 discrete, 8 multivariate/matrix-variate) with tail-preserving log-PDF/PMF, CDF/SF/PPF/ISF, moments, entropy, exact samplers, 9 unconstrained `Bijector` transforms, and `so-autodiff` log-density lowering | W1 |
+| `kernel` | `so-formula` | R/Wilkinson formula AST, categorical contrasts (`Treatment`/`Sum`/`Helmert`/`Poly`), clamped B-splines & QR-projected natural cubic splines, HDFE blocks (`\| fe1 + fe2`), IV blocks (`\| (endo ~ inst)`), `lme4` mixed-effects random terms, and zero-leakage stateful `FormulaEncoding` | W1 |
+| `domain` | `so-stats` | Descriptive & robust stats (`R1`–`R9`, $S_n$/$Q_n$, Huber), Box–Cox/Yeo–Johnson, entropy, correlation (Pearson/Spearman/Kendall/Somers' $D$/Chatterjee $\xi$/dCor/HSIC), parametric/normality/GoF/ANOVA & Tukey/Games–Howell/Dunnett, nonparametric/contingency/proportion/TOST tests, Cohen/Fleiss $\kappa$, meta-analysis, multiple testing (9 methods + Romano–Wolf), FFT-KDE, deterministic resampling, A/B experimentation (CUPED/Lin CUPAC/ratio/mSPRT/Lan–DeMets), Conformal Prediction | W2 |
+| `domain` | `so-reg` | OLS/WLS/GLS/GLSAR/RLS/Rolling/Recursive LS, GLM (9 families, AME/MEM), GEE (QIC) & Beta Regression, Discrete/Count/Tobit/Heckman, Robust M/MM, QuantReg (interior-point LP), `lme4`-profiled MixedLM & AGQ GLMM, Ridge/ElasticNet/Debiased Lasso, LOWESS/KernelReg/Reinsch Splines/P-Spline GAM, unified HC0–HC4/HAC/Driscoll–Kraay/CGM multi-way Cluster/CR2/Wild Cluster Bootstrap SEs | W2 |
+| `domain` | `so-panel` | Multi-way weighted HDFE Panel OLS/WLS (`fixest`-style formulas & nested-FE cluster DOF), Panel RE/FD/Between/Pooled, Hausman & Pesaran CD, Dynamic Panel GMM (Arellano–Bond/Blundell–Bond + Windmeijer SEs), IV (2SLS/LIML/Fuller/GMM/CUE/JIVE/UJIVE + CD/KP/AR/GMM $C$-statistics), Fama–MacBeth, SUR/3SLS, Staggered DiD (Callaway–Sant'Anna, Sun–Abraham, Borusyak–Jaravel–Spiess + HonestDiD), Synthetic Control/SDID/ASCM, Sharp/Fuzzy CCT RDD & CJM density test, Event Study | W3 |
+| `domain` | `so-tsa` | ACF/PACF/CCF, Yule–Walker/Burg, BDS, Unit Root & Cointegration (ADF/KPSS/PP/DF-GLS/ZA/VR/EG/PO + DOLS/FMOLS/CCR), STL/MSTL/HP/BK/CF/Hamilton & Welch PSD, Durbin–Koopman Kalman Filter/Smoother/Simulation Smoother, UCM/DFM, ARIMA/SARIMAX/Auto-ARIMA/ETS/Theta, VAR/SVAR/VECM/Johansen/Local Projections, Markov Switching, ARCH/GARCH/EGARCH/GJR/TARCH/APARCH/FIGARCH/EWMA/DCC-GARCH (QML SEs), Realized Vol/Jump tests, Block/Stationary Bootstraps, SPA & MCS | W3 |
+| `domain` | `so-learners` | Pure-Rust zero-FFI nuisance learners: weighted SVD Ridge, ElasticNet CV, Penalized Logit, Spline GAM, CART, Honest RF, GRF Regression/Quantile/Causal/IV Forests (BLB SEs), 256-bin Histogram GBDT + object-safe `Predictor`/`ProbPredictor`/`RegressorFactory`/`ClassifierFactory` traits | W4 |
+| `domain` | `so-causal` | SCM/DAG (`CausalGraph` ADMG, $m$-separation, backdoor/frontdoor/IV/complete Shpitser–Pearl `ID` + Hedge certificates, 5 refuters, E-value, Cinelli–Hazlett & DML sensitivity bounds), Matching/IPW/AIPW/TMLE, DoubleML (PLR/PLIV/IRM/IIVM/DiD/DiD-CS/SSM/APO + Multiplier Bootstrap), Heterogeneous CATE (`LinearDml`, `SparseLinearDml`, `NonParamDml`, `CausalForestDml`, `DrLearner`, `RLearner`, S/T/X-Learners), `PolicyTree`, BLP/GATES/Qini/AUTOC | W4 |
+| `domain` | `so-survival` | Kaplan–Meier (Greenwood/log-log CI, Brookmeyer–Crowley median, RMST), Nelson–Aalen, Fleming–Harrington, weighted/stratified Log-Rank & Trend test, Cox PH (Breslow/Efron/Exact ties, strata, time-varying Andersen–Gill, penalized Cox, Lin–Wei SEs, Schoenfeld/martingale residuals, `cox_zph_test`), Parametric AFT (6 families) & Royston–Parmar splines, Aalen–Johansen CIF & Fine–Gray competing risks, Fenwick Harrell/Uno $C$-index, IPCW Brier/IBS & time-dependent AUC | W5 |
+| `domain` | `so-multivar` | PCA/RandomizedPCA/PPCA/SparsePCA, FastICA, NIPALS PLS, EFA (ML/PAF/MinRes + rotations), regularized CCA, `lavaan`-syntax Structural Equation Modeling (RAM analytic gradients, Satorra–Bentler robust SEs, MIs), Hotelling $T^2$/MANOVA/Box's $M$/Mardia/HZ, LDA/QDA, parallel GMM-EM, Ledoit–Wolf/OAS/Graphical Lasso, Elliptical/Archimedean/Vine Copulas, Extreme Value Theory (GEV/GPD/return levels/MRL/Hill/Pickands) | W5 |
+| `domain` | `so-bayes` | Pure-Rust first-class PPL DSL (`ModelBuilder` &rarr; 3-tape `CompiledBayesModel`), Bijectors, Rayon-parallel dynamic multinomial NUTS/HMC/Slice/MH/SMC, Mean-Field & Full-Rank ADVI, multi-path Pathfinder, exact-HVP Laplace, rank-normalized $\hat{R}$, Bulk/Tail ESS, MCSE, HDI/ETI, BFMI, PSIS-LOO, WAIC, Stacking, Bayes Factors & Posterior Predictive Checks (PPC) | W5 |
+| `surface` | `statoxide` | Pure-Rust first-class umbrella crate re-exporting all 16 kernel/domain crates & **753** curated `prelude` symbols behind granular Cargo features (`kernel`, `domain`, `full`, and 15 per-crate flags) | W1–W5 |
+| `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) exposing **535** unique symbols across **14** submodules + `statoxide.bayes_dsl.Model` (`so.bayes_dsl`), zero-copy NumPy buffer & Arrow PyCapsule interop, GIL-free Rust execution, and optional Python `NuisanceLearner` callback adapter | W1–W5 |
 
 Dependency boundaries and forbidden crates are checked automatically by [tools/check_policy.py](../../../tools/check_policy.py) against [tools/policy.toml](../../../tools/policy.toml), while license and advisory rules are gated by [deny.toml](../../../deny.toml).
 
@@ -159,10 +159,10 @@ StatOxide deliberately **does not** ship a toy DataFrame implementation. Both Ru
 
 ### Rust Zero-Copy Views (`so-core`)
 All statistical estimators consume borrowed columnar or matrix views:
-- **`ColumnView<'a, T>`**: Borrowed contiguous slice (`&'a [T]`) plus an optional bit-packed validity mask (`ValidityMask<'a>`) and logical metadata (column name, categorical dictionary/levels).
-- **`TableView<'a>`**: Named collection of length-aligned `ColumnView`s consumed directly by `so-formula` and tabular estimators.
-- **Matrix views (`so-linalg`)**: Contiguous column-major or row-major `f64` slices wrapped directly as `faer::MatRef<'a, f64>` without copying whenever memory layout permits.
-- **Missingness policy**: Missing values (`null` masks, `NaN`, or non-finite inputs) are handled explicitly via configured `MissingPolicy` (`Error`, `DropListwise`, or model-native handling such as Kalman missing observations)—never silently coerced.
+- **`ColumnView<'a>`**: Typed zero-copy borrowed column enum with four variants: `F64(&'a [f64])`, `I64(&'a [i64])`, `Bool(&'a [bool])`, and `Categorical { codes: &'a [i32], levels: &'a [String] }` (paired with serializable owned counterpart `OwnedColumn`).
+- **`TableView<'a>`**: Insertion-order-preserving (`IndexMap`) named collection of equal-length `ColumnView<'a>` entries consumed directly by `so-formula` and tabular estimators (paired with owned `Table`).
+- **Matrix views (`so-linalg`)**: Contiguous column-major or strided row-major `f64` slices wrapped directly as `faer::MatRef<'a, f64>` without copying whenever memory layout permits.
+- **Missingness policy (`MissingPolicy`)**: Missing values (`NaN`, non-finite inputs, or negative categorical sentinel codes) are handled explicitly via `MissingPolicy::{Propagate, Omit, Raise}`—or model-native missing observation masks in Kalman state-space filtering—never silently coerced.
 
 ### Python Zero-Copy Interop (`so-py` / `py-statoxide/`)
 `so-py` targets **`abi3-py311`** for broad wheel compatibility across Python 3.11+ without per-minor-version rebuilds:
@@ -194,7 +194,7 @@ Different statistical families have fundamentally different computational profil
 
 ### 4.4 Dual-Mode Nuisance Learners (`so-learners` + `so-py`)
 - **Pure-Rust First-Class Learners (`so-learners`)**: Cross-validated penalized regression, splines/basis expansions, CART, Honest Random Forests, Generalized Random Forests (Causal/Quantile/IV Forests), and Histogram GBDT written in 100% pure Rust (zero C++ FFI).
-- **Extensible `NuisanceLearner` Trait**: `so-causal` interacts with nuisance estimators strictly through a trait boundary, allowing pure-Rust speed by default while enabling `so-py` to wrap user-provided Python estimators (e.g., scikit-learn compatible fit/predict callables) via a thin GIL-aware adapter when desired.
+- **Extensible Learner Traits (`RegressorFactory` / `ClassifierFactory`):** `so-causal` interacts with nuisance estimators strictly through object-safe `Send + Sync` trait boundaries (`Predictor`, `ProbPredictor`, `RegressorFactory`, `ClassifierFactory`), allowing pure-Rust speed by default while enabling `so-py` to wrap user-provided Python estimators (e.g., scikit-learn compatible fit/predict callables) via a thin GIL-aware callback adapter when desired.
 
 ---
 
@@ -211,7 +211,7 @@ Classical, econometric, panel, time-series, survival, and multivariate estimator
    - `.summary()` — Structured summary table (text/markdown/JSON/structured fields) with coefficients, standard errors, test statistics, $p$-values, confidence intervals, and fit criteria.
    - `.predict(...)` — Point predictions, linear predictors, and confidence/prediction intervals on new data.
    - `.conf_int(alpha)` — Exact or asymptotic confidence intervals.
-   - `.vcov(VcovKind)` — Post-estimation variance-covariance re-computation without refitting (classical, HC0–HC3, Newey-West/Bartlett/Parzen HAC, Driscoll-Kraay, one-way & multi-way cluster-robust).
+   - `.vcov(VcovKind)` — Post-estimation variance-covariance re-computation without refitting (classical, HC0–HC4, Newey-West/Parzen/Quadratic Spectral HAC, Driscoll-Kraay, one-way & multi-way cluster-robust, Bell-McCaffrey CR2, Wild Cluster Bootstrap).
    - `.diagnostics()` — Model-specific residuals, influence metrics, conditioning/rank flags, and goodness-of-fit tests.
 
 ### Natural Domain DSLs
@@ -220,11 +220,11 @@ Where linear tabular specs are unnatural, StatOxide provides first-class domain 
 - **Probabilistic Programming DSL (`so-bayes`)**: Declarative random-variable graph compiled onto `so-autodiff` with automatic support bijectors, prior/posterior predictive sampling, and ArviZ-grade trace diagnostics.
 
 ### Surface Synchronization Contract
-Every vertical delivery wave (**Waves 1–5**) enforces strict surface parity:
-1. Domain crate ships with full Rust API, rustdoc, and offline oracle parity tests.
-2. `statoxide` exposes the domain cleanly behind its matching Cargo feature flag.
-3. `so-py` exposes the matching thin Python facade over zero-copy NumPy/Arrow inputs and runs end-to-end Python parity & benchmark checks.
-4. No statistical algorithm is ever implemented exclusively in `so-py`.
+All five vertical delivery waves (**Waves 1–5**, shipped in `0.4.0`) enforce strict surface parity:
+1. Every kernel and domain crate ships with a first-class Rust API, rustdoc, unit tests, and offline integration/oracle tests.
+2. `statoxide` exposes all 16 kernel and domain crates cleanly behind granular Cargo feature flags alongside **753** curated `prelude` symbols.
+3. `so-py` exposes **535** unique Python symbols across **14** submodules plus `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) over zero-copy NumPy/Arrow inputs, verified by AST-checked `.pyi` stubs (`py.typed`), **597 live oracle tests (0 xfail)**, and **5** `--release` benchmark scripts.
+4. Zero statistical algorithms are implemented exclusively in `so-py`.
 
 ---
 

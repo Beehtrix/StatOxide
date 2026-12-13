@@ -2,10 +2,15 @@
 name = "so-formula"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/so-formula"
+readme = "README.md"
 description = "First-principles Wilkinson-Rogers formula compiler, categorical contrasts, spline bases, and stateful design matrix materializer for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["formula", "wilkinson", "splines", "design-matrix", "statistics"]
 
 [dependencies]
 indexmap.workspace = true

@@ -1,15 +1,65 @@
-//! Pure-Rust umbrella facade for the StatOxide statistical computing workspace.
+//! Pure-Rust umbrella facade for the **StatOxide** statistical computing ecosystem.
 //!
-//! Re-exports all 16 workspace `kernel` and `domain` crates under feature-gated
-//! modules along with a curated [`prelude`] of high-frequency traits, models,
-//! and statistical procedures:
+//! StatOxide is organized as an acyclic three-tier workspace (`kernel` → `domain` → `surface`).
+//! This crate re-exports all 16 `kernel` and `domain` crates behind granular Cargo feature flags
+//! together with a curated [`prelude`] of high-frequency types, estimators, and inference contracts.
 //!
-//! - **Kernel (`kernel`):** `core` (always enabled), `special`, `linalg`,
-//!   `autodiff`, `optim`, `dist`, `formula`
-//! - **Modeling Domains (`domain`):** `stats`, `reg`, `panel`, `tsa`,
-//!   `learners`, `causal`, `survival`, `multivar`, `bayes`
+//! # Architecture & Feature Flags
+//!
+//! By default (`default = ["full"]`), all kernel and domain crates are enabled. Disable default
+//! features to compile only the domains you need:
+//!
+//! ```toml
+//! [dependencies]
+//! statoxide = { version = "0.4.0", default-features = false, features = ["reg", "stats"] }
+//! ```
+//!
+//! | Feature | Tier | Crate | Scope |
+//! | :--- | :--- | :--- | :--- |
+//! | *(always on)* | `kernel` | `so-core` | Errors, policies, `SoRng`, zero-copy `TableView`, inference contracts |
+//! | `full` *(default)* | umbrella | `kernel` + `domain` | Enables all 16 kernel and domain crates |
+//! | `kernel` | `kernel` | all 7 kernel crates | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula` |
+//! | `domain` | `domain` | all 9 domain crates | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` |
+//! | `special` | `kernel` | `so-special` | Pure-Rust special functions, tail-accurate inverses, quadrature, FFT |
+//! | `linalg` | `kernel` | `so-linalg` | Dense/sparse/banded linear algebra (`faer`), Lyapunov/Sylvester, HDFE |
+//! | `autodiff` | `kernel` | `so-autodiff` | Forward dual/hyper-dual numbers & static compiled reverse-mode AD |
+//! | `optim` | `kernel` | `so-optim` | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, IPM LP/QP |
+//! | `dist` | `kernel` | `so-dist` | Continuous, discrete, multivariate distributions, bijectors, AD log-pdfs |
+//! | `formula` | `kernel` | `so-formula` | Wilkinson-Rogers formula compiler, contrasts, B-spline & natural splines |
+//! | `stats` | `domain` | `so-stats` | Descriptive stats, hypothesis/GoF tests, multiple testing, FFT KDE, conformal |
+//! | `reg` | `domain` | `so-reg` | OLS/WLS/GLS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
+//! | `panel` | `domain` | `so-panel` | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
+//! | `tsa` | `domain` | `so-tsa` | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC |
+//! | `learners` | `domain` | `so-learners` | Pure-Rust CART, Honest RF, GRF (Causal/Quantile/IV), Histogram GBDT |
+//! | `causal` | `domain` | `so-causal` | SCM/ADMG Shpitser-Pearl ID, DoWhy refuters, IPW/AIPW/TMLE, DoubleML, CATE, PolicyTree |
+//! | `survival` | `domain` | `so-survival` | Kaplan-Meier, Nelson-Aalen, weighted log-rank, Cox PH/TV, AFT, Royston-Parmar, Fine-Gray |
+//! | `multivar` | `domain` | `so-multivar` | PCA/PPCA/SparsePCA, EFA, CCA, lavaan-style SEM, MANOVA, GMM, glasso, copulas, EVT |
+//! | `bayes` | `domain` | `so-bayes` | PPL, NUTS/HMC/Slice/MH, ADVI, Pathfinder, Laplace, SMC, ArviZ diagnostics & PSIS-LOO |
+//!
+//! # Quickstart
+//!
+//! ```rust
+//! # #[cfg(feature = "reg")]
+//! # fn main() -> statoxide::SoResult<()> {
+//! use statoxide::prelude::*;
+//!
+//! let table = Table::from_columns([
+//!     ("y", OwnedColumn::F64(vec![3.1, 4.9, 7.2, 8.8, 11.1, 13.0])),
+//!     ("x", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+//! ])?;
+//!
+//! let fit = OlsModel::fit_formula("y ~ x", &table.as_view(), MissingPolicy::Raise)?;
+//! assert!((fit.coefficients[0] - 1.0).abs() < 0.1);
+//! assert!((fit.coefficients[1] - 2.0).abs() < 0.05);
+//! assert!(!fit.summary().to_markdown().is_empty());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reg"))]
+//! # fn main() {}
+//! ```
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
     not(test),
     deny(
@@ -28,48 +78,63 @@ pub use so_core as core;
 pub use so_core::{MissingPolicy, SoError, SoResult, VERSION};
 
 #[cfg(feature = "special")]
+#[cfg_attr(docsrs, doc(cfg(feature = "special")))]
 pub use so_special as special;
 
 #[cfg(feature = "linalg")]
+#[cfg_attr(docsrs, doc(cfg(feature = "linalg")))]
 pub use so_linalg as linalg;
 
 #[cfg(feature = "autodiff")]
+#[cfg_attr(docsrs, doc(cfg(feature = "autodiff")))]
 pub use so_autodiff as autodiff;
 
 #[cfg(feature = "optim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "optim")))]
 pub use so_optim as optim;
 
 #[cfg(feature = "dist")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dist")))]
 pub use so_dist as dist;
 
 #[cfg(feature = "formula")]
+#[cfg_attr(docsrs, doc(cfg(feature = "formula")))]
 pub use so_formula as formula;
 
 #[cfg(feature = "stats")]
+#[cfg_attr(docsrs, doc(cfg(feature = "stats")))]
 pub use so_stats as stats;
 
 #[cfg(feature = "reg")]
+#[cfg_attr(docsrs, doc(cfg(feature = "reg")))]
 pub use so_reg as reg;
 
 #[cfg(feature = "panel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "panel")))]
 pub use so_panel as panel;
 
 #[cfg(feature = "tsa")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tsa")))]
 pub use so_tsa as tsa;
 
 #[cfg(feature = "learners")]
+#[cfg_attr(docsrs, doc(cfg(feature = "learners")))]
 pub use so_learners as learners;
 
 #[cfg(feature = "causal")]
+#[cfg_attr(docsrs, doc(cfg(feature = "causal")))]
 pub use so_causal as causal;
 
 #[cfg(feature = "survival")]
+#[cfg_attr(docsrs, doc(cfg(feature = "survival")))]
 pub use so_survival as survival;
 
 #[cfg(feature = "multivar")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multivar")))]
 pub use so_multivar as multivar;
 
 #[cfg(feature = "bayes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bayes")))]
 pub use so_bayes as bayes;
 
 /// Curated prelude re-exporting high-frequency StatOxide kernel and domain types.

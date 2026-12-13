@@ -579,6 +579,7 @@ impl PyVar {
         self.abs()
     }
 
+    /// Differentiable exponential `exp(self)`.
     fn exp(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -586,6 +587,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable natural logarithm `ln(self)`.
     fn ln(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -593,6 +595,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable `ln(1 + self)`.
     fn ln_1p(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -600,6 +603,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable square root `sqrt(self)`.
     fn sqrt(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -607,6 +611,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable square `self^2`.
     fn square(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -614,6 +619,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable absolute value `|self|`.
     fn abs(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -621,6 +627,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable hyperbolic tangent `tanh(self)`.
     fn tanh(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -628,6 +635,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable logistic sigmoid `1 / (1 + exp(-self))`.
     fn expit(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -635,6 +643,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable softplus `ln(1 + exp(self))`.
     fn softplus(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -642,6 +651,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable logit `ln(self / (1 - self))`.
     fn logit(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -649,6 +659,7 @@ impl PyVar {
         Ok(Self::from_param(&self.builder, Param::from(out)))
     }
 
+    /// Differentiable log-gamma function `ln Gamma(self)`.
     fn lgamma(&self) -> PyResult<Self> {
         let mut mb = lock_builder(&self.builder)?;
         let a = resolve_single_var!(mb, self.param);
@@ -669,7 +680,9 @@ struct PyModelBuilder {
 
 #[pymethods]
 impl PyModelBuilder {
+    /// Create a new empty probabilistic programming `ModelBuilder`.
     #[new]
+    #[pyo3(signature = ())]
     fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(ModelBuilder::new())),
@@ -678,6 +691,7 @@ impl PyModelBuilder {
 
     // ---- Scalar Priors ----
 
+    /// Add an unconstrained Normal(`mu`, `sigma`) scalar prior variable.
     #[pyo3(signature = (name, mu = None, sigma = None))]
     fn normal(
         &self,
@@ -699,6 +713,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a positive HalfNormal(`sigma`) scalar prior variable.
     #[pyo3(signature = (name, sigma = None))]
     fn half_normal(&self, name: &str, sigma: Option<&Bound<'_, PyAny>>) -> PyResult<PyVar> {
         let sig_p = match sigma {
@@ -711,6 +726,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add an unconstrained Student-t(`df`, `loc`, `scale`) scalar prior variable.
     #[pyo3(signature = (name, df, loc = None, scale = None))]
     fn student_t(
         &self,
@@ -734,6 +750,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add an unconstrained Cauchy(`loc`, `scale`) scalar prior variable.
     #[pyo3(signature = (name, loc = None, scale = None))]
     fn cauchy(
         &self,
@@ -755,6 +772,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a positive HalfCauchy(`scale`) scalar prior variable.
     #[pyo3(signature = (name, scale = None))]
     fn half_cauchy(&self, name: &str, scale: Option<&Bound<'_, PyAny>>) -> PyResult<PyVar> {
         let sc_p = match scale {
@@ -767,6 +785,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a positive Exponential(`rate`) scalar prior variable.
     #[pyo3(signature = (name, rate = None))]
     fn exponential(&self, name: &str, rate: Option<&Bound<'_, PyAny>>) -> PyResult<PyVar> {
         let rt_p = match rate {
@@ -779,6 +798,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a positive Gamma(`shape`, `rate`) scalar prior variable.
     #[pyo3(signature = (name, shape, rate = None))]
     fn gamma(
         &self,
@@ -797,6 +817,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a positive InverseGamma(`shape`, `scale`) scalar prior variable.
     #[pyo3(signature = (name, shape, scale = None))]
     fn inverse_gamma(
         &self,
@@ -815,6 +836,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a unit-interval Beta(`alpha`, `beta`) scalar prior variable.
     #[pyo3(signature = (name, alpha = None, beta = None))]
     fn beta(
         &self,
@@ -836,6 +858,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a positive LogNormal(`mu`, `sigma`) scalar prior variable.
     #[pyo3(signature = (name, mu = None, sigma = None))]
     fn log_normal(
         &self,
@@ -857,6 +880,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add a bounded Uniform(`low`, `high`) scalar prior variable.
     #[pyo3(signature = (name, low = 0.0, high = 1.0))]
     fn uniform(&self, name: &str, low: f64, high: f64) -> PyResult<PyVar> {
         let h = lock_builder(&self.inner)?
@@ -865,6 +889,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(h)))
     }
 
+    /// Add an unconstrained Laplace(`loc`, `scale`) scalar prior variable.
     #[pyo3(signature = (name, loc = None, scale = None))]
     fn laplace(
         &self,
@@ -888,6 +913,7 @@ impl PyModelBuilder {
 
     // ---- Vector & Structured Priors ----
 
+    /// Add a length-`dim` vector of i.i.d. Normal(`mu`, `sigma`) priors.
     #[pyo3(signature = (name, dim, mu = None, sigma = None))]
     fn normal_vec(
         &self,
@@ -914,6 +940,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a strictly increasing length-`dim` ordered vector with Normal(`mu`, `sigma`) prior.
     #[pyo3(signature = (name, dim, mu = None, sigma = None))]
     fn ordered_normal(
         &self,
@@ -940,6 +967,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a length-`dim` vector of positive HalfNormal(`sigma`) priors.
     #[pyo3(signature = (name, dim, sigma = None))]
     fn half_normal_vec(
         &self,
@@ -961,6 +989,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a length-`dim` vector of i.i.d. Student-t(`df`, `loc`, `scale`) priors.
     #[pyo3(signature = (name, dim, df, loc = None, scale = None))]
     fn student_t_vec(
         &self,
@@ -989,6 +1018,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a length-`dim` vector of positive Exponential(`rate`) priors.
     #[pyo3(signature = (name, dim, rate = None))]
     fn exponential_vec(
         &self,
@@ -1010,6 +1040,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a length-`dim` vector of positive Gamma(`shape`, `rate`) priors.
     #[pyo3(signature = (name, dim, shape, rate = None))]
     fn gamma_vec(
         &self,
@@ -1033,6 +1064,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a length-`dim` vector of unit-interval Beta(`alpha`, `beta`) priors.
     #[pyo3(signature = (name, dim, alpha = None, beta = None))]
     fn beta_vec(
         &self,
@@ -1059,6 +1091,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add a probability-simplex Dirichlet(`alpha`) prior vector.
     #[pyo3(signature = (name, alpha))]
     fn dirichlet(&self, name: &str, alpha: &Bound<'_, PyAny>) -> PyResult<Vec<PyVar>> {
         if let Ok(ah) = Array1F64::extract(alpha) {
@@ -1083,6 +1116,7 @@ impl PyModelBuilder {
             .collect())
     }
 
+    /// Add an LKJ(`eta`) prior over a `dim x dim` lower-triangular correlation Cholesky factor.
     #[pyo3(signature = (name, dim, eta = None))]
     fn lkj_cholesky(
         &self,
@@ -1106,6 +1140,7 @@ impl PyModelBuilder {
 
     // ---- Algebra & Deterministics ----
 
+    /// Insert a finite scalar constant node into the model graph.
     #[pyo3(signature = (val,))]
     fn constant(&self, val: f64) -> PyResult<PyVar> {
         if !val.is_finite() {
@@ -1117,6 +1152,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(v)))
     }
 
+    /// Compute the differentiable inner product of two equal-length variable sequences.
     #[pyo3(signature = (a, b))]
     fn dot(&self, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<PyVar> {
         let pa = extract_param_seq(&self.inner, a)?;
@@ -1128,6 +1164,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(out)))
     }
 
+    /// Compute the differentiable weighted linear combination `sum_i weights[i] * vars[i]`.
     #[pyo3(signature = (weights, vars))]
     fn linear_combination(
         &self,
@@ -1143,6 +1180,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(out)))
     }
 
+    /// Sum a sequence of graph variables or constants.
     #[pyo3(signature = (vars,))]
     fn sum(&self, vars: &Bound<'_, PyAny>) -> PyResult<PyVar> {
         let pv = extract_param_seq(&self.inner, vars)?;
@@ -1152,6 +1190,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(out)))
     }
 
+    /// Compute the numerically stable differentiable `ln(sum(exp(vars)))`.
     #[pyo3(signature = (vars,))]
     fn logsumexp(&self, vars: &Bound<'_, PyAny>) -> PyResult<PyVar> {
         let pv = extract_param_seq(&self.inner, vars)?;
@@ -1161,6 +1200,7 @@ impl PyModelBuilder {
         Ok(PyVar::from_param(&self.inner, Param::from(out)))
     }
 
+    /// Record a named deterministic node to be evaluated and stored in posterior draws.
     #[pyo3(signature = (name, var))]
     fn deterministic(&self, name: &str, var: &Bound<'_, PyAny>) -> PyResult<PyVar> {
         let p = extract_param(&self.inner, var)?;
@@ -1172,6 +1212,7 @@ impl PyModelBuilder {
 
     // ---- Observations & Potentials ----
 
+    /// Attach a Normal(`mu`, `sigma`) observation likelihood for data `y`.
     #[pyo3(signature = (name, mu, sigma, y))]
     fn observe_normal(
         &self,
@@ -1216,6 +1257,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Normal(`mu`, `sigma`) observation likelihood with fixed known SDs `sigma`.
     #[pyo3(signature = (name, mu, sigma, y))]
     fn observe_normal_known_sd(
         &self,
@@ -1235,6 +1277,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a fused linear-Gaussian regression likelihood `y ~ Normal(X @ beta + intercept, sigma)`.
     #[pyo3(signature = (name, x, beta, sigma, y, intercept = None))]
     fn observe_linear_normal(
         &self,
@@ -1265,6 +1308,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Bernoulli(`p`) observation likelihood for binary outcomes `y`.
     #[pyo3(signature = (name, p, y))]
     fn observe_bernoulli(
         &self,
@@ -1280,6 +1324,7 @@ impl PyModelBuilder {
         mb.observe_bernoulli(name, pv, ys).map_err(so_err_to_py)
     }
 
+    /// Attach a Binomial(`n_trials`, `p`) observation likelihood for `k` successes.
     #[pyo3(signature = (name, n_trials, p, k))]
     fn observe_binomial(
         &self,
@@ -1295,6 +1340,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Bernoulli-logit(`logit_p`) observation likelihood for binary outcomes `y`.
     #[pyo3(signature = (name, logit_p, y))]
     fn observe_bernoulli_logit(
         &self,
@@ -1311,6 +1357,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a fused logistic regression likelihood `y ~ Bernoulli(expit(X @ beta + intercept))`.
     #[pyo3(signature = (name, x, beta, y, intercept = None))]
     fn observe_linear_bernoulli_logit(
         &self,
@@ -1339,6 +1386,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Poisson(`exp(log_rate)`) observation likelihood for count data `y`.
     #[pyo3(signature = (name, log_rate, y))]
     fn observe_poisson_log(
         &self,
@@ -1355,6 +1403,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a fused log-linear Poisson likelihood `y ~ Poisson(exp(X @ beta + intercept))`.
     #[pyo3(signature = (name, x, beta, y, intercept = None))]
     fn observe_linear_poisson_log(
         &self,
@@ -1383,6 +1432,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Student-t(`df`, `loc`, `scale`) observation likelihood for data `y`.
     #[pyo3(signature = (name, df, loc, scale, y))]
     fn observe_student_t(
         &self,
@@ -1403,6 +1453,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach an Exponential(`rate`) observation likelihood for positive data `y`.
     #[pyo3(signature = (name, rate, y))]
     fn observe_exponential(
         &self,
@@ -1419,6 +1470,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Gamma(`shape`, `rate`) observation likelihood for positive data `y`.
     #[pyo3(signature = (name, shape, rate, y))]
     fn observe_gamma(
         &self,
@@ -1437,6 +1489,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Beta(`alpha`, `beta`) observation likelihood for unit-interval data `y`.
     #[pyo3(signature = (name, alpha, beta, y))]
     fn observe_beta(
         &self,
@@ -1456,6 +1509,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Attach a Multinomial(`probs`) observation likelihood for category `counts`.
     #[pyo3(signature = (name, probs, counts))]
     fn observe_multinomial(
         &self,
@@ -1471,6 +1525,7 @@ impl PyModelBuilder {
             .map_err(so_err_to_py)
     }
 
+    /// Add an arbitrary differentiable log-density potential term `var` to the joint log-posterior.
     #[pyo3(signature = (name, var))]
     fn add_potential(&self, name: &str, var: &Bound<'_, PyAny>) -> PyResult<()> {
         let p = extract_param(&self.inner, var)?;
@@ -1480,6 +1535,7 @@ impl PyModelBuilder {
         Ok(())
     }
 
+    /// Compile the model graph into an immutable, thread-safe `CompiledModel`.
     fn compile(&self, py: Python<'_>) -> PyResult<PyCompiledModel> {
         let snapshot = lock_builder(&self.inner)?.clone();
         let compiled = py.detach(|| snapshot.compile()).map_err(so_err_to_py)?;
@@ -1500,26 +1556,31 @@ struct PyInferenceData {
 
 #[pymethods]
 impl PyInferenceData {
+    /// Names of constrained parameters and tracked deterministic variables.
     #[getter]
     fn param_names(&self) -> Vec<String> {
         self.idata.param_names.clone()
     }
 
+    /// Dimension of the unconstrained sampling space.
     #[getter]
     fn unconstrained_dim(&self) -> usize {
         self.idata.unconstrained_dim
     }
 
+    /// Number of independent chains.
     #[getter]
     fn n_chains(&self) -> usize {
         self.idata.n_chains
     }
 
+    /// Number of retained post-warmup draws per chain.
     #[getter]
     fn n_draws(&self) -> usize {
         self.idata.n_draws
     }
 
+    /// Number of warmup (adaptation) iterations discarded per chain.
     #[getter]
     fn n_warmup(&self) -> usize {
         self.idata.n_warmup
@@ -1631,26 +1692,31 @@ struct PyCompiledModel {
 
 #[pymethods]
 impl PyCompiledModel {
+    /// Names of constrained parameters and tracked deterministic variables.
     #[getter]
     fn param_names(&self) -> Vec<String> {
         self.model.param_names().to_vec()
     }
 
+    /// Names of unconstrained coordinates in the sampling space.
     #[getter]
     fn unconstrained_names(&self) -> Vec<String> {
         self.model.unconstrained_names().to_vec()
     }
 
+    /// Names of observed likelihood groups registered in the model.
     #[getter]
     fn obs_names(&self) -> Vec<String> {
         self.model.obs_names()
     }
 
+    /// Dimension of the unconstrained sampling space.
     #[getter]
     fn unconstrained_dim(&self) -> usize {
         self.model.unconstrained_dim()
     }
 
+    /// Total number of scalar observations attached to the model.
     #[getter]
     fn n_obs(&self) -> usize {
         self.model.n_obs()

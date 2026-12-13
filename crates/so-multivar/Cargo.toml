@@ -2,10 +2,15 @@
 name = "so-multivar"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles multivariate analysis, PCA/PPCA/SparsePCA, exploratory factor analysis, regularized CCA, lavaan-style RAM structural equation modeling (SEM), multivariate inference, discriminant analysis, Gaussian mixture models, shrinkage/sparse precision estimation, elliptical/Archimedean/vine copulas, and extreme value theory (GEV/GPD/Hill/Pickands) for StatOxide."
+documentation = "https://docs.rs/so-multivar"
+readme = "README.md"
+description = "Pure-Rust multivariate analysis for StatOxide: PCA/PPCA/SparsePCA, EFA, CCA, lavaan-style SEM, MANOVA, LDA/QDA, GMM, shrinkage/glasso covariance, elliptical/vine copulas, and GEV/GPD extreme value."
+categories = ["science", "mathematics"]
+keywords = ["multivariate", "pca", "sem", "copula", "extreme-value"]
 
 [dependencies]
 indexmap.workspace = true

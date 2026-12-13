@@ -1672,20 +1672,22 @@ fn fit_fine_gray<'py>(
 
 /// Compute Harrell's concordance index ($C$-index) in $O(n \log n)$ time.
 ///
-/// Follows the `lifelines` survival-score convention: higher `risk_scores`
-/// indicate longer predicted survival (e.g. predicted median survival or $-\eta_i$).
+/// Follows the `lifelines` survival-score convention: higher `predicted_scores`
+/// indicate longer predicted survival (e.g., predicted median survival or $-\eta_i$),
+/// in contrast to `uno_c_index` and `time_dependent_auc` which accept `risk_scores`
+/// (higher = higher hazard / shorter survival).
 #[pyfunction]
-#[pyo3(signature = (time, event, risk_scores))]
+#[pyo3(signature = (time, event, predicted_scores))]
 fn concordance_index(
     py: Python<'_>,
     time: &Bound<'_, PyAny>,
     event: &Bound<'_, PyAny>,
-    risk_scores: &Bound<'_, PyAny>,
+    predicted_scores: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
-    let sh = Array1F64::extract(risk_scores)?;
+    let sh = Array1F64::extract(predicted_scores)?;
     let ss = sh.as_slice()?;
     py.detach(|| so_survival::concordance_index(ts, &ev, ss))
         .map_err(so_err_to_py)
@@ -1693,18 +1695,23 @@ fn concordance_index(
 
 /// Compute Harrell's concordance index together with exact concordant, discordant,
 /// tied-risk, and total comparable pair counts.
+///
+/// Follows the `lifelines` survival-score convention: higher `predicted_scores`
+/// indicate longer predicted survival (e.g., predicted median survival or $-\eta_i$),
+/// in contrast to `uno_c_index` and `time_dependent_auc` which accept `risk_scores`
+/// (higher = higher hazard / shorter survival).
 #[pyfunction]
-#[pyo3(signature = (time, event, risk_scores))]
+#[pyo3(signature = (time, event, predicted_scores))]
 fn concordance_index_details<'py>(
     py: Python<'py>,
     time: &Bound<'py, PyAny>,
     event: &Bound<'py, PyAny>,
-    risk_scores: &Bound<'py, PyAny>,
+    predicted_scores: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
-    let sh = Array1F64::extract(risk_scores)?;
+    let sh = Array1F64::extract(predicted_scores)?;
     let ss = sh.as_slice()?;
     let res: ConcordanceResult = py
         .detach(|| so_survival::concordance_index_details(ts, &ev, ss))
@@ -1719,7 +1726,8 @@ fn concordance_index_details<'py>(
     Ok(out)
 }
 
-/// Compute Uno et al. (2011) IPCW-weighted concordance index (higher `risk_scores` = higher risk).
+/// Compute Uno et al. (2011) IPCW-weighted concordance index
+/// (higher `risk_scores` = higher hazard / shorter survival).
 #[pyfunction]
 #[pyo3(signature = (train_time, train_event, test_time, test_event, risk_scores, tau = None))]
 fn uno_c_index(
@@ -1793,7 +1801,8 @@ fn integrated_brier_score(
         .map_err(so_err_to_py)
 }
 
-/// Compute Hung–Chiang (2010) / Uno et al. (2007) IPCW cumulative/dynamic time-dependent ROC-AUC.
+/// Compute Hung–Chiang (2010) / Uno et al. (2007) IPCW cumulative/dynamic time-dependent ROC-AUC
+/// (higher `risk_scores` = higher hazard / shorter survival).
 #[pyfunction]
 #[pyo3(signature = (train_time, train_event, test_time, test_event, risk_scores, eval_time))]
 fn time_dependent_auc(

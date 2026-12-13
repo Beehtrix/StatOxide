@@ -438,26 +438,31 @@ fn complex_vec_to_pyarray1<'py>(
 
 type NodesWeights<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
 
+/// Natural logarithm of the absolute value of the gamma function `ln |Gamma(x)|`.
 #[pyfunction]
 fn lgamma<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::lgamma)
 }
 
+/// Digamma function `psi(x) = d/dx ln Gamma(x)`.
 #[pyfunction]
 fn digamma<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::digamma)
 }
 
+/// Trigamma function `psi_1(x) = d^2/dx^2 ln Gamma(x)`.
 #[pyfunction]
 fn trigamma<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::trigamma)
 }
 
+/// Polygamma function `psi_n(x) = d^(n+1)/dx^(n+1) ln Gamma(x)` of integer order `n`.
 #[pyfunction]
 fn polygamma<'py>(py: Python<'py>, n: u32, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, |v| so_special::polygamma(n, v))
 }
 
+/// Natural logarithm of the Beta function `ln B(a, b)`.
 #[pyfunction]
 fn lbeta<'py>(
     py: Python<'py>,
@@ -467,6 +472,7 @@ fn lbeta<'py>(
     eval_binary(py, a, b, so_special::lbeta)
 }
 
+/// Regularized lower incomplete gamma function `P(a, x)`.
 #[pyfunction]
 fn gammainc<'py>(
     py: Python<'py>,
@@ -476,6 +482,7 @@ fn gammainc<'py>(
     eval_binary(py, a, x, so_special::gammainc)
 }
 
+/// Regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)`.
 #[pyfunction]
 fn gammaincc<'py>(
     py: Python<'py>,
@@ -485,6 +492,7 @@ fn gammaincc<'py>(
     eval_binary(py, a, x, so_special::gammaincc)
 }
 
+/// Inverse of the regularized lower incomplete gamma function: solves `P(a, x) = p` for `x`.
 #[pyfunction]
 fn gammaincinv<'py>(
     py: Python<'py>,
@@ -494,6 +502,7 @@ fn gammaincinv<'py>(
     eval_binary(py, a, p, so_special::gammaincinv)
 }
 
+/// Inverse of the regularized upper incomplete gamma function: solves `Q(a, x) = q` for `x`.
 #[pyfunction]
 fn gammainccinv<'py>(
     py: Python<'py>,
@@ -503,6 +512,7 @@ fn gammainccinv<'py>(
     eval_binary(py, a, q, so_special::gammainccinv)
 }
 
+/// Regularized incomplete beta function `I_x(a, b)`.
 #[pyfunction]
 fn betainc<'py>(
     py: Python<'py>,
@@ -513,6 +523,7 @@ fn betainc<'py>(
     eval_ternary(py, a, b, x, so_special::betainc)
 }
 
+/// Complementary regularized incomplete beta function `1 - I_x(a, b)`.
 #[pyfunction]
 fn betaincc<'py>(
     py: Python<'py>,
@@ -523,6 +534,7 @@ fn betaincc<'py>(
     eval_ternary(py, a, b, x, so_special::betaincc)
 }
 
+/// Inverse of the regularized incomplete beta function: solves `I_x(a, b) = p` for `x`.
 #[pyfunction]
 fn betaincinv<'py>(
     py: Python<'py>,
@@ -533,6 +545,7 @@ fn betaincinv<'py>(
     eval_ternary(py, a, b, p, so_special::betaincinv)
 }
 
+/// Inverse of the complementary regularized incomplete beta function: solves `1 - I_x(a, b) = q`.
 #[pyfunction]
 fn betainccinv<'py>(
     py: Python<'py>,
@@ -543,56 +556,67 @@ fn betainccinv<'py>(
     eval_ternary(py, a, b, q, so_special::betainccinv)
 }
 
+/// Gauss error function `erf(x)`.
 #[pyfunction]
 fn erf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::erf)
 }
 
+/// Complementary error function `erfc(x) = 1 - erf(x)`.
 #[pyfunction]
 fn erfc<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::erfc)
 }
 
+/// Scaled complementary error function `exp(x^2) * erfc(x)`.
 #[pyfunction]
 fn erfcx<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::erfcx)
 }
 
+/// Inverse error function `erf^{-1}(y)` for `y` in `(-1, 1)`.
 #[pyfunction]
 fn erfinv<'py>(py: Python<'py>, y: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, y, so_special::erfinv)
 }
 
+/// Inverse complementary error function `erfc^{-1}(y)` for `y` in `(0, 2)`.
 #[pyfunction]
 fn erfcinv<'py>(py: Python<'py>, y: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, y, so_special::erfcinv)
 }
 
+/// Standard normal cumulative distribution function `Phi(x)`.
 #[pyfunction]
 fn norm_cdf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::norm_cdf)
 }
 
+/// Standard normal survival function `1 - Phi(x) = Phi(-x)`.
 #[pyfunction]
 fn norm_sf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::norm_sf)
 }
 
+/// Natural logarithm of the standard normal CDF `ln Phi(x)`, accurate in deep left tails.
 #[pyfunction]
 fn log_ndtr<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::log_ndtr)
 }
 
+/// Standard normal percent-point function (quantile) `Phi^{-1}(p)`.
 #[pyfunction]
 fn norm_ppf<'py>(py: Python<'py>, p: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, p, so_special::norm_ppf)
 }
 
+/// Standard normal inverse survival function `Phi^{-1}(1 - q)`.
 #[pyfunction]
 fn norm_isf<'py>(py: Python<'py>, q: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, q, so_special::norm_isf)
 }
 
+/// Owen's T function `T(h, a)`.
 #[pyfunction]
 fn owens_t<'py>(
     py: Python<'py>,
@@ -602,46 +626,55 @@ fn owens_t<'py>(
     eval_binary(py, h, a, so_special::owens_t)
 }
 
+/// Modified Bessel function of the first kind of order 0, `I_0(x)`.
 #[pyfunction]
 fn bessel_i0<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_i0)
 }
 
+/// Modified Bessel function of the first kind of order 1, `I_1(x)`.
 #[pyfunction]
 fn bessel_i1<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_i1)
 }
 
+/// Exponentially scaled modified Bessel function `exp(-|x|) * I_0(x)`.
 #[pyfunction]
 fn bessel_i0e<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_i0e)
 }
 
+/// Exponentially scaled modified Bessel function `exp(-|x|) * I_1(x)`.
 #[pyfunction]
 fn bessel_i1e<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_i1e)
 }
 
+/// Modified Bessel function of the second kind of order 0, `K_0(x)`.
 #[pyfunction]
 fn bessel_k0<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_k0)
 }
 
+/// Modified Bessel function of the second kind of order 1, `K_1(x)`.
 #[pyfunction]
 fn bessel_k1<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_k1)
 }
 
+/// Exponentially scaled modified Bessel function `exp(x) * K_0(x)`.
 #[pyfunction]
 fn bessel_k0e<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_k0e)
 }
 
+/// Exponentially scaled modified Bessel function `exp(x) * K_1(x)`.
 #[pyfunction]
 fn bessel_k1e<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_k1e)
 }
 
+/// Modified Bessel function of the first kind of real order `nu`, `I_nu(x)`.
 #[pyfunction]
 fn bessel_iv<'py>(
     py: Python<'py>,
@@ -651,6 +684,7 @@ fn bessel_iv<'py>(
     eval_binary(py, nu, x, so_special::bessel_iv)
 }
 
+/// Modified Bessel function of the second kind of real order `nu`, `K_nu(x)`.
 #[pyfunction]
 fn bessel_kv<'py>(
     py: Python<'py>,
@@ -660,16 +694,19 @@ fn bessel_kv<'py>(
     eval_binary(py, nu, x, so_special::bessel_kv)
 }
 
+/// Principal branch `W_0(x)` of the Lambert W function (`x >= -1/e`).
 #[pyfunction]
 fn lambert_w0<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::lambert_w0)
 }
 
+/// Secondary real branch `W_{-1}(x)` of the Lambert W function (`-1/e <= x < 0`).
 #[pyfunction]
 fn lambert_wm1<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::lambert_wm1)
 }
 
+/// Cumulative distribution function of the noncentral chi-squared distribution.
 #[pyfunction]
 fn nchisq_cdf<'py>(
     py: Python<'py>,
@@ -680,6 +717,7 @@ fn nchisq_cdf<'py>(
     eval_ternary(py, x, df, nc, so_special::nchisq_cdf)
 }
 
+/// Survival function of the noncentral chi-squared distribution.
 #[pyfunction]
 fn nchisq_sf<'py>(
     py: Python<'py>,
@@ -690,6 +728,7 @@ fn nchisq_sf<'py>(
     eval_ternary(py, x, df, nc, so_special::nchisq_sf)
 }
 
+/// Cumulative distribution function of the noncentral Student-t distribution.
 #[pyfunction]
 fn nct_cdf<'py>(
     py: Python<'py>,
@@ -700,6 +739,7 @@ fn nct_cdf<'py>(
     eval_ternary(py, x, df, nc, so_special::nct_cdf)
 }
 
+/// Cumulative distribution function of the noncentral F distribution.
 #[pyfunction]
 fn ncf_cdf<'py>(
     py: Python<'py>,
@@ -711,6 +751,7 @@ fn ncf_cdf<'py>(
     eval_quaternary(py, x, df1, df2, nc, so_special::ncf_cdf)
 }
 
+/// Confluent hypergeometric function of the first kind `1F1(a; b; z)` (Kummer's M).
 #[pyfunction]
 fn hyp1f1<'py>(
     py: Python<'py>,
@@ -721,6 +762,7 @@ fn hyp1f1<'py>(
     eval_ternary(py, a, b, z, so_special::hyp1f1)
 }
 
+/// Gauss hypergeometric function `2F1(a, b; c; z)`.
 #[pyfunction]
 fn hyp2f1<'py>(
     py: Python<'py>,
@@ -732,6 +774,7 @@ fn hyp2f1<'py>(
     eval_quaternary(py, a, b, c, z, so_special::hyp2f1)
 }
 
+/// Biased sample autocovariance sequence computed via zero-padded FFT in `O(n log n)` time.
 #[pyfunction]
 fn autocovariance_fft<'py>(
     py: Python<'py>,
@@ -743,11 +786,13 @@ fn autocovariance_fft<'py>(
     Ok(vec_f64_to_pyarray1(py, out))
 }
 
+/// True gamma function `Gamma(x)`.
 #[pyfunction]
 fn tgamma<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::tgamma)
 }
 
+/// Euler Beta function `B(a, b) = Gamma(a) * Gamma(b) / Gamma(a + b)`.
 #[pyfunction]
 fn beta<'py>(
     py: Python<'py>,
@@ -757,6 +802,7 @@ fn beta<'py>(
     eval_binary(py, a, b, so_special::beta)
 }
 
+/// Return `(ln |Gamma(x)|, sign(Gamma(x)))` for real scalar or 1D array `x`.
 #[pyfunction]
 fn lgamma_sign<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     match ScalarOrArray1::extract(x)? {
@@ -795,11 +841,13 @@ fn lgamma_sign<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'p
     }
 }
 
+/// Natural logarithm of the factorial `ln(n!)` for non-negative integer `n`.
 #[pyfunction]
 fn ln_factorial<'py>(py: Python<'py>, n: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary_u64(py, n, so_special::ln_factorial)
 }
 
+/// Natural logarithm of the binomial coefficient `ln C(n, k)`.
 #[pyfunction]
 fn ln_binomial<'py>(
     py: Python<'py>,
@@ -809,16 +857,19 @@ fn ln_binomial<'py>(
     eval_binary_u64(py, n, k, so_special::ln_binomial)
 }
 
+/// Natural logarithm of the standard normal survival function `ln(1 - Phi(x))`.
 #[pyfunction]
 fn log_norm_sf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::log_norm_sf)
 }
 
+/// Inverse of `log_ndtr`: solves `ln Phi(x) = y` for `x` with full deep-tail accuracy.
 #[pyfunction]
 fn ndtri_exp<'py>(py: Python<'py>, y: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, y, so_special::ndtri_exp)
 }
 
+/// Exponentially scaled modified Bessel function `exp(-|x|) * I_nu(x)`.
 #[pyfunction]
 fn bessel_ive<'py>(
     py: Python<'py>,
@@ -828,6 +879,7 @@ fn bessel_ive<'py>(
     eval_binary(py, nu, x, so_special::bessel_ive)
 }
 
+/// Exponentially scaled modified Bessel function `exp(x) * K_nu(x)`.
 #[pyfunction]
 fn bessel_kve<'py>(
     py: Python<'py>,
@@ -837,56 +889,67 @@ fn bessel_kve<'py>(
     eval_binary(py, nu, x, so_special::bessel_kve)
 }
 
+/// Bessel function of the first kind of order 0, `J_0(x)`.
 #[pyfunction]
 fn bessel_j0<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_j0)
 }
 
+/// Bessel function of the first kind of order 1, `J_1(x)`.
 #[pyfunction]
 fn bessel_j1<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_j1)
 }
 
+/// Bessel function of the first kind of integer order `n`, `J_n(x)`.
 #[pyfunction]
 fn bessel_jn<'py>(py: Python<'py>, n: i32, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, |v| so_special::bessel_jn(n, v))
 }
 
+/// Bessel function of the second kind (Neumann) of order 0, `Y_0(x)`.
 #[pyfunction]
 fn bessel_y0<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_y0)
 }
 
+/// Bessel function of the second kind (Neumann) of order 1, `Y_1(x)`.
 #[pyfunction]
 fn bessel_y1<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::bessel_y1)
 }
 
+/// Bessel function of the second kind (Neumann) of integer order `n`, `Y_n(x)`.
 #[pyfunction]
 fn bessel_yn<'py>(py: Python<'py>, n: i32, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, |v| so_special::bessel_yn(n, v))
 }
 
+/// Wright omega function `omega(x) = W_0(exp(x))` solving `omega + ln(omega) = x`.
 #[pyfunction]
 fn wright_omega<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::wright_omega)
 }
 
+/// Exponential integral `E_1(x) = integral_x^inf exp(-t) / t dt` for `x > 0`.
 #[pyfunction]
 fn exp1<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::exp1)
 }
 
+/// Exponential integral `Ei(x)` (Cauchy principal value for `x > 0`).
 #[pyfunction]
 fn expi<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::expi)
 }
 
+/// Riemann zeta function `zeta(s)` for real `s > 1`.
 #[pyfunction]
 fn zeta<'py>(py: Python<'py>, s: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, s, so_special::zeta)
 }
 
+/// Hurwitz zeta function `zeta(s, q) = sum_{k=0}^inf (k + q)^{-s}` for `s > 1, q > 0`.
 #[pyfunction]
 fn hurwitz_zeta<'py>(
     py: Python<'py>,
@@ -896,31 +959,37 @@ fn hurwitz_zeta<'py>(
     eval_binary(py, s, q, so_special::hurwitz_zeta)
 }
 
+/// Spence's dilogarithm function `Li_2(1 - z)` (SciPy convention).
 #[pyfunction]
 fn spence<'py>(py: Python<'py>, z: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, z, so_special::spence)
 }
 
+/// Logistic sigmoid function `1 / (1 + exp(-x))`, overflow-safe across all real `x`.
 #[pyfunction]
 fn expit<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::expit)
 }
 
+/// Log-odds (logit) function `ln(p / (1 - p))` for `p` in `(0, 1)`.
 #[pyfunction]
 fn logit<'py>(py: Python<'py>, p: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, p, so_special::logit)
 }
 
+/// Numerically stable softplus function `ln(1 + exp(x))`.
 #[pyfunction]
 fn softplus<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::softplus)
 }
 
+/// Numerically stable `ln(1 - exp(-|x|))` (for `x > 0`, evaluates `ln(1 - exp(-x))`).
 #[pyfunction]
 fn log1mexp<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     eval_unary(py, x, so_special::log1mexp)
 }
 
+/// Numerically stable `ln(exp(a) + exp(b))`.
 #[pyfunction]
 fn logaddexp<'py>(
     py: Python<'py>,
@@ -930,6 +999,7 @@ fn logaddexp<'py>(
     eval_binary(py, a, b, so_special::logaddexp)
 }
 
+/// Numerically stable `ln(exp(a) - exp(b))` for `a >= b`.
 #[pyfunction]
 fn logsubexp<'py>(
     py: Python<'py>,
@@ -939,6 +1009,7 @@ fn logsubexp<'py>(
     eval_binary(py, a, b, so_special::logsubexp)
 }
 
+/// Numerically stable reduction `ln(sum_i exp(values[i]))` over a 1D array.
 #[pyfunction]
 fn logsumexp(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<f64> {
     let arr = Array1F64::extract(values)?;
@@ -946,6 +1017,7 @@ fn logsumexp(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<f64> {
     Ok(py.detach(|| so_special::logsumexp(slice)))
 }
 
+/// Evaluate `x * ln(y)` with the convention `0 * ln(0) = 0`.
 #[pyfunction]
 fn xlogy<'py>(
     py: Python<'py>,
@@ -955,6 +1027,7 @@ fn xlogy<'py>(
     eval_binary(py, x, y, so_special::xlogy)
 }
 
+/// Evaluate `x * ln(1 + y)` with the convention `0 * ln(1 + y) = 0`.
 #[pyfunction]
 fn xlog1py<'py>(
     py: Python<'py>,
@@ -964,6 +1037,7 @@ fn xlog1py<'py>(
     eval_binary(py, x, y, so_special::xlog1py)
 }
 
+/// Box-Cox power transformation `(x^lmbda - 1) / lmbda` (or `ln(x)` when `lmbda == 0`).
 #[pyfunction]
 fn boxcox<'py>(
     py: Python<'py>,
@@ -973,6 +1047,7 @@ fn boxcox<'py>(
     eval_binary(py, x, lmbda, so_special::boxcox)
 }
 
+/// Shifted Box-Cox power transformation `((1 + x)^lmbda - 1) / lmbda` with cancellation avoidance near `x = 0`.
 #[pyfunction]
 fn boxcox1p<'py>(
     py: Python<'py>,
@@ -982,6 +1057,7 @@ fn boxcox1p<'py>(
     eval_binary(py, x, lmbda, so_special::boxcox1p)
 }
 
+/// Compute `n`-point physicist's Gauss-Hermite quadrature `(nodes, weights)` for weight `exp(-x^2)`.
 #[pyfunction]
 fn gauss_hermite_nodes_weights<'py>(py: Python<'py>, n: usize) -> NodesWeights<'py> {
     let (nodes, weights) = py.detach(|| so_special::gauss_hermite_nodes_weights(n));
@@ -991,6 +1067,7 @@ fn gauss_hermite_nodes_weights<'py>(py: Python<'py>, n: usize) -> NodesWeights<'
     )
 }
 
+/// Compute `n`-point Gauss-Legendre quadrature `(nodes, weights)` on `[-1, 1]`.
 #[pyfunction]
 fn gauss_legendre_nodes_weights<'py>(py: Python<'py>, n: usize) -> NodesWeights<'py> {
     let (nodes, weights) = py.detach(|| so_special::gauss_legendre_nodes_weights(n));
@@ -1000,6 +1077,7 @@ fn gauss_legendre_nodes_weights<'py>(py: Python<'py>, n: usize) -> NodesWeights<
     )
 }
 
+/// Adaptive Gauss-Kronrod numerical integration of Python callable `func` on `[a, b]`, returning `(value, error_est)`.
 #[pyfunction]
 #[pyo3(signature = (func, a, b, tol = 1e-10, max_depth = 50))]
 fn quad_adaptive(
@@ -1040,6 +1118,7 @@ fn quad_adaptive(
     Ok(result)
 }
 
+/// Arbitrary-length 1D complex Fast Fourier Transform (radix-2 Cooley-Tukey & Bluestein).
 #[pyfunction]
 #[pyo3(signature = (x, x_im = None))]
 fn fft<'py>(
@@ -1052,6 +1131,7 @@ fn fft<'py>(
     Ok(complex_vec_to_pyarray1(py, out))
 }
 
+/// Arbitrary-length 1D inverse complex Fast Fourier Transform (normalized by `1 / n`).
 #[pyfunction]
 #[pyo3(signature = (x, x_im = None))]
 fn ifft<'py>(
@@ -1064,6 +1144,7 @@ fn ifft<'py>(
     Ok(complex_vec_to_pyarray1(py, out))
 }
 
+/// 1D real-input Fast Fourier Transform returning the `n // 2 + 1` Hermitian non-negative frequency bins.
 #[pyfunction]
 fn rfft<'py>(
     py: Python<'py>,

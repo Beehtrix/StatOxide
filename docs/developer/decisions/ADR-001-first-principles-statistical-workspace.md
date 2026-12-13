@@ -1,9 +1,12 @@
 # ADR-001: First-Principles Statistical Computing Workspace
 
-- **Status:** Accepted
+> [!NOTE]
+> **Implementation Complete (`0.4.0`):** Per our append-only ADR policy ([ADR Index](README.md)), the original Wave 0 decision text and roadmap below are preserved intact for historical context. All **18 crates** across Waves 0–5 are now implemented and shipped in **`0.4.0`**, verified by **900/900** tests (including **597** live external oracle tests with 0 xfail and **277** Rust tests).
+
+- **Status:** Accepted (Implemented in `0.4.0`)
 - **Date:** 2026-12-12
-- **Release Target:** `0.3.0-alpha.1` (Wave 0) → `0.3.0` (Wave 5)
-- **License:** `MIT OR Apache-2.0` (see [LICENSE](../../../LICENSE))
+- **Release Target:** `0.3.0-alpha.1` (Wave 0) → `0.3.0` (Wave 5) *(shipped as `0.4.0`)*
+- **License:** `MIT OR Apache-2.0` (see [LICENSE-MIT](../../../LICENSE-MIT) and [LICENSE-APACHE](../../../LICENSE-APACHE))
 
 ---
 

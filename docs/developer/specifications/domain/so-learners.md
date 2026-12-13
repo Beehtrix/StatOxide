@@ -1,8 +1,8 @@
 # Crate Specification: `so-learners`
 
 > **Tier:** Modeling Domain (`domain`)
-> **Target Wave:** Wave 4A (Pure-Rust Nuisance Learners, Honest Random Forests, Generalized Random Forests & Histogram GBDT)
-> **Status:** Implemented (Wave 4A)
+> **Wave:** Wave 4 (Pure-Rust Nuisance Learners, Honest Random Forests, Generalized Random Forests & Histogram GBDT)
+> **Status:** Shipped (`0.4.0`)
 
 ---
 
@@ -70,8 +70,8 @@ Detailed derivations are documented in [grf-and-hist-gbdt.md](../../algorithms/d
 
 ## 4. Surface Exposure Contract
 
-- **Rust umbrella (`statoxide`):** Planned re-export of `so_learners` under the `learners` feature flag in Wave 4B surface integration.
-- **Python facade (`so-py` / `py-statoxide`):** Planned thin zero-copy NumPy/Arrow wrappers releasing the GIL around `so-learners` compute plus optional Python `RegressorFactory`/`ClassifierFactory` callback adapters in Wave 4B.
+- **Rust umbrella (`statoxide`):** Re-exported as `statoxide::learners` behind the `learners` Cargo feature (included in `domain` and default `full`), with learner traits, `LearnerSpec`, linear/spline learners, CART, Honest RF, GRF forests, and Histogram GBDT types in `statoxide::prelude`.
+- **Python facade (`so-py` / `py-statoxide`):** Shipped as `statoxide.learners` (`so.learners`), providing thin zero-copy NumPy wrappers releasing the GIL around `so-learners` compute (`fit_ridge_learner`, `fit_elastic_net_learner`, `fit_penalized_logit_learner`, `fit_spline_gam_regressor`/`classifier`, `fit_decision_tree_*`, `fit_random_forest_*`, `fit_grf_*_forest`, `fit_hist_gbdt_*`), alongside the Python `RegressorFactory`/`ClassifierFactory` callback bridge consumed by `statoxide.causal`.
 
 ---
 

@@ -2,10 +2,15 @@
 name = "so-stats"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles descriptive statistics, correlation, parametric/nonparametric hypothesis testing, multiple testing, FFT-accelerated KDE, deterministic resampling, A/B experimentation, and conformal prediction for StatOxide."
+documentation = "https://docs.rs/so-stats"
+readme = "README.md"
+description = "Descriptive statistics, correlation, parametric/nonparametric hypothesis tests, multiple testing, FFT KDE, deterministic resampling, A/B experimentation, and conformal prediction for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["statistics", "hypothesis-testing", "kde", "bootstrap", "conformal"]
 
 [dependencies]
 rayon.workspace = true

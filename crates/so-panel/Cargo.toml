@@ -2,10 +2,15 @@
 name = "so-panel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles panel econometrics (HDFE, RE, Dynamic Panel GMM), instrumental variables (2SLS/LIML/Fuller/GMM/CUE), equation systems (SUR/3SLS/Fama-MacBeth), and quasi-experimental causal inference (DiD, Synthetic Control/SDID, RDD) for StatOxide."
+documentation = "https://docs.rs/so-panel"
+readme = "README.md"
+description = "Panel econometrics (HDFE, RE, Dynamic Panel GMM), instrumental variables (2SLS/LIML/GMM/CUE), equation systems (SUR/3SLS/Fama-MacBeth), and quasi-experimental DiD, SDID, and RDD for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["econometrics", "panel-data", "did", "iv", "rdd"]
 
 [dependencies]
 rayon.workspace = true

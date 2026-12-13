@@ -165,8 +165,12 @@ def fit_fine_gray(
 ) -> dict[str, Any]: ...
 
 # Survival evaluation metrics
-def concordance_index(time: Any, event: Any, risk_scores: Any) -> float: ...
-def concordance_index_details(time: Any, event: Any, risk_scores: Any) -> dict[str, Any]: ...
+def concordance_index(time: Any, event: Any, predicted_scores: Any) -> float:
+    """Harrell's C-index (higher `predicted_scores` = longer predicted survival)."""
+
+def concordance_index_details(time: Any, event: Any, predicted_scores: Any) -> dict[str, Any]:
+    """Harrell's C-index with pair counts (higher `predicted_scores` = longer predicted survival)."""
+
 def uno_c_index(
     train_time: Any,
     train_event: Any,
@@ -174,7 +178,8 @@ def uno_c_index(
     test_event: Any,
     risk_scores: Any,
     tau: float | None = None,
-) -> float: ...
+) -> float:
+    """Uno et al. (2011) IPCW C-index (higher `risk_scores` = higher hazard)."""
 def ipcw_brier_score(
     train_time: Any,
     train_event: Any,
@@ -198,7 +203,8 @@ def time_dependent_auc(
     test_event: Any,
     risk_scores: Any,
     eval_time: float,
-) -> float: ...
+) -> float:
+    """IPCW cumulative/dynamic time-dependent ROC-AUC (higher `risk_scores` = higher hazard)."""
 
 __all__ = [
     "aalen_johansen",

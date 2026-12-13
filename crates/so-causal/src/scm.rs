@@ -645,7 +645,7 @@ impl CausalGraph {
             .collect()
     }
 
-    /// Induced subgraph $G[S]$ keeping only nodes in `keep` and edges with both endpoints in `keep`.
+    /// Induced subgraph $G\[S\]$ keeping only nodes in `keep` and edges with both endpoints in `keep`.
     #[must_use]
     pub fn induced_subgraph(&self, keep: &IndexSet<String>) -> Self {
         let mut g = Self::new();

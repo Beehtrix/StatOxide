@@ -1,9 +1,9 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide (`0.3.0-alpha.1`) User Guide**. StatOxide serves two peer audiences from a single pure-Rust numerical stack:
+Welcome to the **StatOxide (`0.4.0`) User Guide**. StatOxide serves two peer audiences from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly with granular Cargo feature selection.
-- **Python practitioners** consuming the ultra-thin `abi3-py311` facade (`import statoxide as so`) with zero-copy NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**753** curated `prelude` symbols across granular Cargo feature flags).
+- **Python practitioners** consuming the ultra-thin `abi3-py311` facade (`import statoxide as so`; **535** unique exported symbols across **14** submodules + `statoxide.bayes_dsl.Model` / `so.bayes_dsl`) with zero-copy NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
 
 ---
 
@@ -11,46 +11,61 @@ Welcome to the **StatOxide (`0.3.0-alpha.1`) User Guide**. StatOxide serves two 
 
 ### Rust (`statoxide`)
 
-Add `statoxide` to your `Cargo.toml` (once published on crates.io, `cargo add statoxide`; from this repository, use a path or git dependency):
+Install directly from crates.io:
+
+```bash
+cargo add statoxide
+```
+
+Or select granular Cargo features in your `Cargo.toml` so your application compiles only the crates it needs (`so-core` is always included):
 
 ```toml
 # Default: enables `full` (all 7 kernel crates + all 9 domain crates)
-statoxide = { git = "https://github.com/EthanNOV56/so-dev.git" }
+statoxide = "0.4.0"
 
-# Or compile only the domains you need (`so-core` is always included):
-statoxide = { git = "https://github.com/EthanNOV56/so-dev.git", default-features = false, features = ["reg", "panel", "causal"] }
+# Granular domains only:
+statoxide = { version = "0.4.0", default-features = false, features = ["reg", "panel", "causal"] }
+
+# Or track the main repository directly:
+statoxide = { git = "https://github.com/EthanNOV56/StatOxide.git" }
 ```
 
 Available Cargo features in `crates/statoxide/Cargo.toml`:
 
 | Feature Group | Feature Flags | Re-exported Modules |
 | :--- | :--- | :--- |
-| **Umbrella** | `full` *(default)*, `kernel`, `domain` | All 16 kernel & domain crates + 661 curated `statoxide::prelude::*` symbols |
+| **Umbrella** | `full` *(default)*, `kernel`, `domain` | All 16 kernel & domain crates + **753** curated `statoxide::prelude::*` symbols |
 | **Kernel** | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula` | `statoxide::{core, special, linalg, autodiff, optim, dist, formula}` |
 | **Domains** | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` | `statoxide::{stats, reg, panel, tsa, learners, causal, survival, multivar, bayes}` |
 
-### Python (`so-py` / `py-statoxide`)
+### Python (`statoxide`)
 
-`statoxide` has **zero mandatory Python runtime dependencies** and builds a single `abi3-py311` native extension (`statoxide._core`) compatible with Python 3.11+:
+`statoxide` ships as a single `abi3-py311` wheel compatible with Python 3.11+ with **zero mandatory Python runtime dependencies**:
 
 ```bash
-# From the repository root (uses `uv` + `maturin develop --release`)
-make sync
-make build
-
-# Or directly inside `py-statoxide/`
-cd py-statoxide
-uv sync --extra dev
-uv run --no-sync maturin develop --release
+pip install statoxide
+# or with uv:
+uv add statoxide
 ```
 
-Optional extras in `py-statoxide/pyproject.toml` (for data-frame interop and live oracle verification):
+To build from source for development or local oracle verification:
+
+```bash
+git clone https://github.com/EthanNOV56/StatOxide.git
+cd StatOxide
+
+# Sync Python dev environment (`uv` + `maturin`) and build `--release` extension
+make sync
+make build
+```
+
+Optional extras in `py-statoxide/pyproject.toml` (for DataFrame interop and live oracle verification):
 - `--extra oracles` (`numpy`, `scipy`, `statsmodels`, `linearmodels`, `arch`, `lifelines`, `pandas`, `polars`, `pyarrow`, `scikit-learn`)
 - `--extra causal-oracles` (`doubleml`, `econml`, `dowhy`)
 - `--extra bayes-oracles` (`pymc`, `arviz`)
 
 All **14** native submodules are re-exported on `import statoxide as so`:
-`special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the pure-Python context manager `from statoxide.bayes_dsl import Model`.
+`special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
 
 ---
 
@@ -73,7 +88,7 @@ let dm = Formula::parse("y ~ x + grp")?.materialize(&table.as_view(), MissingPol
 ```
 
 ### Python (NumPy + Arrow PyCapsule: Polars, PyArrow, Pandas)
-Every formula-aware entry point (`so.formula.materialize_formula`, `so.reg.fit_ols_formula`, `so.reg.fit_glm_formula`, `so.panel.fit_fe_ols_formula`, `so.panel.fit_iv_formula`, `so.survival.fit_cox_ph_formula`) and `so.ingest_table_summary` accepts any of the following **without converting through Pandas**:
+Every formula-aware entry point (`so.formula.materialize_formula`, `so.formula.fit_formula`, `so.reg.fit_ols_formula`, `so.reg.fit_glm_formula`, `so.panel.fit_fe_ols_formula`, `so.panel.fit_iv_formula`, `so.survival.fit_cox_ph_formula`) and `so.ingest_table_summary` accepts any of the following **without converting through Pandas**:
 
 - **Polars** `DataFrame` / `LazyFrame` (via `__arrow_c_stream__`)
 - **PyArrow** `Table` / `RecordBatch` (including multi-chunk arrays, slices, and `string_view`)
@@ -95,9 +110,185 @@ fit_pa = so.reg.fit_ols_formula("y ~ x + g", pa_tbl, vcov_kind="hc3")
 
 ---
 
-## 3. Domain Recipes (Rust & Python)
+## 3. API Conventions
 
-### 3.1 Core Statistics, A/B Experimentation & Conformal Prediction (`stats`)
+> [!IMPORTANT]
+> **Two key conventions to keep in mind across StatOxide modules:**
+>
+> 1. **Positional Argument Order (`(x, y)` vs. `(y, x)` / `(y, d, x)`):**
+>    - **`reg`, `learners`, `multivar`, `bayes` presets** follow ML / design-matrix-first order **`(x, y)`** (e.g., `so.reg.fit_ols(X, y)`, `so.reg.fit_glm(X, y, ...)`, `so.learners.fit_hist_gbdt_regressor(X, y, ...)`, `so.multivar.fit_pls(X, Y, ...)`, `so.bayes.bayesian_linear_regression(X, y, ...)`).
+>    - **`panel`, `causal`, and `tsa` cointegration** follow econometric outcome-first order **`(y, x)`** or **`(y, d, x)`** (e.g., `so.panel.fit_fe_ols(y, X, fe_groups=...)`, `so.panel.fit_iv(y, x_endog, z_excl, x_exog=...)`, `so.causal.fit_dml_plr(y, d, X, ...)`, `so.tsa.engle_granger_test(y, x)`, `so.tsa.phillips_ouliaris_test(y, x)`, `so.tsa.fit_dols(y, x)`).
+> 2. **Survival Concordance & AUC Score Sign Convention:**
+>    - **`so.survival.concordance_index(time, event, predicted_scores)`** (and `concordance_index_details`) follows the **`lifelines` survival-score convention**: **higher `predicted_scores` indicate longer predicted survival** (e.g., predicted median survival time or `-eta` from a Cox PH linear predictor `eta = X @ coef`).
+>    - **`so.survival.uno_c_index(...)`** and **`so.survival.time_dependent_auc(...)`** follow the **hazard/risk-score convention**: **higher values indicate higher risk / earlier events** (e.g., `+eta = X @ coef` from Cox PH).
+
+---
+
+## 4. Kernel Recipes (`special`, `dist`, `linalg`, `formula`, `optim`)
+
+All five numerical kernel submodules are directly accessible in both Rust (`statoxide::{special, dist, linalg, formula, optim}`) and Python (`so.{special, dist, linalg, formula, optim}`).
+
+### 4.1 Special Functions, Quadrature & Bluestein FFT (`special`)
+
+```python
+import math
+import numpy as np
+import statoxide as so
+
+# Scalar or vectorized zero-copy special functions (tail-accurate down to 1e-300)
+z = np.array([-40.0, -5.0, 0.0, 2.5])
+log_p = so.special.log_ndtr(z)                        # log Phi(z) without underflow
+z_back = so.special.ndtri_exp(log_p)                  # exact inverse of log_ndtr
+w = so.special.wright_omega(np.array([-2.0, 0.0, 3.0]))
+bc = so.special.boxcox(np.array([1.0, 2.0, 5.0]), 0.5)
+
+# Quadrature rules & adaptive Gauss-Kronrod G7-K15
+nodes, weights = so.special.gauss_legendre_nodes_weights(16)
+integral, err = so.special.quad_adaptive(lambda t: math.exp(-t * t), 0.0, 1.0, tol=1e-12)
+
+# Arbitrary-length Bluestein FFT (works for prime lengths too) & O(n log n) autocovariance
+signal = np.sin(np.linspace(0.0, 4.0 * np.pi, 101))
+spectrum = so.special.rfft(signal)
+acov = so.special.autocovariance_fft(signal)
+```
+
+### 4.2 Probability Distributions & Unconstrained Bijectors (`dist`)
+
+`so.dist` exposes **55** distributions (33 continuous, 14 discrete, 8 multivariate/matrix-variate) with tail-preserving CDF/SF/PPF/ISF, deterministic samplers, and **9** unconstrained `Bijector` transforms with exact log-determinant Jacobians:
+
+```python
+import numpy as np
+import statoxide as so
+
+# Evaluate any continuous, discrete, or multivariate distribution
+st = so.dist.eval_continuous("hansen_skew_t", {"nu": 6.0, "lambda": -0.25}, x=[-2.0, 0.0, 2.0], probs=[0.05, 0.95])
+nb = so.dist.eval_discrete("negbin", {"r": 3.0, "p": 0.4}, k=[0, 2, 5], probs=[0.5, 0.9])
+mvn = so.dist.eval_multivariate("mvn", {"mean": [0.0, 1.0], "cov": [[1.0, 0.3], [0.3, 2.0]]}, x=[0.2, 0.8])
+
+# Deterministic exact sampling
+draws_gamma = so.dist.sample_continuous("gamma", {"shape": 2.5, "rate": 1.2}, n_samples=1000, seed=42)
+draws_dir = so.dist.sample_multivariate("dirichlet", {"alpha": [1.0, 2.0, 3.0]}, n_samples=500, seed=42)
+
+# Unconstrained Bijectors (identity, exp, lower_bound, upper_bound, interval, simplex, ordered, cholesky_corr, lower_cholesky_pos_diag)
+bij = so.dist.bijector_forward("simplex", np.array([0.4, -0.2]))
+probs, log_det_jac = bij["constrained"], bij["log_det_jacobian"]
+z_recovered = so.dist.bijector_inverse("simplex", probs)
+```
+
+### 4.3 Dense/Sparse Linear Algebra & Multi-Way HDFE (`linalg`)
+
+```python
+import numpy as np
+import statoxide as so
+
+A = np.array([[4.0, 1.0], [1.0, 3.0]])
+b = np.array([1.0, 2.0])
+x_chol = so.linalg.cholesky_solve(A, b)
+
+# Rank-revealing column-pivoted QR least squares & thin SVD
+X_des = np.column_stack([np.ones(50), np.linspace(0.0, 1.0, 50)])
+y_vec = 1.5 + 2.0 * X_des[:, 1]
+qr_res = so.linalg.col_piv_qr_ls(X_des, y_vec)        # coef, rank, hat_diag, resid
+svd_res = so.linalg.svd(X_des)                        # u, s, vt
+
+# Discrete Lyapunov equation X = F X F' + Q (state-space stationary covariance)
+F = np.array([[0.7, 0.1], [0.0, 0.5]])
+Q = np.eye(2)
+P_inf = so.linalg.solve_discrete_lyapunov(F, Q)
+
+# Exact AMD-ordered sparse CSC Cholesky (3x3 tridiagonal SPD matrix)
+col_ptr = np.array([0, 2, 5, 7], dtype=np.int64)
+row_idx = np.array([0, 1, 0, 1, 2, 1, 2], dtype=np.int64)
+values = np.array([4.0, -1.0, -1.0, 4.0, -1.0, -1.0, 4.0])
+x_sp = so.linalg.sparse_csc_solve_spd_cholesky(3, 3, col_ptr, row_idx, values, np.array([1.0, 2.0, 3.0]))
+
+# Multi-way weighted HDFE demeaning with singleton pruning & CG acceleration
+firm = np.repeat(np.arange(10), 5)
+year = np.tile(np.arange(5), 10)
+hdfe = so.linalg.hdfe_demean(X_des[:, 1:], [firm, year], drop_singletons=True)
+```
+
+### 4.4 Stateful Formulas, Splines & Contrasts (`formula`)
+
+```python
+import numpy as np
+import polars as pl
+import statoxide as so
+
+train_df = pl.DataFrame({
+    "y": [1.1, 2.4, 3.8, 5.0, 6.3, 7.5],
+    "x": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+    "region": ["north", "south", "east", "north", "south", "east"],
+})
+test_df = pl.DataFrame({"x": [0.15, 0.75], "region": ["south", "north"]})
+
+# Zero-leakage stateful FormulaEncoding: freezes knots, means/SDs, and contrast levels
+enc = so.formula.FormulaEncoding.fit("y ~ scale(x) + ns(x, 3) + C(region, Sum)", train_df)
+test_dm = enc.transform(test_df)
+
+# Standalone stateful splines & R-matching contrast matrices
+ns = so.formula.NaturalSplineBasis.fit(np.linspace(0.0, 10.0, 100), df=4)
+basis_new = ns.eval(np.array([1.5, 5.0, 8.5]))
+contr = so.formula.contrast_matrix("helmert", n_levels=4)
+```
+
+### 4.5 Continuous, Proximal & Interior-Point Optimization (`optim`)
+
+```python
+import numpy as np
+import statoxide as so
+
+# 1D Brent root finding
+root = so.optim.brent_root(lambda x: x**3 - 2.0 * x - 5.0, 2.0, 3.0)
+
+# Box-constrained L-BFGS-B
+res_box = so.optim.minimize_lbfgs_b(
+    lambda x: (x[0] - 2.0) ** 2 + (x[1] + 1.0) ** 2,
+    x0=np.array([0.0, 0.0]),
+    lower=np.array([0.0, -0.5]),
+    upper=np.array([1.5, 5.0]),
+)
+
+# Exact second-order Trust-Region Newton-CG (objective + gradient + Hessian-vector product)
+res_tr = so.optim.minimize_trust_region_ncg(
+    func=lambda x: 0.5 * (3.0 * x[0] ** 2 + 2.0 * x[1] ** 2) - x[0] - 2.0 * x[1],
+    grad=lambda x: np.array([3.0 * x[0] - 1.0, 2.0 * x[1] - 2.0]),
+    hvp=lambda x, v: np.array([3.0 * v[0], 2.0 * v[1]]),
+    x0=np.array([5.0, -5.0]),
+)
+
+# QR-augmented Levenberg-Marquardt nonlinear least squares
+t_grid = np.linspace(0.0, 3.0, 30)
+y_decay = 2.5 * np.exp(-0.8 * t_grid)
+res_lm = so.optim.minimize_levenberg_marquardt(
+    residuals=lambda p: p[0] * np.exp(-p[1] * t_grid) - y_decay,
+    x0=np.array([1.0, 0.2]),
+)
+
+# Mehrotra Interior-Point LP & Convex QP (simplex projection / portfolio / synthetic control)
+lp = so.optim.solve_lp(c=np.array([-1.0, -2.0, 0.0]), a=np.array([[1.0, 1.0, 1.0]]), b=np.array([4.0]))
+qp = so.optim.solve_qp(
+    h=np.diag([2.0, 4.0]),
+    c=np.array([-2.0, -6.0]),
+    a_eq=np.array([[1.0, 1.0]]),
+    b_eq=np.array([1.0]),
+    g_ineq=-np.eye(2),
+    h_ineq=np.zeros(2),
+)
+
+# Tibshirani Strong-Rules ElasticNet coordinate-descent regularization path
+rng = np.random.default_rng(42)
+X_en = rng.normal(size=(100, 10))
+y_en = 2.0 * X_en[:, 0] - 1.5 * X_en[:, 1] + rng.normal(scale=0.5, size=100)
+lam_max = so.optim.compute_lambda_max(X_en, y_en, alpha=0.5)
+path = so.optim.solve_elastic_net_path(X_en, y_en, lambdas=np.geomspace(lam_max, lam_max * 0.01, 20), alpha=0.5)
+```
+
+---
+
+## 5. Domain Recipes (Rust & Python)
+
+### 5.1 Core Statistics, Meta-Analysis, A/B Experimentation & Conformal Prediction (`stats`)
 
 **Rust:**
 ```rust
@@ -124,11 +315,23 @@ desc = so.stats.describe(y_trt)
 mw = so.stats.mann_whitney_u(y_ctrl, y_trt)
 cuped = so.stats.cuped_ab_test(y_ctrl, x_ctrl, y_trt, x_trt, alpha=0.05)
 density = so.stats.kde1d_eval(y_trt, bw="sheather_jones", method="fft", n_grid=256)
+
+# Box-Cox MLE transform, Random-Effects Meta-Analysis (REML), and Dunnett Many-to-One Test
+bc = so.stats.boxcox_transform(np.exp(rng.normal(size=200)), alpha=0.05)
+meta = so.stats.meta_analysis(
+    effects=[0.30, 0.45, 0.22, 0.51],
+    variances=[0.04, 0.05, 0.03, 0.06],
+    method="reml",
+)
+dunnett = so.stats.dunnett_test(
+    samples=[rng.normal(0.4, 1.0, 40), rng.normal(0.8, 1.0, 40)],
+    control=rng.normal(0.0, 1.0, 40),
+)
 ```
 
 ---
 
-### 3.2 Regression, GLMs, Mixed Effects, Quantile & Penalized Models (`reg`)
+### 5.2 Regression, GLMs, Beta Regression, Mixed Effects, Quantile & Penalized Models (`reg`)
 
 **Rust:**
 ```rust
@@ -149,11 +352,20 @@ glm = so.reg.fit_glm(X, y_bin, family="binomial", link="logit", compute_ame=True
 qr = so.reg.fit_quantreg(X, y, tau=0.5)
 lmm = so.reg.fit_lmm(X, y, np.ones((len(y), 1)), groups, reml=True)
 wcb = so.reg.wild_cluster_bootstrap(X, y, clusters=groups, coef_idx=1, n_boot=999, seed=42)
+
+# Nested F-test ANOVA, OLS influence diagnostics (DFBETAS / COVRATIO / Cook's D)
+anova = so.reg.anova_lm_nested([X[:, :2], X], y)
+infl = so.reg.ols_influence_diagnostics(X, y)
+
+# Beta Regression for (0, 1) proportions, Two-Part Hurdle Counts & P-Spline GAM
+beta_fit = so.reg.fit_beta_reg(X, y_prop, link="logit")
+hurdle = so.reg.fit_hurdle(X, y_counts, kind="poisson")
+gam = so.reg.fit_gam(X[:, 1:], y, family="gaussian", n_basis=10)
 ```
 
 ---
 
-### 3.3 Panel Econometrics, IV, Staggered DiD, SDID & RDD (`panel`)
+### 5.3 Panel Econometrics, IV, Staggered DiD, SDID & RDD (`panel`)
 
 **Rust:**
 ```rust
@@ -176,8 +388,15 @@ let rdd = RddModel::fit(&y_rdd, &running_var, None, 0.0, &RddConfig::default())?
 # Fixest-style multi-way HDFE with nested-FE cluster DOF
 fe = so.panel.fit_fe_ols_formula("y ~ x | firm + year", panel_df, vcov="clustered", clusters="firm")
 
-# Instrumental Variables (2SLS / LIML / Fuller / GMM / CUE) with optional HDFE
-iv = so.panel.fit_iv(y, x_endog, z_inst, fe_groups=[firm, year], estimator="2sls")
+# Instrumental Variables (2SLS / LIML / Fuller / GMM / CUE / JIVE / UJIVE) + GMM Orthogonality C-Statistic
+iv_jive = so.panel.fit_iv(y, x_endog, z_inst, fe_groups=[firm, year], estimator="jive")
+c_stat = so.panel.iv_c_statistic(y, x_endog, z_inst, suspect_indices=[1], vcov="hc1")
+
+# Staggered DiD (Callaway-Sant'Anna DR + Uniform Bands) & Synthetic DiD
+cs_did = so.panel.fit_callaway_santanna(
+    y_did, unit_id, time_id, first_treat, control_group="never_treated", method="doubly_robust", seed=42
+)
+sdid = so.panel.fit_synthetic_did(y_panel, treated_units=[0, 1], treat_time=10, se_method="placebo", seed=42)
 
 # Sharp / Fuzzy CCT Robust Bias-Corrected RDD + CJM Manipulation Density Test
 rdd = so.panel.fit_rdd(y_rdd, running_var, cutoff=0.0)
@@ -186,7 +405,7 @@ dens = so.panel.rdd_density_test(running_var, cutoff=0.0)
 
 ---
 
-### 3.4 Time Series, State-Space Kalman, VAR/VECM & GARCH (`tsa`)
+### 5.4 Time Series, Cointegration, State-Space Kalman, VAR/VECM & GARCH (`tsa`)
 
 **Rust:**
 ```rust
@@ -203,15 +422,25 @@ let garch = GarchModel::fit(&returns, &GarchConfig::default())?;
 **Python:**
 ```python
 adf = so.tsa.adf_test(series, trend="c", lag_rule="aic")
+bds = so.tsa.bds_test(resid, max_dim=3)
 stl = so.tsa.stl_decompose(series, period=12, robust=True)
+
+# Cointegration Testing (Phillips-Ouliaris) & Dynamic OLS (DOLS) Long-Run Estimation
+po = so.tsa.phillips_ouliaris_test(y_coint, x_coint, trend="c", test_type="zt")
+dols = so.tsa.fit_dols(y_coint, x_coint, trend="c", lags=1, leads=1)
+
+# ARIMA, Innovation State-Space ETS, Durbin-Koopman Simulation Smoother, VAR & Multivariate DCC-GARCH
 arima = so.tsa.fit_arima(series, order=(1, 1, 1), forecast_steps=12)
+ets = so.tsa.fit_ets(series, error="additive", trend="additive", seasonal="additive", period=12, forecast_steps=12)
+sim_states = so.tsa.simulation_smoother(y_ss, Z, T_mat, R_mat, Q_mat, H_mat, init="diffuse", n_draws=50, seed=42)
 var = so.tsa.fit_var(y_var, lags=2, irf_steps=12, fevd_steps=12, granger_pairs=[([1], [0])])
 garch = so.tsa.fit_garch(returns, vol="gjr", p=1, o=1, q=1, dist="student_t", forecast_steps=5)
+dcc = so.tsa.fit_dcc_garch(returns_2d, vol="garch", p=1, q=1, dist="student_t")
 ```
 
 ---
 
-### 3.5 Pure-Rust ML, Honest RF, GRF Forests & Histogram GBDT (`learners`)
+### 5.5 Pure-Rust ML, Spline GAM, Honest RF, GRF Forests & Histogram GBDT (`learners`)
 
 **Rust:**
 ```rust
@@ -228,13 +457,17 @@ let cate = cf.predict_with_se(x_q.as_ref(), 0.05)?;
 ```python
 gbdt = so.learners.fit_hist_gbdt_regressor(X_tr, y_tr, n_estimators=100, monotone_cst=[1, 0, -1], seed=42)
 rf = so.learners.fit_random_forest_regressor(X_tr, y_tr, n_trees=200, honesty=True, seed=42)
+gam_learner = so.learners.fit_spline_gam_regressor(X_tr, y_tr, basis_kind="bspline", n_basis=6)
+gam_preds = gam_learner.predict(X_te)
+
+# Generalized Random Forest Causal Forest with Bootstrap-of-Little-Bags (BLB) CIs
 cf = so.learners.fit_grf_causal_forest(X_tr, y_tr, w_tr, n_trees=200, seed=42)
-cate_inf = cf.predict(X_te, alpha=0.05)  # returns predictions, std_errors, ci_lower, ci_upper
+cate_inf = cf.predict(X_te, alpha=0.05)  # predictions, std_errors, ci_lower, ci_upper
 ```
 
 ---
 
-### 3.6 Causal Inference: SCM/DAG, DoubleML, EconML & Sklearn Callbacks (`causal`)
+### 5.6 Causal Inference: SCM/DAG, DoubleML, Sensitivity, EconML & PolicyTree (`causal`)
 
 **Rust:**
 ```rust
@@ -261,20 +494,25 @@ from sklearn.linear_model import Ridge
 g = so.causal.CausalGraph.from_edges([("W", "Z"), ("Z", "D"), ("D", "Y")], bidirected=[("W", "D"), ("W", "Y")])
 ident = g.identify("D", "Y")  # identified=True, method="general_id" (Napkin graph!)
 
-# 2. DoubleML PLR: zero-GIL pure-Rust GBDT ("ridge", "lasso", "rf", "honest_rf", "gbdt", ...)
+# 2. DoubleML PLR (pure-Rust GBDT or sklearn callback) + Chernozhukov et al. DML Sensitivity Bounds
 plr_rust = so.causal.fit_dml_plr(y, d, X, ml_l="gbdt", ml_m="gbdt", n_folds=5, seed=42)
-
-# 3. Seamless scikit-learn / custom Python estimator callback bridge
 plr_sk = so.causal.fit_dml_plr(y, d, X, ml_l=Ridge(alpha=1.0), ml_m=GradientBoostingRegressor(), n_folds=5, seed=42)
+sens = so.causal.dml_sensitivity_bounds(plr_rust, cf_y=0.03, cf_d=0.03, rho=1.0)
 
-# 4. Heterogeneous CATE (CausalForestDML) & Exact Optimal PolicyTree
+# 3. Multi-Valued Treatment Average Potential Outcomes (DoubleML APO)
+apo_1 = so.causal.fit_dml_apo(y, d_multi, X, treatment_level=1, ml_g="gbdt", ml_m="gbdt", n_folds=5, seed=42)
+
+# 4. Heterogeneous CATE (CausalForestDML) & Globally Optimal Depth-2 Doubly-Robust PolicyTree
 cf_dml = so.causal.fit_causal_forest_dml(y, d, X, ml_y="gbdt", ml_t="gbdt", n_trees=100, seed=42)
 cate = cf_dml.effect_inference(X_new, alpha=0.05)
+dr = so.causal.fit_dr_learner(y, d_bin, X, ml_y="gbdt", ml_m="gbdt", seed=42)
+policy = so.causal.fit_policy_tree(X, dr.dr_scores, depth=2, min_leaf_size=10)
+actions = policy.predict(X_new)
 ```
 
 ---
 
-### 3.7 Survival Analysis, Cox PH, Parametric AFT & Competing Risks (`survival`)
+### 5.7 Survival Analysis, Cox PH, AFT, Royston–Parmar & Competing Risks (`survival`)
 
 **Rust:**
 ```rust
@@ -289,16 +527,24 @@ let cox = CoxPhModel::fit(x.as_ref(), &durations, &events, &CoxConfig::default()
 ```python
 km = so.survival.kaplan_meier(time, event, ci_method="loglog", rmst_tau=10.0)
 lr = so.survival.logrank_test(time, event, groups, weight="logrank")
+lr_trend = so.survival.logrank_trend_test(time, event, ordered_groups)
+
 cox = so.survival.fit_cox_ph(time, event, X, ties="efron", robust=True)
 zph = so.survival.cox_zph_test(time, event, X, transform="km")
 aft = so.survival.fit_aft(time, event, X, family="weibull")
+rp = so.survival.fit_royston_parmar(time, event, X, df=3, scale="hazard")
 fg = so.survival.fit_fine_gray(time, event_code, X, event_of_interest=1)  # competing risks
-c_idx = so.survival.concordance_index(time, event, -(X @ cox["coef"]))
+
+# Note survival score sign convention (Section 3):
+# concordance_index expects higher = longer survival (-eta); uno_c_index expects higher = higher hazard (+eta)
+eta = X @ cox["coef"]
+c_harrell = so.survival.concordance_index(time, event, -eta)
+c_uno = so.survival.uno_c_index(time_tr, event_tr, time_te, event_te, X_te @ cox["coef"])
 ```
 
 ---
 
-### 3.8 Multivariate Analysis, Lavaan SEM, Vine Copulas & EVT (`multivar`)
+### 5.8 Multivariate Analysis, PLS, FastICA, MANOVA, Lavaan SEM, Vine Copulas & EVT (`multivar`)
 
 **Rust:**
 ```rust
@@ -314,6 +560,10 @@ let rl50 = gev.return_level(50.0, 0.05)?;
 **Python:**
 ```python
 pca = so.multivar.fit_pca(X, n_components=3)
+pls = so.multivar.fit_pls(X, Y, n_components=2, scale=True)
+ica = so.multivar.fit_fast_ica(X, n_components=3, algorithm="parallel", fun="logcosh", seed=42)
+mv_test = so.multivar.manova(X, groups)  # Pillai, Wilks, Hotelling-Lawley, Roy
+
 sem = so.multivar.fit_sem("f1 =~ x1 + x2 + x3\nf2 =~ x4 + x5 + x6", data=data, var_names=["x1","x2","x3","x4","x5","x6"], se="robust")
 lw = so.multivar.ledoit_wolf_cov(X)
 vine = so.multivar.fit_vine_copula(so.multivar.pseudo_observations(X), structure="r_vine", criterion="aic")
@@ -322,7 +572,7 @@ gev = so.multivar.fit_gev(block_maxima, method="mle", return_periods=[10.0, 50.0
 
 ---
 
-### 3.9 Bayesian Probabilistic Programming (PPL), NUTS, VI & PSIS-LOO (`bayes` / `bayes_dsl`)
+### 5.9 Bayesian Probabilistic Programming (PPL), NUTS, VI, Presets & Model Comparison (`bayes` / `bayes_dsl`)
 
 **Rust:**
 ```rust
@@ -339,10 +589,12 @@ let summary = summarize(&idata, 0.94)?;
 let loo = psis_loo(idata.log_likelihood.as_ref().ok_or_else(|| SoError::InvalidInput("missing ll".into()))?)?;
 ```
 
-**Python (`statoxide.bayes_dsl.Model`):**
+**Python (`statoxide.bayes_dsl.Model` & High-Level Presets):**
 ```python
-from statoxide.bayes_dsl import Model
+import statoxide as so
+from statoxide.bayes_dsl import Model  # also accessible as so.bayes_dsl.Model
 
+# 1. Custom compiled Bayesian PPL model via `with Model() as m:`
 with Model() as m:
     alpha = m.normal("alpha", 0.0, 5.0)
     beta = m.normal_vec("beta", X.shape[1], 0.0, 2.5)
@@ -352,7 +604,7 @@ with Model() as m:
     # Full NUTS (Rayon-parallel chains, zero-alloc reverse AD)
     idata = m.sample_nuts(n_draws=1000, n_warmup=1000, n_chains=4, target_accept=0.85, seed=42)
 
-    # Or fast approximate inference / marginal likelihood
+    # Fast approximate inference & SMC marginal likelihood
     advi = m.fit_advi(mode="full_rank", n_iter=3000, seed=42)
     pf = m.fit_pathfinder(n_paths=4, n_draws=1000, seed=42)
     smc = m.sample_smc(n_particles=1000, n_chains=2, seed=42)
@@ -360,11 +612,23 @@ with Model() as m:
 summary = idata.summary(hdi_prob=0.94)  # r_hat, ess_bulk, ess_tail, mcse_mean, hdi_low/high
 loo = idata.psis_loo()                  # elpd_loo, p_loo, looic, pareto_k
 waic = idata.waic()
+
+# 2. High-level presets: Bayesian Linear Regression & Non-Centered Eight Schools
+blr = so.bayes.bayesian_linear_regression(X, y, n_draws=500, n_warmup=500, n_chains=4, seed=42)
+eight_schools = so.bayes.hierarchical_normal_model(
+    y=[28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0],
+    sigma=[15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0],
+    centered=False,
+)
+idata_schools = eight_schools.sample_nuts(n_draws=1000, n_warmup=1000, n_chains=4, target_accept=0.9, seed=42)
+
+# 3. Bayesian Model Comparison (Exact Simplex Stacking / Pseudo-BMA+)
+cmp = so.bayes.compare_models({"full": idata, "alt": idata_alt}, method="stacking")
 ```
 
 ---
 
-## 4. Determinism, Thread Budgets & Error Handling
+## 6. Determinism, Thread Budgets & Error Handling
 
 - **Deterministic reproducibility:** Every stochastic routine (bootstrap, permutation, RF/GRF/GBDT, DoubleML cross-fitting, refuters, GMM-EM, NUTS/HMC/Slice/MH/SMC/ADVI/Pathfinder) takes an explicit `seed: u64` (Rust `SoRng` / Python `seed=...`) and produces deterministic outputs independent of Rayon thread count.
 - **Thread budgeting:** Set `RAYON_NUM_THREADS=4` to cap parallel worker threads on shared or memory-constrained hosts.

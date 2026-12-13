@@ -1,6 +1,6 @@
 # Crate Specification: `so-autodiff`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 (Stage 1B-1) &bull; **Status:** Active Implementation
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
 `so-autodiff` is StatOxide's first-principles automatic differentiation kernel. It delivers forward-mode exact first- and second-order differentiation (`Dual` and `HyperDual`) alongside a static compiled reverse-mode tape (`GraphBuilder` &rarr; `CompiledGraph`) with zero-allocation hot evaluation, fused statistical and Cholesky primitives, and exact Forward-over-Reverse Hessian-Vector Products (HVPs).
 
@@ -92,8 +92,8 @@ with entry $(i, j)$ ($0 \le j \le i < d$) located at `lower_tri_index(i, j) = i 
 
 ## 4. Surface Exposure Contract
 
-- **Kernel & Domain Consumers:** `so-optim` consumes `CompiledGraph` / `EvalWorkspace` / `Dual` for L-BFGS, Newton-CG (via `eval_hvp`), and trust-region solvers; `so-bayes` builds compiled log-posterior graphs for NUTS/HMC, ADVI, Pathfinder, and Laplace approximations; `so-reg` and `so-survival` use `so-autodiff` for custom MLE / M-estimation.
-- **Rust Umbrella (`statoxide`) & Python Facade (`so-py`):** `so-autodiff` is an internal kernel crate; public Rust re-exports and Python model-building surfaces are exposed through domain modeling crates in Waves 2–5.
+- **Kernel & Domain Consumers:** `so-optim`, `so-dist` (`ad_logprob`), and `so-bayes` consume `GraphBuilder` / `CompiledGraph` / `EvalWorkspace` / `Dual` for compiled log-posterior graphs, NUTS/HMC, ADVI, Pathfinder, and exact-HVP Laplace approximations.
+- **Rust Umbrella (`statoxide`) & Python Facade (`so-py`):** Re-exported in Rust as `statoxide::autodiff` behind the `autodiff` Cargo feature (included in `kernel` and default `full`), with `CompiledGraph`, `Dual`, `EvalWorkspace`, `GraphBuilder`, `HyperDual`, and `Var` in `statoxide::prelude`. In Python, `so-autodiff` powers compiled probabilistic graphs via `statoxide.bayes` (`ModelBuilder`, `CompiledModel`) and `statoxide.bayes_dsl.Model` (`so.bayes_dsl`).
 
 ---
 

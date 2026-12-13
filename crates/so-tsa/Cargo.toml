@@ -2,10 +2,15 @@
 name = "so-tsa"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "First-principles time series analysis, state-space Kalman/Durbin-Koopman engine, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM/Johansen, Markov regime-switching, GARCH/DCC volatility, and time-series bootstrap/SPA/MCS for StatOxide."
+documentation = "https://docs.rs/so-tsa"
+readme = "README.md"
+description = "Time series analysis for StatOxide: Kalman state-space engine, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM/Johansen, Markov regime-switching, GARCH/DCC volatility, and time-series bootstrap/SPA/MCS."
+categories = ["science", "mathematics"]
+keywords = ["time-series", "arima", "garch", "var", "kalman"]
 
 [dependencies]
 rayon.workspace = true
