@@ -19,6 +19,7 @@ members = [
     "crates/so-bayes",
     "crates/statoxide",
     "crates/so-py",
+    "crates/so-r2",
 ]
 
 [workspace.package]

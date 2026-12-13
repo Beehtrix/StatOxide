@@ -1,0 +1,30 @@
+[package]
+name = "so-r2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/so-r2"
+readme = "README.md"
+description = "Pure-Rust R-to-Rust statistical compiler and oracle verification toolchain for StatOxide with automatic so-autodiff gradient synthesis."
+categories = ["development-tools", "science", "mathematics"]
+keywords = ["r", "compiler", "statistics", "autodiff", "statoxide"]
+
+[dependencies]
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+so-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+so-autodiff.workspace = true
+so-dist.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-special.workspace = true
+
+[lints]
+workspace = true

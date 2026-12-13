@@ -13,9 +13,10 @@ This section holds the authoritative architecture, verification, decision, crate
 ### Architecture Decision Records (ADRs)
 - **[ADR Index](decisions/README.md)** — Append-only record of structural architectural decisions.
 - **[ADR-001: First-Principles Statistical Workspace](decisions/ADR-001-first-principles-statistical-workspace.md)** — Clean-slate architecture, rejected alternatives, trade-offs, and Wave 0–5 vertical delivery blueprint (all 18 crates now shipped in `0.4.0`).
+- **[ADR-002: Native R Surface (`r-statoxide`) & Pure-Rust R-to-Rust Compiler (`so-r2`)](decisions/ADR-002-r-surface-and-so-r2-compiler.md)** — Planned / Active Design (`0.5.0` track, not yet shipped): Polars-style dual-repo R package (`savvy` + `{nanoarrow}` + prebuilt static archives via R-universe/R-multiverse) and Tier-3 `crates/so-r2` pure-Rust R-to-Rust contributor compiler with automatic `so-autodiff` lowering.
 
 ### Specifications & Algorithms
-- **[Crate Specifications](specifications/README.md)** — Caller-first public API contracts, error taxonomies, invariants, and surface exposure mappings for all 16 `kernel/` and `domain/` crates (all shipped in `0.4.0`).
+- **[Crate Specifications](specifications/README.md)** — Caller-first public API contracts, error taxonomies, invariants, and surface exposure mappings for all 16 shipped `kernel/` and `domain/` crates (`0.4.0`), plus Planned / Active Design (`0.5.0` track) surface specifications for [r-statoxide](specifications/surface/r-statoxide.md) and [so-r2](specifications/surface/so-r2.md).
 - **[Algorithm Design Notes](algorithms/README.md)** — Mathematical derivations, numerical stability analyses, complexity bounds, and edge-case specifications across all 15 `kernel/` and `domain/` design notes (all shipped in `0.4.0`).
 
 ---

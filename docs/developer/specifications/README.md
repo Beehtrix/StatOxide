@@ -47,13 +47,15 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 | `so-multivar` | [domain/so-multivar.md](domain/so-multivar.md) | W5 | **Shipped (`0.4.0`)** |
 | `so-bayes` | [domain/so-bayes.md](domain/so-bayes.md) | W5 | **Shipped (`0.4.0`)** |
 
-### Tier 3 — Surfaces (`surface/`, 2 Crates)
+### Tier 3 — Surfaces (`surface/`, 2 Shipped Crates + 2 Planned `0.5.0` Designs)
 
-| Crate | Surface Contract Reference | Wave | Status |
+| Crate / Package | Surface Specification / Contract Reference | Release / Wave | Status |
 | :--- | :--- | :---: | :--- |
 | `statoxide` | Feature gates & **753**-symbol `prelude` defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.4.0`)** |
 | `so-py` | **535** unique Python exports across **14** zero-copy submodules (`abi3-py311`), Arrow PyCapsule interop, sklearn callback bridge & `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.4.0`)** |
+| `r-statoxide` | [surface/r-statoxide.md](surface/r-statoxide.md) — Separate companion R package (`EthanNOV56/r-statoxide`, `savvy` + `{nanoarrow}`, zero-copy column-major matrices & NA validation, `so-formula` single truth, S3/`{broom}` + 14-module `so$` namespace, Polars-style R-universe/R-multiverse/prebuilt static archives) | `0.5.0` track | **Planned / Active Design** |
+| `so-r2` | [surface/so-r2.md](surface/so-r2.md) — Tier-3 independent sibling crate (`crates/so-r2`, `#![forbid(unsafe_code)]`, zero C/C++ build deps): pure-Rust R-to-Rust contributor compiler with zero-annotation `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` gradient lowering, and R-oracle parity test generation | `0.5.0` track | **Planned / Active Design** |
 
 ---
 
-[Architecture Overview](../architecture/overview.md) &bull; [ADR-001](../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Developer Documentation](../README.md)
+[Architecture Overview](../architecture/overview.md) &bull; [ADR-001](../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [ADR-002](../decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [Developer Documentation](../README.md)
