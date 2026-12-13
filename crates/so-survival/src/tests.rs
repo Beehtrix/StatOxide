@@ -1430,3 +1430,46 @@ fn metrics_harrell_uno_brier_ibs_and_td_auc() {
         Err(SoError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn metrics_signed_zero_scores_canonicalized() {
+    // Regression test: mixing IEEE-754 -0.0 and +0.0 when +0.0 is the maximum score
+    // must not panic in FenwickTree indexing and must match all-+0.0 identically.
+    let dur3 = [1.0, 2.0, 3.0];
+    let ev3 = [true, true, true];
+    let risk_signed = [-0.0, 0.0, -1.0];
+    let risk_pos = [0.0, 0.0, -1.0];
+
+    let uno_signed = uno_c_index(&dur3, &ev3, &dur3, &ev3, &risk_signed, None).unwrap();
+    let uno_pos = uno_c_index(&dur3, &ev3, &dur3, &ev3, &risk_pos, None).unwrap();
+    assert_eq!(uno_signed, uno_pos);
+    assert_close(uno_signed, 5.0 / 6.0, 1e-15, "Uno C-index signed zero");
+
+    let det_signed_max = concordance_index_details(&dur3, &ev3, &risk_signed).unwrap();
+    let det_pos_max = concordance_index_details(&dur3, &ev3, &risk_pos).unwrap();
+    assert_eq!(det_signed_max, det_pos_max);
+
+    // Regression test: mixing -0.0 and +0.0 with positive scores above zero must not
+    // misassign +0.0 to the next positive rank (silent C-index corruption).
+    let dur5 = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let ev5 = [true, true, false, true, true];
+    let scores_signed = [-1.0, -0.0, 0.0, 0.0, 1.0];
+    let scores_pos = [-1.0, 0.0, 0.0, 0.0, 1.0];
+
+    let det_signed = concordance_index_details(&dur5, &ev5, &scores_signed).unwrap();
+    let det_pos = concordance_index_details(&dur5, &ev5, &scores_pos).unwrap();
+    assert_eq!(det_signed.concordant, det_pos.concordant);
+    assert_eq!(det_signed.discordant, det_pos.discordant);
+    assert_eq!(det_signed.tied_risk, det_pos.tied_risk);
+    assert_eq!(det_signed.comparable, det_pos.comparable);
+    assert_eq!(det_signed.c_index, det_pos.c_index);
+
+    // Regression test: time_dependent_auc must treat -0.0 and +0.0 as tied risk scores.
+    let dur4 = [1.0, 2.0, 4.0, 5.0];
+    let ev4 = [true, true, true, true];
+    let auc_signed =
+        time_dependent_auc(&dur4, &ev4, &dur4, &ev4, &[-0.0, -0.0, 0.0, 0.0], 3.0).unwrap();
+    let auc_pos = time_dependent_auc(&dur4, &ev4, &dur4, &ev4, &[0.0, 0.0, 0.0, 0.0], 3.0).unwrap();
+    assert_eq!(auc_signed, auc_pos);
+    assert_close(auc_signed, 0.5, 1e-15, "time_dependent_auc signed zero");
+}

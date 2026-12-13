@@ -8,13 +8,17 @@ use so_core::{
     validate_finite_slice, validate_positive,
 };
 use so_formula::{Formula, FormulaEncoding};
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx, validate_finite_mat,
+};
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
 use so_special::{expit, lgamma, logit, norm_cdf, norm_ppf};
 
+use crate::linear::{EquilibratedChol, compute_hat_diag_from_lower_inv};
 use crate::utils::{
-    CoefTableInput, HALF_LN_2PI, build_summary_table, mat_mul, mat_mul_t, mat_vec_mul, norm_pdf,
-    normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    CoefTableInput, HALF_LN_2PI, build_summary_table, mat_mul, mat_mul_t, mat_t_vec_mul,
+    mat_vec_mul, norm_pdf, normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov,
+    symmetrize, validate_xy,
 };
 use crate::vcov::{VcovRequest, compute_sandwich_vcov};
 
@@ -1079,6 +1083,392 @@ impl GlmFit {
     }
 }
 
+/// Zero-allocation evaluation of $\eta = X \beta + \text{offset}$ into `out`.
+fn compute_eta_into(x: MatRef<'_, f64>, beta: &[f64], offset: Option<&[f64]>, out: &mut [f64]) {
+    if let Some(off) = offset {
+        out.copy_from_slice(off);
+    } else {
+        out.fill(0.0);
+    }
+    for (j, &bj) in beta.iter().enumerate().take(x.ncols()) {
+        if bj != 0.0 {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot += x[(i, j)] * bj;
+            }
+        }
+    }
+}
+
+#[inline]
+fn inf_norm(v: &[f64]) -> f64 {
+    v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
+}
+
+#[inline]
+fn ridge_deviance_penalty(beta: &[f64], config: &IrlsConfig) -> f64 {
+    if config.ridge == 0.0 {
+        return 0.0;
+    }
+    let start = usize::from(!config.penalize_first);
+    let sq: f64 = beta.iter().skip(start).map(|&b| b * b).sum();
+    config.ridge * sq
+}
+
+/// Build ridge-augmented QR system $[\sqrt{W} X; \sqrt{\Lambda}]$ only on QR fallback.
+fn build_ridge_augmented_system(
+    wx: MatRef<'_, f64>,
+    wz: &[f64],
+    config: &IrlsConfig,
+) -> (Mat<f64>, Vec<f64>) {
+    let n = wx.nrows();
+    let p = wx.ncols();
+    let mut wx_aug = Mat::<f64>::zeros(n + p, p);
+    for j in 0..p {
+        for i in 0..n {
+            wx_aug[(i, j)] = wx[(i, j)];
+        }
+    }
+    let sr = config.ridge.sqrt();
+    let start = usize::from(!config.penalize_first);
+    for i in start..p {
+        wx_aug[(n + i, i)] = sr;
+    }
+    let mut wz_aug = vec![0.0_f64; n + p];
+    wz_aug[..n].copy_from_slice(wz);
+    (wx_aug, wz_aug)
+}
+
+/// Solve one weighted IRLS subproblem $\min_\beta \|\sqrt{W} X \beta - w_z\|_2^2 + \beta^\top \Lambda \beta$
+/// via condition-guarded equilibrated Cholesky (with 1-step iterative refinement), seamlessly
+/// falling back to [`ColPivQrSolver`] whenever the weighted Gram matrix is ill-conditioned.
+fn solve_weighted_ls_step(
+    wx: MatRef<'_, f64>,
+    wz: &[f64],
+    config: &IrlsConfig,
+    resid_buf: &mut [f64],
+) -> SoResult<(usize, Vec<f64>)> {
+    let n = wx.nrows();
+    let p = wx.ncols();
+    let mut gram = gram_xtx(wx);
+    let ridge_start = usize::from(!config.penalize_first);
+    if config.ridge > 0.0 {
+        for j in ridge_start..p {
+            gram[(j, j)] += config.ridge;
+        }
+    }
+
+    if let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref()) {
+        let rhs = mat_t_vec_mul(wx, wz);
+        if let Some(mut beta_cand) = eq_chol.solve(&rhs) {
+            // One step of fixed-precision normal-equation refinement:
+            // (W_X^T W_X + Lambda) delta = W_X^T (w_z - W_X beta) - Lambda beta.
+            compute_eta_into(wx, &beta_cand, None, resid_buf);
+            for (r, &wzi) in resid_buf.iter_mut().zip(wz.iter()).take(n) {
+                *r = wzi - *r;
+            }
+            let mut dr = mat_t_vec_mul(wx, resid_buf);
+            if config.ridge > 0.0 {
+                for (dr_j, &b_j) in dr.iter_mut().zip(beta_cand.iter()).skip(ridge_start) {
+                    *dr_j -= config.ridge * b_j;
+                }
+            }
+            if let Some(delta) = eq_chol.solve(&dr) {
+                let mut refined = Vec::with_capacity(p);
+                let mut all_finite = true;
+                for (&b, &d) in beta_cand.iter().zip(delta.iter()) {
+                    let v = b + d;
+                    if !v.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    refined.push(v);
+                }
+                if all_finite {
+                    beta_cand = refined;
+                }
+            }
+            return Ok((p, beta_cand));
+        }
+    }
+
+    // Seamless rank-revealing QR fallback on ill-conditioned or rank-deficient steps.
+    if config.ridge > 0.0 {
+        let (wx_aug, wz_aug) = build_ridge_augmented_system(wx, wz, config);
+        let qr = ColPivQrSolver::factor(wx_aug.as_ref(), None)?;
+        let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(&wz_aug))?.as_ref());
+        Ok((qr.rank(), beta))
+    } else {
+        let qr = ColPivQrSolver::factor(wx, None)?;
+        let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(wz))?.as_ref());
+        Ok((qr.rank(), beta))
+    }
+}
+
+/// Unified output of both the tall-skinny equilibrated Cholesky IRLS fast path and the
+/// general `so_optim::solve_irls` QR path.
+struct GlmIrlsOutput {
+    beta: Vec<f64>,
+    eta: Vec<f64>,
+    working_weights: Vec<f64>,
+    deviance: f64,
+    iterations: usize,
+    rank: usize,
+    converged: bool,
+    xtwx_pinv: Option<Mat<f64>>,
+    hat_diag: Option<Vec<f64>>,
+}
+
+/// Condition-guarded equilibrated Cholesky IRLS engine for well-conditioned tall-skinny
+/// GLMs ($p \ge 2, n \ge 4 p$) with automatic per-iteration [`ColPivQrSolver`] fallback.
+fn solve_glm_irls_fast(
+    adapter: &GlmIrlsAdapter<'_>,
+    x: MatRef<'_, f64>,
+    beta_init: &[f64],
+    offset: Option<&[f64]>,
+    config: &IrlsConfig,
+    need_hat_diag: bool,
+) -> SoResult<GlmIrlsOutput> {
+    config.validate()?;
+    let n = x.nrows();
+    let p = x.ncols();
+    let prior_weights = adapter.prior_weights;
+    validate_finite_mat("x", x)?;
+    validate_finite_slice("beta_init", beta_init)?;
+
+    let mut beta = beta_init.to_vec();
+    let mut eta = vec![0.0_f64; n];
+    compute_eta_into(x, &beta, offset, &mut eta);
+    if !adapter.is_valid_eta(&eta) {
+        return Err(SoError::InvalidInput(
+            "solve_irls: initial beta produces invalid linear predictor eta".to_owned(),
+        ));
+    }
+
+    let mut dev = adapter.deviance(&eta)?;
+    if !dev.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "solve_irls: initial deviance is non-finite".to_owned(),
+        ));
+    }
+    let mut dev_pen = dev + ridge_deviance_penalty(&beta, config);
+
+    let mut wx = Mat::<f64>::zeros(n, p);
+    let mut wz = vec![0.0_f64; n];
+    let mut resid_buf = vec![0.0_f64; n];
+    let mut combined_w = vec![0.0_f64; n];
+    let mut sqrt_w = vec![0.0_f64; n];
+    let mut delta = vec![0.0_f64; p];
+    let mut beta_try = vec![0.0_f64; p];
+    let mut eta_try = vec![0.0_f64; n];
+    let mut actual_step = vec![0.0_f64; p];
+
+    let mut iterations = 0usize;
+    let mut converged = false;
+    let mut last_rank = 0usize;
+
+    for iter in 0..config.max_iter {
+        iterations = iter + 1;
+
+        for i in 0..n {
+            let ei = eta[i];
+            let yi = adapter.y[i];
+            let mu = adapter.link.inv_link(ei);
+            let dmu = adapter.link.dmu_deta(ei);
+            let var = adapter.family.variance(mu).max(1e-15);
+            let ww = ((dmu * dmu) / var).max(1e-15);
+            let dmu_safe = if dmu.abs() < 1e-15 {
+                1e-15_f64.copysign(dmu)
+            } else {
+                dmu
+            };
+            let zi = ei + (yi - mu) / dmu_safe;
+            if !ww.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "working_weights".to_owned(),
+                    index: i,
+                });
+            }
+            if !zi.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "working_response".to_owned(),
+                    index: i,
+                });
+            }
+            let pw = prior_weights.map_or(1.0, |v| v[i]);
+            let cw = ww * pw;
+            let sw = cw.sqrt();
+            let off = offset.map_or(0.0, |o| o[i]);
+            combined_w[i] = cw;
+            sqrt_w[i] = sw;
+            wz[i] = sw * (zi - off);
+        }
+
+        for j in 0..p {
+            for (i, &sw) in sqrt_w.iter().enumerate() {
+                wx[(i, j)] = sw * x[(i, j)];
+            }
+        }
+
+        let (step_rank, beta_cand) =
+            solve_weighted_ls_step(wx.as_ref(), &wz, config, &mut resid_buf)?;
+        last_rank = step_rank;
+
+        for ((d, &bc), &bo) in delta.iter_mut().zip(beta_cand.iter()).zip(beta.iter()) {
+            *d = bc - bo;
+        }
+
+        // Exact step-halving safeguard matching `so_optim::solve_irls`.
+        let mut step = 1.0_f64;
+        let mut accepted: Option<(f64, f64)> = None;
+        let wiggle = 1e-12 * dev_pen.abs().max(1.0);
+
+        for _ in 0..=config.max_step_halving {
+            for ((bt, &bo), &di) in beta_try.iter_mut().zip(beta.iter()).zip(delta.iter()) {
+                *bt = bo + step * di;
+            }
+            compute_eta_into(x, &beta_try, offset, &mut eta_try);
+            if adapter.is_valid_eta(&eta_try)
+                && let Ok(d_try) = adapter.deviance(&eta_try)
+                && d_try.is_finite()
+            {
+                let d_pen_try = d_try + ridge_deviance_penalty(&beta_try, config);
+                if d_pen_try <= dev_pen + wiggle {
+                    accepted = Some((d_try, d_pen_try));
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+
+        let Some((dev_new, dev_pen_new)) = accepted else {
+            let rel_delta = inf_norm(&delta) / (inf_norm(&beta) + 1.0);
+            converged = rel_delta <= config.tol;
+            break;
+        };
+
+        for ((as_i, &bt), &bo) in actual_step.iter_mut().zip(beta_try.iter()).zip(beta.iter()) {
+            *as_i = bt - bo;
+        }
+        let rel_dev = (dev_pen - dev_pen_new).abs() / (dev_pen_new.abs() + 0.1);
+        let rel_step = inf_norm(&actual_step) / (inf_norm(&beta_try) + 1.0);
+
+        beta.copy_from_slice(&beta_try);
+        eta.copy_from_slice(&eta_try);
+        dev = dev_new;
+        dev_pen = dev_pen_new;
+
+        if rel_dev <= config.tol && rel_step <= config.tol {
+            converged = true;
+            break;
+        }
+    }
+
+    // Recompute terminal working weights, (X^T W X + Lambda)^+, and optional hat diagonal.
+    let mut xtwx_pinv = None;
+    let mut hat_diag = None;
+    let mut terminal_valid = true;
+    for i in 0..n {
+        let ei = eta[i];
+        let yi = adapter.y[i];
+        let mu = adapter.link.inv_link(ei);
+        let dmu = adapter.link.dmu_deta(ei);
+        let var = adapter.family.variance(mu).max(1e-15);
+        let ww = ((dmu * dmu) / var).max(1e-15);
+        let dmu_safe = if dmu.abs() < 1e-15 {
+            1e-15_f64.copysign(dmu)
+        } else {
+            dmu
+        };
+        let zi = ei + (yi - mu) / dmu_safe;
+        if !ww.is_finite() || ww < 0.0 || !zi.is_finite() {
+            terminal_valid = false;
+            break;
+        }
+        let pw = prior_weights.map_or(1.0, |v| v[i]);
+        let cw = ww * pw;
+        combined_w[i] = cw;
+        sqrt_w[i] = cw.sqrt();
+    }
+
+    if terminal_valid {
+        for j in 0..p {
+            for (i, &sw) in sqrt_w.iter().enumerate() {
+                wx[(i, j)] = sw * x[(i, j)];
+            }
+        }
+
+        let gram_unpen = gram_xtx(wx.as_ref());
+        if config.ridge == 0.0 {
+            let mut resolved = false;
+            if let Some(eq_chol) = EquilibratedChol::try_factor(gram_unpen.as_ref())
+                && let Some(inv) = eq_chol.inverse()
+            {
+                let h_opt = if need_hat_diag {
+                    eq_chol
+                        .lower_inverse()
+                        .map(|li| compute_hat_diag_from_lower_inv(wx.as_ref(), li.as_ref()))
+                } else {
+                    None
+                };
+                if !need_hat_diag || h_opt.is_some() {
+                    last_rank = p;
+                    xtwx_pinv = Some(inv);
+                    hat_diag = h_opt;
+                    resolved = true;
+                }
+            }
+            if !resolved && let Ok(qr) = ColPivQrSolver::factor(wx.as_ref(), None) {
+                last_rank = qr.rank();
+                xtwx_pinv = qr.xtx_pinv().ok();
+                if need_hat_diag {
+                    hat_diag = Some(qr.hat_diag());
+                }
+            }
+        } else {
+            let mut gram_pen = gram_unpen.clone();
+            let ridge_start = usize::from(!config.penalize_first);
+            for j in ridge_start..p {
+                gram_pen[(j, j)] += config.ridge;
+            }
+            if let Some(eq_chol) = EquilibratedChol::try_factor(gram_pen.as_ref())
+                && let Some(inv) = eq_chol.inverse()
+            {
+                last_rank = p;
+                xtwx_pinv = Some(inv);
+            } else {
+                let (wx_aug, _) = build_ridge_augmented_system(wx.as_ref(), &wz, config);
+                if let Ok(qr) = ColPivQrSolver::factor(wx_aug.as_ref(), None) {
+                    last_rank = qr.rank();
+                    xtwx_pinv = qr.xtx_pinv().ok();
+                }
+            }
+
+            if need_hat_diag {
+                hat_diag = EquilibratedChol::try_factor(gram_unpen.as_ref())
+                    .and_then(|c| c.lower_inverse())
+                    .map(|li| compute_hat_diag_from_lower_inv(wx.as_ref(), li.as_ref()))
+                    .or_else(|| {
+                        ColPivQrSolver::factor(wx.as_ref(), None)
+                            .ok()
+                            .map(|q| q.hat_diag())
+                    });
+            }
+        }
+    }
+
+    Ok(GlmIrlsOutput {
+        beta,
+        eta,
+        working_weights: combined_w,
+        deviance: dev,
+        iterations,
+        rank: last_rank,
+        converged,
+        xtwx_pinv,
+        hat_diag,
+    })
+}
+
 /// Compute safe initial coefficients $\beta_0$ whose linear predictor $\eta_0 = X \beta_0 + \text{offset}$
 /// lies strictly inside the valid domain of `(family, link)`.
 fn compute_initial_beta(
@@ -1091,6 +1481,43 @@ fn compute_initial_beta(
     let n = x.nrows();
     let p = x.ncols();
 
+    // Factor X once: use equilibrated Cholesky on tall-skinny well-conditioned X, else ColPivQR.
+    let eq_chol = if p >= 2 && n >= 4 * p {
+        let gram = gram_xtx(x);
+        EquilibratedChol::try_factor(gram.as_ref())
+    } else {
+        None
+    };
+    let qr_fallback = if eq_chol.is_none() {
+        ColPivQrSolver::factor(x, None).ok()
+    } else {
+        None
+    };
+
+    let mut eta_check = vec![0.0_f64; n];
+    let mut try_project = |target: &[f64]| -> Option<Vec<f64>> {
+        if !target.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let beta = if let Some(ref chol) = eq_chol {
+            let rhs = mat_t_vec_mul(x, target);
+            chol.solve(&rhs)?
+        } else {
+            let qr = qr_fallback.as_ref()?;
+            let b_col = qr.solve_ls(col_ref_from_slice(target)).ok()?;
+            col_to_vec(b_col.as_ref())
+        };
+        compute_eta_into(x, &beta, offset, &mut eta_check);
+        if eta_check
+            .iter()
+            .all(|&e| is_valid_eta_pair(family, link, e))
+        {
+            Some(beta)
+        } else {
+            None
+        }
+    };
+
     // Try projecting link(mu_0) - offset onto column space of X.
     let mu0 = family.initial_mu(y);
     let eta_target: Vec<f64> = mu0
@@ -1098,24 +1525,8 @@ fn compute_initial_beta(
         .enumerate()
         .map(|(i, &m)| link.link(m) - offset.map_or(0.0, |o| o[i]))
         .collect();
-
-    if eta_target.iter().all(|v| v.is_finite())
-        && let Ok(qr) = ColPivQrSolver::factor(x, None)
-        && let Ok(b_col) = qr.solve_ls(col_ref_from_slice(&eta_target))
-    {
-        let beta = col_to_vec(b_col.as_ref());
-        let mut eta_check = mat_vec_mul(x, &beta);
-        if let Some(off) = offset {
-            for (e, &o) in eta_check.iter_mut().zip(off.iter()) {
-                *e += o;
-            }
-        }
-        if eta_check
-            .iter()
-            .all(|&e| is_valid_eta_pair(family, link, e))
-        {
-            return beta;
-        }
+    if let Some(beta) = try_project(&eta_target) {
+        return beta;
     }
 
     // Fallback: project constant mean link(y_bar) onto X, or zero vector if valid.
@@ -1129,23 +1540,8 @@ fn compute_initial_beta(
     let const_target: Vec<f64> = (0..n)
         .map(|i| c_eta - offset.map_or(0.0, |o| o[i]))
         .collect();
-    if const_target.iter().all(|v| v.is_finite())
-        && let Ok(qr) = ColPivQrSolver::factor(x, None)
-        && let Ok(b_col) = qr.solve_ls(col_ref_from_slice(&const_target))
-    {
-        let beta = col_to_vec(b_col.as_ref());
-        let mut eta_check = mat_vec_mul(x, &beta);
-        if let Some(off) = offset {
-            for (e, &o) in eta_check.iter_mut().zip(off.iter()) {
-                *e += o;
-            }
-        }
-        if eta_check
-            .iter()
-            .all(|&e| is_valid_eta_pair(family, link, e))
-        {
-            return beta;
-        }
+    if let Some(beta) = try_project(&const_target) {
+        return beta;
     }
 
     vec![0.0_f64; p]
@@ -1282,6 +1678,34 @@ impl GlmModel {
         let offset = config.offset.as_deref();
         let prior_weights = config.prior_weights.as_deref();
 
+        if let Some(off) = offset {
+            if off.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "GlmModel::fit offset".to_owned(),
+                    expected: n,
+                    actual: off.len(),
+                });
+            }
+            validate_finite_slice("offset", off)?;
+        }
+        if let Some(pw) = prior_weights {
+            if pw.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "GlmModel::fit prior_weights".to_owned(),
+                    expected: n,
+                    actual: pw.len(),
+                });
+            }
+            validate_finite_slice("prior_weights", pw)?;
+            for (idx, &w) in pw.iter().enumerate() {
+                if w < 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "GlmModel::fit: prior weight at index {idx} is negative ({w})"
+                    )));
+                }
+            }
+        }
+
         let beta_init = compute_initial_beta(x, y, config.family, link, offset);
         let adapter = GlmIrlsAdapter {
             y,
@@ -1289,7 +1713,26 @@ impl GlmModel {
             link,
             prior_weights,
         };
-        let irls_res = solve_irls(&adapter, x, &beta_init, offset, prior_weights, &config.irls)?;
+        let need_hat_diag = matches!(
+            config.vcov_kind,
+            VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4
+        );
+        let irls_res = if p >= 2 && n >= 4 * p {
+            solve_glm_irls_fast(&adapter, x, &beta_init, offset, &config.irls, need_hat_diag)?
+        } else {
+            let res = solve_irls(&adapter, x, &beta_init, offset, prior_weights, &config.irls)?;
+            GlmIrlsOutput {
+                beta: res.beta,
+                eta: res.eta,
+                working_weights: res.working_weights,
+                deviance: res.deviance,
+                iterations: res.iterations,
+                rank: res.rank,
+                converged: res.converged,
+                xtwx_pinv: res.xtwx_pinv,
+                hat_diag: None,
+            }
+        };
 
         let rank = irls_res.rank;
         let df_resid = ((n as f64) - (rank as f64)).max(0.0);
@@ -1368,17 +1811,16 @@ impl GlmModel {
                 let var = config.family.variance(mi).max(1e-15);
                 wi * (y[i] - mi) * (dmu / var) * x[(i, j)]
             });
-            // Compute hat diagonal of weighted design sqrt(W) X if HC2/HC3/HC4 requested.
-            let hat_diag = if matches!(
-                config.vcov_kind,
-                VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4
-            ) {
-                let wx = Mat::from_fn(n, p, |i, j| {
-                    irls_res.working_weights[i].max(0.0).sqrt() * x[(i, j)]
-                });
-                ColPivQrSolver::factor(wx.as_ref(), None)
-                    .ok()
-                    .map(|q| q.hat_diag())
+            // Reuse equilibrated Cholesky hat diagonal when available; otherwise QR fallback.
+            let hat_diag = if need_hat_diag {
+                irls_res.hat_diag.or_else(|| {
+                    let wx = Mat::from_fn(n, p, |i, j| {
+                        irls_res.working_weights[i].max(0.0).sqrt() * x[(i, j)]
+                    });
+                    ColPivQrSolver::factor(wx.as_ref(), None)
+                        .ok()
+                        .map(|q| q.hat_diag())
+                })
             } else {
                 None
             };

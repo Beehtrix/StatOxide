@@ -1,6 +1,6 @@
 # Crate Specifications
 
-Before implementing a crate or vertical domain slice in **Waves 1–5**, contributors author a **Caller-First Specification** under this directory. Each specification locks the public API surface (both Rust first-class types and Python facade mapping), error taxonomy, numerical invariants, and external oracle test cases before code is written.
+Before implementing each crate or vertical domain slice across **Waves 1–5**, contributors authored a **Caller-First Specification** under this directory. Each specification locks the public API surface (both Rust first-class types and Python facade mapping), error taxonomy, numerical invariants, and external oracle test cases before implementation.
 
 ---
 
@@ -19,40 +19,40 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 ## Specification Registry by Tier
 
 > [!NOTE]
-> All 7 **Tier 1 Kernel (`kernel/`)** specifications (**Wave 1**) and the first 4 **Tier 2 Modeling Domain (`domain/`)** specifications (`so-stats` and `so-reg` in **Wave 2**; `so-panel` and `so-tsa` in **Wave 3**) are authored and implemented. The remaining **Tier 2 Modeling Domain (`domain/`)** crates (`so-survival`, `so-multivar`, `so-learners`, `so-causal`, and `so-bayes` in **Waves 4–5**) and standalone **Tier 3 Surface (`surface/`)** specifications remain planned; current surface exposure is specified inside each crate specification. Planned paths use inline code formatting until authored.
+> **All 18 Workspace Crates Shipped (`0.3.0-alpha.1`):** All **7 Tier 1 Kernel (`kernel/`)** specifications and all **9 Tier 2 Modeling Domain (`domain/`)** specifications are authored, implemented, and live-oracle verified. Surface exposure contracts for the **2 Tier 3 Surface** crates (`statoxide` and `so-py`) are specified directly inside each kernel/domain crate specification alongside [Architecture Overview](../architecture/overview.md).
 
-### Kernel (`kernel/`)
+### Tier 1 — Kernel (`kernel/`, 7 Crates)
 
-| Crate | Specification | Target Wave | Status |
+| Crate | Specification | Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `so-core` | [kernel/so-core.md](kernel/so-core.md) | W1 | **Implemented (Wave 1)** |
-| `so-special` | [kernel/so-special.md](kernel/so-special.md) | W1 | **Implemented (Wave 1)** |
-| `so-linalg` | [kernel/so-linalg.md](kernel/so-linalg.md) | W1 | **Implemented (Wave 1)** |
-| `so-autodiff` | [kernel/so-autodiff.md](kernel/so-autodiff.md) | W1 | **Implemented (Wave 1)** |
-| `so-optim` | [kernel/so-optim.md](kernel/so-optim.md) | W1 | **Implemented (Wave 1)** |
-| `so-dist` | [kernel/so-dist.md](kernel/so-dist.md) | W1 | **Implemented (Wave 1)** |
-| `so-formula` | [kernel/so-formula.md](kernel/so-formula.md) | W1 | **Implemented (Wave 1)** |
+| `so-core` | [kernel/so-core.md](kernel/so-core.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-special` | [kernel/so-special.md](kernel/so-special.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-linalg` | [kernel/so-linalg.md](kernel/so-linalg.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-autodiff` | [kernel/so-autodiff.md](kernel/so-autodiff.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-optim` | [kernel/so-optim.md](kernel/so-optim.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-dist` | [kernel/so-dist.md](kernel/so-dist.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-formula` | [kernel/so-formula.md](kernel/so-formula.md) | W1 | **Shipped (`0.3.0-alpha.1`)** |
 
-### Modeling Domains (`domain/`)
+### Tier 2 — Modeling Domains (`domain/`, 9 Crates)
 
-| Crate | Specification | Target Wave | Status |
+| Crate | Specification | Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `so-stats` | [domain/so-stats.md](domain/so-stats.md) | W2 | **Implemented (Wave 2)** |
-| `so-reg` | [domain/so-reg.md](domain/so-reg.md) | W2 | **Implemented (Wave 2)** |
-| `so-panel` | [domain/so-panel.md](domain/so-panel.md) | W3 | **Implemented (Wave 3)** |
-| `so-tsa` | [domain/so-tsa.md](domain/so-tsa.md) | W3 | **Implemented (Wave 3)** |
-| `so-survival` | `domain/so-survival.md` | W4 | Planned |
-| `so-multivar` | `domain/so-multivar.md` | W4 | Planned |
-| `so-learners` | `domain/so-learners.md` | W4 | Planned |
-| `so-causal` | `domain/so-causal.md` | W4 | Planned |
-| `so-bayes` | `domain/so-bayes.md` | W5 | Planned |
+| `so-stats` | [domain/so-stats.md](domain/so-stats.md) | W2 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-reg` | [domain/so-reg.md](domain/so-reg.md) | W2 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-panel` | [domain/so-panel.md](domain/so-panel.md) | W3 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-tsa` | [domain/so-tsa.md](domain/so-tsa.md) | W3 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-learners` | [domain/so-learners.md](domain/so-learners.md) | W4 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-causal` | [domain/so-causal.md](domain/so-causal.md) | W4 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-survival` | [domain/so-survival.md](domain/so-survival.md) | W5 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-multivar` | [domain/so-multivar.md](domain/so-multivar.md) | W5 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-bayes` | [domain/so-bayes.md](domain/so-bayes.md) | W5 | **Shipped (`0.3.0-alpha.1`)** |
 
-### Surfaces (`surface/`)
+### Tier 3 — Surfaces (`surface/`, 2 Crates)
 
-| Crate | Planned Spec Path | Target Wave | Status |
+| Crate | Surface Contract Reference | Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | `surface/statoxide.md` | W1–W5 | Planned |
-| `so-py` | `surface/so-py.md` | W1–W5 | Planned |
+| `statoxide` | Feature gates & 661-symbol prelude defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.3.0-alpha.1`)** |
+| `so-py` | 14 zero-copy Python submodules, Arrow PyCapsule interop, sklearn callback bridge & `bayes_dsl.Model` defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.3.0-alpha.1`)** |
 
 ---
 

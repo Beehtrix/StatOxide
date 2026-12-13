@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 200" width="360" height="200">
+  <title>StatOxide</title>
+  <desc>The letters so with three dots forming the therefore sign inside the o.</desc>
+  <path fill="#102C4C" fill-rule="evenodd" d="
+    M146 13C129 5 108 1 86 1C35 1 7 24 7 62
+    C7 95 31 111 70 119C91 123 99 128 99 138
+    C99 149 88 155 67 155C45 155 22 148 0 136
+    V183C18 193 42 199 69 199C118 199 149 179 170.12 143.84
+    A100 100 0 1 0 173.397 50L144 100.92
+    C133 87 114 81 88 75C68 70 58 67 58 57
+    C58 47 68 42 88 42C107 42 128 47 146 56Z
+    M318 100a58 58 0 1 0-116 0a58 58 0 1 0 116 0Z"/>
+  <g fill="#FF572B">
+    <circle cx="260" cy="74" r="14"/>
+    <circle cx="237.483" cy="113" r="14"/>
+    <circle cx="282.517" cy="113" r="14"/>
+  </g>
+</svg>

@@ -72,15 +72,24 @@ impl FenwickTree {
     }
 }
 
+/// Canonicalize IEEE-754 negative zero (`-0.0`) to `+0.0` so `f64::total_cmp` agrees with `==`.
+#[inline]
+fn canonicalize_zero(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
 /// Coordinate-compress finite values into 1-based sorted ranks `1..=n_unique`.
 fn compress_scores(scores: &[f64]) -> (Vec<usize>, usize) {
-    let mut unique = scores.to_vec();
+    let mut unique: Vec<f64> = scores.iter().map(|&s| canonicalize_zero(s)).collect();
     unique.sort_by(f64::total_cmp);
     unique.dedup();
     let n_unique = unique.len();
     let ranks: Vec<usize> = scores
         .iter()
-        .map(|s| unique.partition_point(|u| u.total_cmp(s).is_lt()) + 1)
+        .map(|&s| {
+            let sc = canonicalize_zero(s);
+            unique.partition_point(|u| u.total_cmp(&sc).is_lt()) + 1
+        })
         .collect();
     (ranks, n_unique)
 }
@@ -125,8 +134,8 @@ pub fn concordance_index_details(
     let mut order: Vec<usize> = (0..n).collect();
     // Sort descending by duration; within equal times put censored before events.
     order.sort_by(|&a, &b| {
-        durations[b]
-            .total_cmp(&durations[a])
+        canonicalize_zero(durations[b])
+            .total_cmp(&canonicalize_zero(durations[a]))
             .then_with(|| events[a].cmp(&events[b]))
     });
 
@@ -276,8 +285,8 @@ pub fn uno_c_index(
     let (ranks, n_unique) = compress_scores(risk_scores);
     let mut order: Vec<usize> = (0..n_test).collect();
     order.sort_by(|&a, &b| {
-        test_durations[b]
-            .total_cmp(&test_durations[a])
+        canonicalize_zero(test_durations[b])
+            .total_cmp(&canonicalize_zero(test_durations[a]))
             .then_with(|| test_events[a].cmp(&test_events[b]))
     });
 
@@ -582,10 +591,10 @@ pub fn time_dependent_auc(
                         "censoring survival G(t^-) vanishes at case time {t_i}"
                     )));
                 }
-                cases.push((risk_scores[i], 1.0 / g_i));
+                cases.push((canonicalize_zero(risk_scores[i]), 1.0 / g_i));
             }
         } else {
-            controls.push(risk_scores[i]);
+            controls.push(canonicalize_zero(risk_scores[i]));
         }
     }
 

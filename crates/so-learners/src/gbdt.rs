@@ -108,10 +108,9 @@ impl GbdtLoss {
         y: &[f64],
         raw_preds: &[f64],
         weights: Option<&[f64]>,
-        grads: &mut [f64],
-        hess: &mut [f64],
+        gh: &mut [(f64, f64)],
     ) {
-        for i in 0..y.len() {
+        for (i, slot) in gh.iter_mut().enumerate() {
             let wi = weights.map_or(1.0, |w| w[i]);
             let yi = y[i];
             let fi = raw_preds[i];
@@ -143,8 +142,7 @@ impl GbdtLoss {
                     (g, 1.0)
                 }
             };
-            grads[i] = wi * g;
-            hess[i] = wi * h;
+            *slot = (wi * g, wi * h);
         }
     }
 }
@@ -412,7 +410,222 @@ pub(crate) struct BinStat {
     pub(crate) count: usize,
 }
 
+#[inline]
+fn should_parallelize_histogram(n_rows: usize, n_features: usize) -> bool {
+    (n_rows >= 1024 && n_features >= 4) || (n_rows >= 8192 && n_features >= 2)
+}
+
+/// Accumulate a single feature histogram directly from contiguous root `(grad, hess)` pairs
+/// into an L1-resident stack buffer (`[BinStat; 256]`) with zero bounds checks and zero
+/// heap allocation, preserving exact sequential floating-point summation order.
+#[inline]
+fn accumulate_feature_contiguous(col: &[u8], gh: &[(f64, f64)], dst: &mut [BinStat]) {
+    let mut local = [BinStat::default(); 256];
+    let (c_chunks, c_rem) = col.as_chunks::<4>();
+    let (gh_chunks, gh_rem) = gh.as_chunks::<4>();
+    for (cc, ghc) in c_chunks.iter().zip(gh_chunks.iter()) {
+        let s0 = &mut local[cc[0] as usize];
+        s0.grad += ghc[0].0;
+        s0.hess += ghc[0].1;
+        s0.count += 1;
+        let s1 = &mut local[cc[1] as usize];
+        s1.grad += ghc[1].0;
+        s1.hess += ghc[1].1;
+        s1.count += 1;
+        let s2 = &mut local[cc[2] as usize];
+        s2.grad += ghc[2].0;
+        s2.hess += ghc[2].1;
+        s2.count += 1;
+        let s3 = &mut local[cc[3] as usize];
+        s3.grad += ghc[3].0;
+        s3.hess += ghc[3].1;
+        s3.count += 1;
+    }
+    for (&b, &(g, h)) in c_rem.iter().zip(gh_rem.iter()) {
+        let slot = &mut local[b as usize];
+        slot.grad += g;
+        slot.hess += h;
+        slot.count += 1;
+    }
+    dst.copy_from_slice(&local[..dst.len()]);
+}
+
+/// Accumulate a single feature histogram for indexed `rows` using pre-packed contiguous
+/// `(grad, hess)` pairs so every feature reads gradients sequentially without redundant
+/// random gathers.
+#[inline]
+fn accumulate_feature_packed(
+    col: &[u8],
+    rows: &[usize],
+    packed_gh: &[(f64, f64)],
+    dst: &mut [BinStat],
+) {
+    let mut local = [BinStat::default(); 256];
+    let (r_chunks, r_rem) = rows.as_chunks::<4>();
+    let (gh_chunks, gh_rem) = packed_gh.as_chunks::<4>();
+    for (rc, ghc) in r_chunks.iter().zip(gh_chunks.iter()) {
+        let b0 = col[rc[0]] as usize;
+        let b1 = col[rc[1]] as usize;
+        let b2 = col[rc[2]] as usize;
+        let b3 = col[rc[3]] as usize;
+        let s0 = &mut local[b0];
+        s0.grad += ghc[0].0;
+        s0.hess += ghc[0].1;
+        s0.count += 1;
+        let s1 = &mut local[b1];
+        s1.grad += ghc[1].0;
+        s1.hess += ghc[1].1;
+        s1.count += 1;
+        let s2 = &mut local[b2];
+        s2.grad += ghc[2].0;
+        s2.hess += ghc[2].1;
+        s2.count += 1;
+        let s3 = &mut local[b3];
+        s3.grad += ghc[3].0;
+        s3.hess += ghc[3].1;
+        s3.count += 1;
+    }
+    for (&r, &(g, h)) in r_rem.iter().zip(gh_rem.iter()) {
+        let slot = &mut local[col[r] as usize];
+        slot.grad += g;
+        slot.hess += h;
+        slot.count += 1;
+    }
+    dst.copy_from_slice(&local[..dst.len()]);
+}
+
+/// Accumulate a single feature histogram without packing (optimal when `active_features.len() == 1`).
+#[inline]
+fn accumulate_feature_indexed(
+    col: &[u8],
+    rows: &[usize],
+    gh_all: &[(f64, f64)],
+    dst: &mut [BinStat],
+) {
+    let mut local = [BinStat::default(); 256];
+    for &r in rows {
+        let (g, h) = gh_all[r];
+        let slot = &mut local[col[r] as usize];
+        slot.grad += g;
+        slot.hess += h;
+        slot.count += 1;
+    }
+    dst.copy_from_slice(&local[..dst.len()]);
+}
+
+/// Split a flat node histogram into disjoint mutable per-feature slices for strictly
+/// ascending `active_features` so Rayon threads write directly without per-feature allocations.
+fn split_active_slices<'a>(
+    binner: &QuantileBinner,
+    active_features: &[usize],
+    hist: &'a mut [BinStat],
+) -> Vec<(usize, &'a mut [BinStat])> {
+    let mut rem = hist;
+    let mut cursor = 0usize;
+    let mut slices = Vec::with_capacity(active_features.len());
+    for &feat in active_features {
+        let start = binner.bin_offsets[feat];
+        let nb = binner.n_bins[feat];
+        let (_, after_gap) = rem.split_at_mut(start - cursor);
+        let (feat_slice, tail) = after_gap.split_at_mut(nb);
+        slices.push((feat, feat_slice));
+        rem = tail;
+        cursor = start + nb;
+    }
+    slices
+}
+
+/// Build flat per-node histogram into pre-allocated `hist` for contiguous root rows `0..n_tr`.
+fn build_histogram_contiguous_into(
+    binner: &QuantileBinner,
+    active_features: &[usize],
+    gh: &[(f64, f64)],
+    hist: &mut [BinStat],
+) {
+    if active_features.len() < binner.ncols {
+        hist.fill(BinStat::default());
+    }
+    if active_features.is_empty() {
+        return;
+    }
+
+    let is_strictly_ascending = active_features.windows(2).all(|w| w[0] < w[1]);
+    if is_strictly_ascending && should_parallelize_histogram(gh.len(), active_features.len()) {
+        split_active_slices(binner, active_features, hist)
+            .into_par_iter()
+            .for_each(|(feat, slice)| {
+                accumulate_feature_contiguous(binner.feature_bins(feat), gh, slice);
+            });
+    } else {
+        for &feat in active_features {
+            let start = binner.bin_offsets[feat];
+            let nb = binner.n_bins[feat];
+            accumulate_feature_contiguous(
+                binner.feature_bins(feat),
+                gh,
+                &mut hist[start..(start + nb)],
+            );
+        }
+    }
+}
+
+/// Build flat per-node histogram into pre-allocated `hist` for arbitrary observation slice `rows`,
+/// packing `(grad, hess)` once into `packed_gh` so every feature reads gradients sequentially.
+fn build_histogram_rows_into(
+    binner: &QuantileBinner,
+    active_features: &[usize],
+    rows: &[usize],
+    gh_all: &[(f64, f64)],
+    packed_gh: &mut Vec<(f64, f64)>,
+    hist: &mut [BinStat],
+) {
+    if active_features.len() < binner.ncols {
+        hist.fill(BinStat::default());
+    }
+    if active_features.is_empty() {
+        return;
+    }
+
+    if active_features.len() == 1 {
+        let feat = active_features[0];
+        let start = binner.bin_offsets[feat];
+        let nb = binner.n_bins[feat];
+        accumulate_feature_indexed(
+            binner.feature_bins(feat),
+            rows,
+            gh_all,
+            &mut hist[start..(start + nb)],
+        );
+        return;
+    }
+
+    packed_gh.clear();
+    packed_gh.extend(rows.iter().map(|&r| gh_all[r]));
+    let packed: &[(f64, f64)] = packed_gh.as_slice();
+
+    let is_strictly_ascending = active_features.windows(2).all(|w| w[0] < w[1]);
+    if is_strictly_ascending && should_parallelize_histogram(rows.len(), active_features.len()) {
+        split_active_slices(binner, active_features, hist)
+            .into_par_iter()
+            .for_each(|(feat, slice)| {
+                accumulate_feature_packed(binner.feature_bins(feat), rows, packed, slice);
+            });
+    } else {
+        for &feat in active_features {
+            let start = binner.bin_offsets[feat];
+            let nb = binner.n_bins[feat];
+            accumulate_feature_packed(
+                binner.feature_bins(feat),
+                rows,
+                packed,
+                &mut hist[start..(start + nb)],
+            );
+        }
+    }
+}
+
 /// Build flat per-node histogram across `active_features` for observations `rows`.
+#[cfg(test)]
 pub(crate) fn build_histogram(
     binner: &QuantileBinner,
     active_features: &[usize],
@@ -421,64 +634,53 @@ pub(crate) fn build_histogram(
     hess: &[f64],
 ) -> Vec<BinStat> {
     let mut hist = vec![BinStat::default(); binner.total_bins()];
-    let work = rows.len().saturating_mul(active_features.len());
-
-    if work >= 16_384 && active_features.len() >= 2 {
-        let chunks: Vec<(usize, Vec<BinStat>)> = active_features
-            .par_iter()
-            .map(|&feat| {
-                let nb = binner.n_bins[feat];
-                let mut local = vec![BinStat::default(); nb];
-                let col = binner.feature_bins(feat);
-                for &r in rows {
-                    let b = col[r] as usize;
-                    let slot = &mut local[b];
-                    slot.grad += grads[r];
-                    slot.hess += hess[r];
-                    slot.count += 1;
-                }
-                (feat, local)
-            })
-            .collect();
-        for (feat, local) in chunks {
-            let start = binner.bin_offsets[feat];
-            hist[start..(start + local.len())].copy_from_slice(&local);
-        }
+    if active_features.is_empty() || rows.is_empty() {
+        return hist;
+    }
+    let packed_gh: Vec<(f64, f64)> = rows.iter().map(|&r| (grads[r], hess[r])).collect();
+    let is_strictly_ascending = active_features.windows(2).all(|w| w[0] < w[1]);
+    if is_strictly_ascending && should_parallelize_histogram(rows.len(), active_features.len()) {
+        split_active_slices(binner, active_features, &mut hist)
+            .into_par_iter()
+            .for_each(|(feat, slice)| {
+                accumulate_feature_packed(binner.feature_bins(feat), rows, &packed_gh, slice);
+            });
     } else {
         for &feat in active_features {
             let start = binner.bin_offsets[feat];
-            let col = binner.feature_bins(feat);
-            let slice = &mut hist[start..(start + binner.n_bins[feat])];
-            for &r in rows {
-                let b = col[r] as usize;
-                let slot = &mut slice[b];
-                slot.grad += grads[r];
-                slot.hess += hess[r];
-                slot.count += 1;
-            }
+            let nb = binner.n_bins[feat];
+            accumulate_feature_packed(
+                binner.feature_bins(feat),
+                rows,
+                &packed_gh,
+                &mut hist[start..(start + nb)],
+            );
         }
     }
     hist
 }
 
+/// In-place LightGBM histogram subtraction trick: overwrites `parent` with `parent - smaller`
+/// in $O(\text{total\_bins})$ with zero heap allocation.
+fn subtract_histogram_in_place(parent: &mut [BinStat], smaller: &[BinStat]) {
+    for (p, s) in parent.iter_mut().zip(smaller.iter()) {
+        let count = p.count.saturating_sub(s.count);
+        if count == 0 {
+            *p = BinStat::default();
+        } else {
+            p.grad -= s.grad;
+            p.hess -= s.hess;
+            p.count = count;
+        }
+    }
+}
+
 /// Exact LightGBM histogram subtraction trick: `larger = parent - smaller` in $O(\text{total\_bins})$.
+#[cfg(test)]
 pub(crate) fn subtract_histogram(parent: &[BinStat], smaller: &[BinStat]) -> Vec<BinStat> {
-    parent
-        .iter()
-        .zip(smaller.iter())
-        .map(|(p, s)| {
-            let count = p.count.saturating_sub(s.count);
-            if count == 0 {
-                BinStat::default()
-            } else {
-                BinStat {
-                    grad: p.grad - s.grad,
-                    hess: p.hess - s.hess,
-                    count,
-                }
-            }
-        })
-        .collect()
+    let mut out = parent.to_vec();
+    subtract_histogram_in_place(&mut out, smaller);
+    out
 }
 
 /// L1 soft-thresholding operator $S(g, \alpha) = \operatorname{sign}(g)\max(|g| - \alpha, 0)$.
@@ -723,29 +925,62 @@ fn find_best_histogram_split(
         best
     };
 
-    let candidates: Vec<Option<SplitCandidate>> = if active_features.len() >= 16 {
-        active_features
+    let merge_best =
+        |best: Option<SplitCandidate>, cand: Option<SplitCandidate>| -> Option<SplitCandidate> {
+            let Some(cand) = cand else {
+                return best;
+            };
+            let replace = match &best {
+                None => true,
+                Some(cur) => {
+                    cand.gain > cur.gain + 1e-15
+                        || ((cand.gain - cur.gain).abs() <= 1e-15 && cand.feature < cur.feature)
+                }
+            };
+            if replace { Some(cand) } else { best }
+        };
+
+    if active_features.len() >= 64 {
+        let candidates: Vec<Option<SplitCandidate>> = active_features
             .par_iter()
             .map(|&f| scan_feature(f))
-            .collect()
+            .collect();
+        candidates.into_iter().fold(None, merge_best)
     } else {
-        active_features.iter().map(|&f| scan_feature(f)).collect()
-    };
+        active_features
+            .iter()
+            .fold(None, |acc, &f| merge_best(acc, scan_feature(f)))
+    }
+}
 
-    let mut best_all: Option<SplitCandidate> = None;
-    for cand in candidates.into_iter().flatten() {
-        let replace = match &best_all {
-            None => true,
-            Some(cur) => {
-                cand.gain > cur.gain + 1e-15
-                    || ((cand.gain - cur.gain).abs() <= 1e-15 && cand.feature < cur.feature)
-            }
-        };
-        if replace {
-            best_all = Some(cand);
+/// Reusable scratch buffers shared across all boosting rounds to eliminate per-node
+/// and per-tree histogram and gather-buffer heap allocations.
+struct TreeScratch {
+    hist_pool: Vec<Vec<BinStat>>,
+    packed_gh: Vec<(f64, f64)>,
+    row_indices: Vec<usize>,
+    total_bins: usize,
+}
+
+impl TreeScratch {
+    fn new(n_rows: usize, max_leaves: usize, total_bins: usize) -> Self {
+        Self {
+            hist_pool: Vec::with_capacity(max_leaves),
+            packed_gh: Vec::with_capacity(n_rows),
+            row_indices: Vec::with_capacity(n_rows),
+            total_bins,
         }
     }
-    best_all
+
+    fn acquire_hist(&mut self) -> Vec<BinStat> {
+        self.hist_pool
+            .pop()
+            .unwrap_or_else(|| vec![BinStat::default(); self.total_bins])
+    }
+
+    fn release_hist(&mut self, hist: Vec<BinStat>) {
+        self.hist_pool.push(hist);
+    }
 }
 
 /// Context passed into a single leaf-wise boosting round.
@@ -753,28 +988,37 @@ struct BoostRoundInput<'a> {
     binner: &'a QuantileBinner,
     y_train: &'a [f64],
     w_train: Option<&'a [f64]>,
-    raw_preds: &'a [f64],
-    grads: &'a [f64],
-    hess: &'a [f64],
+    gh: &'a [(f64, f64)],
     config: &'a GbdtConfig,
 }
 
-/// Fit one leaf-wise histogram tree using the LightGBM histogram subtraction trick.
+/// Fit one leaf-wise histogram tree using pre-allocated flat histogram buffers and the
+/// in-place LightGBM histogram subtraction trick.
 fn fit_histogram_tree(
     input: &BoostRoundInput<'_>,
-    mut row_indices: Vec<usize>,
+    scratch: &mut TreeScratch,
     active_features: &[usize],
+    is_full_contiguous: bool,
+    raw_preds: &mut [f64],
     gain_importances: &mut [f64],
 ) -> GbdtTree {
     let binner = input.binner;
     let config = input.config;
-    let n_root = row_indices.len();
+    let n_root = scratch.row_indices.len();
 
     let mut root_g = 0.0_f64;
     let mut root_h = 0.0_f64;
-    for &r in &row_indices {
-        root_g += input.grads[r];
-        root_h += input.hess[r];
+    if is_full_contiguous {
+        for &(g, h) in input.gh {
+            root_g += g;
+            root_h += h;
+        }
+    } else {
+        for &r in &scratch.row_indices {
+            let (g, h) = input.gh[r];
+            root_g += g;
+            root_h += h;
+        }
     }
 
     let root_w = leaf_weight(
@@ -785,13 +1029,19 @@ fn fit_histogram_tree(
         f64::NEG_INFINITY,
         f64::INFINITY,
     );
-    let root_hist = build_histogram(
-        binner,
-        active_features,
-        &row_indices,
-        input.grads,
-        input.hess,
-    );
+    let mut root_hist = scratch.acquire_hist();
+    if is_full_contiguous {
+        build_histogram_contiguous_into(binner, active_features, input.gh, &mut root_hist);
+    } else {
+        build_histogram_rows_into(
+            binner,
+            active_features,
+            &scratch.row_indices,
+            input.gh,
+            &mut scratch.packed_gh,
+            &mut root_hist,
+        );
+    }
 
     let mut nodes = vec![GbdtNode::leaf(root_w)];
     let mut states = vec![NodeBuildState {
@@ -817,7 +1067,7 @@ fn fit_histogram_tree(
             break;
         };
         let parent_id = split.node_id;
-        let parent_hist = match states[parent_id].hist.take() {
+        let mut parent_hist = match states[parent_id].hist.take() {
             Some(h) => h,
             None => continue,
         };
@@ -829,16 +1079,18 @@ fn fit_histogram_tree(
 
         // In-place partition of `row_indices[row_start..row_end]` around `(split.feature, split.bin)`.
         let col_bins = binner.feature_bins(split.feature);
+        let split_bin = split.bin as u8;
         let mut mid_pos = row_start;
         for i in row_start..row_end {
-            if (col_bins[row_indices[i]] as usize) <= split.bin {
-                row_indices.swap(i, mid_pos);
+            if col_bins[scratch.row_indices[i]] <= split_bin {
+                scratch.row_indices.swap(i, mid_pos);
                 mid_pos += 1;
             }
         }
         let n_left = mid_pos - row_start;
         let n_right = row_end - mid_pos;
         if n_left < config.min_child_samples || n_right < config.min_child_samples {
+            scratch.release_hist(parent_hist);
             continue;
         }
 
@@ -870,31 +1122,36 @@ fn fit_histogram_tree(
         gain_importances[split.feature] += split.gain + config.min_split_gain;
         n_leaves += 1;
 
-        // Exact LightGBM histogram subtraction trick: build only smaller child's histogram!
+        // Exact LightGBM histogram subtraction trick: build only smaller child's histogram
+        // into a pooled buffer and overwrite parent_hist in place for the larger child!
         let (left_hist, right_hist) =
             if n_leaves < config.max_leaves && depth + 1 < config.max_depth {
+                let mut small_hist = scratch.acquire_hist();
                 if n_left <= n_right {
-                    let lh = build_histogram(
+                    build_histogram_rows_into(
                         binner,
                         active_features,
-                        &row_indices[row_start..mid_pos],
-                        input.grads,
-                        input.hess,
+                        &scratch.row_indices[row_start..mid_pos],
+                        input.gh,
+                        &mut scratch.packed_gh,
+                        &mut small_hist,
                     );
-                    let rh = subtract_histogram(&parent_hist, &lh);
-                    (Some(lh), Some(rh))
+                    subtract_histogram_in_place(&mut parent_hist, &small_hist);
+                    (Some(small_hist), Some(parent_hist))
                 } else {
-                    let rh = build_histogram(
+                    build_histogram_rows_into(
                         binner,
                         active_features,
-                        &row_indices[mid_pos..row_end],
-                        input.grads,
-                        input.hess,
+                        &scratch.row_indices[mid_pos..row_end],
+                        input.gh,
+                        &mut scratch.packed_gh,
+                        &mut small_hist,
                     );
-                    let lh = subtract_histogram(&parent_hist, &rh);
-                    (Some(lh), Some(rh))
+                    subtract_histogram_in_place(&mut parent_hist, &small_hist);
+                    (Some(parent_hist), Some(small_hist))
                 }
             } else {
+                scratch.release_hist(parent_hist);
                 (None, None)
             };
 
@@ -941,22 +1198,42 @@ fn fit_histogram_tree(
         }
     }
 
+    // Recycle all live node histogram buffers back into the pool for the next tree.
+    for state in &mut states {
+        if let Some(h) = state.hist.take() {
+            scratch.release_hist(h);
+        }
+    }
+
     // Exact LightGBM `RenewTreeOutput` for quantile pinball loss: refit each leaf value
     // to the exact weighted tau-quantile of residuals inside that leaf (clamped to monotone bounds!).
     if let GbdtLoss::Quantile { tau } = config.loss {
-        for (node_id, (node, state)) in nodes.iter_mut().zip(states.iter()).enumerate() {
-            let _ = node_id;
+        for (node, state) in nodes.iter_mut().zip(states.iter()) {
             if node.feature.is_none() {
-                let slice = &row_indices[state.row_start..state.row_end];
+                let slice = &scratch.row_indices[state.row_start..state.row_end];
                 if !slice.is_empty() {
                     let resids: Vec<f64> = slice
                         .iter()
-                        .map(|&r| input.y_train[r] - input.raw_preds[r])
+                        .map(|&r| input.y_train[r] - raw_preds[r])
                         .collect();
                     let w_leaf: Option<Vec<f64>> =
                         input.w_train.map(|w| slice.iter().map(|&r| w[r]).collect());
                     let q = weighted_quantile(&resids, w_leaf.as_deref(), tau);
                     node.value = q.clamp(state.lower_bound, state.upper_bound);
+                }
+            }
+        }
+    }
+
+    // When all training rows participated (subsample == 1.0), every leaf already holds its exact
+    // partitioned row slice, so update `raw_preds` directly without re-traversing the tree.
+    if is_full_contiguous {
+        let lr = config.learning_rate;
+        for (node, state) in nodes.iter().zip(states.iter()) {
+            if node.feature.is_none() {
+                let delta = lr * node.value;
+                for &r in &scratch.row_indices[state.row_start..state.row_end] {
+                    raw_preds[r] += delta;
                 }
             }
         }
@@ -1048,8 +1325,7 @@ impl GbdtEnsembleCore {
 
         let init_score = config.loss.init_score(&y_tr, w_tr.as_deref());
         let mut raw_preds = vec![init_score; n_tr];
-        let mut grads = vec![0.0_f64; n_tr];
-        let mut hess = vec![0.0_f64; n_tr];
+        let mut gh = vec![(0.0_f64, 0.0_f64); n_tr];
 
         let has_val = !val_rows.is_empty();
         let y_val: Vec<f64> = val_rows.iter().map(|&r| y[r]).collect();
@@ -1065,52 +1341,63 @@ impl GbdtEnsembleCore {
 
         let n_col_sub = (((p as f64) * config.colsample_bytree).round() as usize).clamp(1, p);
         let n_row_sub = (((n_tr as f64) * config.subsample).round() as usize).clamp(1, n_tr);
+        let all_features: Vec<usize> = (0..p).collect();
+        let mut scratch = TreeScratch::new(n_tr, config.max_leaves, binner.total_bins());
 
         let mut trees = Vec::with_capacity(config.n_estimators);
         let mut gain_importances = vec![0.0_f64; p];
 
         for iter in 0..config.n_estimators {
-            config.loss.compute_grad_hess(
-                &y_tr,
-                &raw_preds,
-                w_tr.as_deref(),
-                &mut grads,
-                &mut hess,
-            );
+            config
+                .loss
+                .compute_grad_hess(&y_tr, &raw_preds, w_tr.as_deref(), &mut gh);
 
-            let active_features: Vec<usize> = if n_col_sub < p {
+            let subsampled_features: Vec<usize>;
+            let active_features: &[usize] = if n_col_sub < p {
                 let mut f = rng.sample_indices_without_replacement(p, n_col_sub)?;
                 f.sort_unstable();
-                f
+                subsampled_features = f;
+                &subsampled_features
             } else {
-                (0..p).collect()
+                &all_features
             };
 
-            let sampled_rows: Vec<usize> = if n_row_sub < n_tr {
-                rng.sample_indices_without_replacement(n_tr, n_row_sub)?
+            let is_full_contiguous = if n_row_sub < n_tr {
+                scratch.row_indices = rng.sample_indices_without_replacement(n_tr, n_row_sub)?;
+                false
             } else {
-                (0..n_tr).collect()
+                scratch.row_indices.clear();
+                scratch.row_indices.extend(0..n_tr);
+                true
             };
 
             let round_in = BoostRoundInput {
                 binner: &binner,
                 y_train: &y_tr,
                 w_train: w_tr.as_deref(),
-                raw_preds: &raw_preds,
-                grads: &grads,
-                hess: &hess,
+                gh: &gh,
                 config,
             };
             let tree = fit_histogram_tree(
                 &round_in,
-                sampled_rows,
-                &active_features,
+                &mut scratch,
+                active_features,
+                is_full_contiguous,
+                &mut raw_preds,
                 &mut gain_importances,
             );
 
             let lr = config.learning_rate;
-            for (r, slot) in raw_preds.iter_mut().enumerate() {
-                *slot += lr * tree.predict_binned_row(&binner, r);
+            if !is_full_contiguous {
+                if raw_preds.len() >= 4096 {
+                    raw_preds.par_iter_mut().enumerate().for_each(|(r, slot)| {
+                        *slot += lr * tree.predict_binned_row(&binner, r);
+                    });
+                } else {
+                    for (r, slot) in raw_preds.iter_mut().enumerate() {
+                        *slot += lr * tree.predict_binned_row(&binner, r);
+                    }
+                }
             }
             trees.push(tree);
 

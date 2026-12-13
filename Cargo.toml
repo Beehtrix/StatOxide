@@ -71,6 +71,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 unreachable_pub = "deny"

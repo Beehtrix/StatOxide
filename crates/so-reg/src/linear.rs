@@ -2,9 +2,11 @@
 //! Cochrane–Orcutt), Restricted Least Squares, Rolling OLS, and Recursive Least Squares
 //! (Brown–Durbin–Evans CUSUM).
 //!
-//! All estimators solve least squares via [`so_linalg::ColPivQrSolver`] rather than normal
-//! equations $X^\top X$, preserving condition number $\kappa_2(X)$ and achieving 10–12 digit
-//! accuracy on NIST StRD ill-conditioned benchmarks (Longley, Wampler, Filip).
+//! All estimators preserve full rank-revealing accuracy via [`so_linalg::ColPivQrSolver`] on
+//! ill-conditioned or rank-deficient designs (achieving 10–12 digit parity on NIST StRD Longley,
+//! Wampler, and Filip), while accelerating well-conditioned tall-skinny problems ($n \ge 4 p$)
+//! through a strictly condition-guarded, diagonally equilibrated Cholesky fast path with
+//! iterative refinement.
 
 use serde::{Deserialize, Serialize};
 use so_core::{
@@ -20,8 +22,8 @@ use so_linalg::{
 
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, has_constant_column, mat_mul, mat_mul_t,
-    mat_vec_mul, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference,
-    validate_xy, wald_linear_test,
+    mat_t_vec_mul, mat_vec_mul, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize,
+    t_inference, validate_xy, wald_linear_test,
 };
 use crate::vcov::{VcovRequest, compute_sandwich_vcov};
 
@@ -416,7 +418,282 @@ fn compute_vif(
     compute_vif_collinear_qr(x, &tss)
 }
 
-/// Core diagnostic assembly for OLS / WLS / GLS after solving the whitened QR system.
+/// Condition-guarded, diagonally equilibrated Cholesky factor of a symmetric positive
+/// definite Gram matrix $G = S^{-1} \tilde{L} \tilde{L}^\top S^{-1}$ where
+/// $S = \operatorname{diag}(G_{jj}^{-1/2})$.
+///
+/// Guarantees $\kappa_2(\tilde{A}) < 10^3$ whenever constructed, preventing normal-equation
+/// precision loss on ill-conditioned or rank-deficient designs (falling back to
+/// [`ColPivQrSolver`] whenever any guard triggers).
+pub(crate) struct EquilibratedChol {
+    chol: CholeskySolver,
+    inv_scale: Vec<f64>,
+    g_eq_inv: Mat<f64>,
+}
+
+impl EquilibratedChol {
+    /// Attempt equilibrated Cholesky factorization of symmetric Gram matrix `gram` ($p \times p$).
+    ///
+    /// Returns `None` if `gram` is not strictly SPD, has extreme/non-positive diagonal entries,
+    /// fails the equilibrated Cholesky diagonal-ratio guard ($\min_j \tilde{L}_{jj} / \max_j \tilde{L}_{jj} \le 10^{-3}$),
+    /// or fails the operator-norm condition bound $\|\tilde{G}\|_\infty \|\tilde{G}^{-1}\|_\infty \ge 10^6$.
+    pub(crate) fn try_factor(gram: MatRef<'_, f64>) -> Option<Self> {
+        let p = gram.nrows();
+        if p < 2 || gram.ncols() != p {
+            return None;
+        }
+
+        let mut inv_scale = Vec::with_capacity(p);
+        for j in 0..p {
+            let diag = gram[(j, j)];
+            if !diag.is_finite() || diag <= 1e-280 || diag >= 1e280 {
+                return None;
+            }
+            let inv_s = 1.0 / diag.sqrt();
+            if !inv_s.is_finite() {
+                return None;
+            }
+            inv_scale.push(inv_s);
+        }
+
+        let mut g_eq = Mat::<f64>::zeros(p, p);
+        for i in 0..p {
+            g_eq[(i, i)] = 1.0;
+            let si = inv_scale[i];
+            for j in (i + 1)..p {
+                let val = 0.5 * (gram[(i, j)] + gram[(j, i)]) * si * inv_scale[j];
+                if !val.is_finite() {
+                    return None;
+                }
+                g_eq[(i, j)] = val;
+                g_eq[(j, i)] = val;
+            }
+        }
+
+        let mut g_eq_inf_norm = 0.0_f64;
+        for i in 0..p {
+            let mut row_sum = 0.0_f64;
+            for j in 0..p {
+                row_sum += g_eq[(i, j)].abs();
+            }
+            g_eq_inf_norm = g_eq_inf_norm.max(row_sum);
+        }
+
+        let chol = CholeskySolver::factor(g_eq.as_ref()).ok()?;
+        let l_eq = chol.lower_factor();
+        let mut min_diag = f64::INFINITY;
+        let mut max_diag = 0.0_f64;
+        for j in 0..p {
+            let d = l_eq[(j, j)];
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            min_diag = min_diag.min(d);
+            max_diag = max_diag.max(d);
+        }
+        if max_diag <= 0.0 || min_diag / max_diag <= 1e-3 {
+            return None;
+        }
+
+        let g_eq_inv = chol.inverse();
+        let mut g_eq_inv_inf_norm = 0.0_f64;
+        for i in 0..p {
+            let mut row_sum = 0.0_f64;
+            for j in 0..p {
+                let v = g_eq_inv[(i, j)];
+                if !v.is_finite() {
+                    return None;
+                }
+                row_sum += v.abs();
+            }
+            g_eq_inv_inf_norm = g_eq_inv_inf_norm.max(row_sum);
+        }
+
+        // Exact spectral bound: kappa_2(A_eq)^2 = kappa_2(G_eq) <= ||G_eq||_inf * ||G_eq^{-1}||_inf.
+        // Requiring < 1e6 guarantees kappa_2(A_eq) < 1e3 (>= 12-13 digits precision before refinement).
+        let cond_sq_bound = g_eq_inf_norm * g_eq_inv_inf_norm;
+        if !cond_sq_bound.is_finite() || cond_sq_bound >= 1e6 {
+            return None;
+        }
+
+        Some(Self {
+            chol,
+            inv_scale,
+            g_eq_inv,
+        })
+    }
+
+    /// Solve $G x = b$ via the equilibrated Cholesky factor.
+    pub(crate) fn solve(&self, rhs: &[f64]) -> Option<Vec<f64>> {
+        let p = self.inv_scale.len();
+        if rhs.len() != p {
+            return None;
+        }
+        let mut rhs_eq = Vec::with_capacity(p);
+        for (&r_j, &s_j) in rhs.iter().zip(self.inv_scale.iter()) {
+            let v = r_j * s_j;
+            if !v.is_finite() {
+                return None;
+            }
+            rhs_eq.push(v);
+        }
+        let sol_eq = self.chol.solve(col_ref_from_slice(&rhs_eq)).ok()?;
+        let mut sol = Vec::with_capacity(p);
+        for (j, &s_j) in self.inv_scale.iter().enumerate() {
+            let v = sol_eq[j] * s_j;
+            if !v.is_finite() {
+                return None;
+            }
+            sol.push(v);
+        }
+        Some(sol)
+    }
+
+    /// Reconstruct the symmetric inverse $G^{-1} = S \tilde{G}^{-1} S$.
+    pub(crate) fn inverse(&self) -> Option<Mat<f64>> {
+        let p = self.inv_scale.len();
+        let mut inv = Mat::<f64>::zeros(p, p);
+        for i in 0..p {
+            let si = self.inv_scale[i];
+            let diag = self.g_eq_inv[(i, i)] * si * si;
+            if !diag.is_finite() {
+                return None;
+            }
+            inv[(i, i)] = diag;
+            for j in (i + 1)..p {
+                let val =
+                    0.5 * (self.g_eq_inv[(i, j)] + self.g_eq_inv[(j, i)]) * si * self.inv_scale[j];
+                if !val.is_finite() {
+                    return None;
+                }
+                inv[(i, j)] = val;
+                inv[(j, i)] = val;
+            }
+        }
+        Some(inv)
+    }
+
+    /// Compute lower-triangular inverse Cholesky factor $L^{-1} = \tilde{L}^{-1} S$
+    /// satisfying $(L^{-1})^\top L^{-1} = G^{-1}$.
+    pub(crate) fn lower_inverse(&self) -> Option<Mat<f64>> {
+        let p = self.inv_scale.len();
+        let eye = Mat::<f64>::identity(p, p);
+        let mut l_inv = self.chol.solve_lower_mat(eye.as_ref()).ok()?;
+        for (j, &sj) in self.inv_scale.iter().enumerate() {
+            for i in j..p {
+                let v = l_inv[(i, j)] * sj;
+                if !v.is_finite() {
+                    return None;
+                }
+                l_inv[(i, j)] = v;
+            }
+        }
+        Some(l_inv)
+    }
+}
+
+/// Compute the leverage diagonal $h_i = \|L^{-1} a_i\|_2^2$ directly from lower-triangular
+/// $L^{-1}$ in cache-blocked $\frac{1}{2} n p^2$ flops with zero $n \times p$ temporary allocation.
+pub(crate) fn compute_hat_diag_from_lower_inv(
+    a: MatRef<'_, f64>,
+    l_inv: MatRef<'_, f64>,
+) -> Vec<f64> {
+    const BLOCK: usize = 256;
+    let n = a.nrows();
+    let p = a.ncols();
+    let mut hat_diag = vec![0.0_f64; n];
+    if n == 0 || p == 0 {
+        return hat_diag;
+    }
+
+    let mut z_block = [0.0_f64; BLOCK];
+    let mut row0 = 0usize;
+    while row0 < n {
+        let len = (n - row0).min(BLOCK);
+        let z_slice = &mut z_block[..len];
+        let h_slice = &mut hat_diag[row0..(row0 + len)];
+        for k in 0..p {
+            let m_k0 = l_inv[(k, 0)];
+            for (bi, z_slot) in z_slice.iter_mut().enumerate() {
+                *z_slot = m_k0 * a[(row0 + bi, 0)];
+            }
+            for j in 1..=k {
+                let m_kj = l_inv[(k, j)];
+                if m_kj != 0.0 {
+                    for (bi, z_slot) in z_slice.iter_mut().enumerate() {
+                        *z_slot += m_kj * a[(row0 + bi, j)];
+                    }
+                }
+            }
+            for (h_slot, &zv) in h_slice.iter_mut().zip(z_slice.iter()) {
+                *h_slot += zv * zv;
+            }
+        }
+        row0 += len;
+    }
+    hat_diag
+}
+
+type CholLsSolution = (Vec<f64>, Mat<f64>, Option<Vec<f64>>);
+
+/// Attempt tall-skinny well-conditioned least-squares solve via equilibrated Cholesky
+/// with one step of normal-equation iterative refinement.
+///
+/// Only activates when $p \ge 2$ and $n \ge 4 p$; returns `None` on any condition or
+/// numerical guard failure so callers seamlessly fall back to [`ColPivQrSolver`].
+fn try_equilibrated_cholesky_ls(
+    a: MatRef<'_, f64>,
+    b: &[f64],
+    compute_hat: bool,
+) -> Option<CholLsSolution> {
+    let n = a.nrows();
+    let p = a.ncols();
+    if p < 2 || n < 4 * p {
+        return None;
+    }
+
+    let gram = gram_xtx(a);
+    let eq_chol = EquilibratedChol::try_factor(gram.as_ref())?;
+    let atb = mat_t_vec_mul(a, b);
+    let mut coefficients = eq_chol.solve(&atb)?;
+
+    // One step of fixed-precision iterative refinement removes residual-amplified
+    // normal-equation rounding error even in low-R^2 regimes.
+    let fitted_0 = mat_vec_mul(a, &coefficients);
+    let resid_0: Vec<f64> = b
+        .iter()
+        .zip(fitted_0.iter())
+        .map(|(&bi, &fi)| bi - fi)
+        .collect();
+    let atr = mat_t_vec_mul(a, &resid_0);
+    if let Some(delta) = eq_chol.solve(&atr) {
+        let mut refined = Vec::with_capacity(p);
+        let mut all_finite = true;
+        for (&c, &d) in coefficients.iter().zip(delta.iter()) {
+            let v = c + d;
+            if !v.is_finite() {
+                all_finite = false;
+                break;
+            }
+            refined.push(v);
+        }
+        if all_finite {
+            coefficients = refined;
+        }
+    }
+
+    let xtx_pinv = eq_chol.inverse()?;
+    let hat_diag = if compute_hat {
+        let l_inv = eq_chol.lower_inverse()?;
+        Some(compute_hat_diag_from_lower_inv(a, l_inv.as_ref()))
+    } else {
+        None
+    };
+
+    Some((coefficients, xtx_pinv, hat_diag))
+}
+
+/// Core diagnostic assembly for OLS / WLS / GLS after solving the whitened linear system.
 struct LinearFitComponents<'a> {
     x_orig: MatRef<'a, f64>,
     y_orig: &'a [f64],
@@ -432,24 +709,32 @@ struct LinearFitComponents<'a> {
 fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
     let n = comp.x_orig.nrows();
     let p = comp.x_orig.ncols();
-    let qr = ColPivQrSolver::factor(comp.x_eff, None)?;
-    let rank = qr.rank();
-    if rank == 0 {
-        return Err(SoError::SingularMatrix(
-            "design matrix has numerical rank 0".to_owned(),
-        ));
-    }
-    if n <= rank {
-        return Err(SoError::InsufficientObservations {
-            context: "linear regression residual degrees of freedom".to_owned(),
-            required: rank + 1,
-            actual: n,
-        });
-    }
 
-    let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(comp.y_eff))?.as_ref());
-    let xtx_pinv = qr.xtx_pinv()?;
-    let hat_diag = qr.hat_diag();
+    let (rank, coefficients, xtx_pinv, hat_diag) = if let Some((coeffs, xtx_inv, Some(hat))) =
+        try_equilibrated_cholesky_ls(comp.x_eff, comp.y_eff, true)
+    {
+        (p, coeffs, xtx_inv, hat)
+    } else {
+        let qr = ColPivQrSolver::factor(comp.x_eff, None)?;
+        let rank = qr.rank();
+        if rank == 0 {
+            return Err(SoError::SingularMatrix(
+                "design matrix has numerical rank 0".to_owned(),
+            ));
+        }
+        if n <= rank {
+            return Err(SoError::InsufficientObservations {
+                context: "linear regression residual degrees of freedom".to_owned(),
+                required: rank + 1,
+                actual: n,
+            });
+        }
+
+        let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(comp.y_eff))?.as_ref());
+        let xtx_pinv = qr.xtx_pinv()?;
+        let hat_diag = qr.hat_diag();
+        (rank, coefficients, xtx_pinv, hat_diag)
+    };
 
     let fitted = mat_vec_mul(comp.x_orig, &coefficients);
     let residuals: Vec<f64> = comp
@@ -1043,8 +1328,24 @@ impl RestrictedLsModel {
         validate_finite_mat("r_mat", r_mat)?;
         validate_finite_slice("q_vec", q_vec)?;
 
-        let qr = ColPivQrSolver::factor(x, None)?;
-        let rank = qr.rank();
+        let (rank, beta_ols, bread) =
+            if let Some((coeffs, xtx_inv, _)) = try_equilibrated_cholesky_ls(x, y, false) {
+                (p, coeffs, xtx_inv)
+            } else {
+                let qr = ColPivQrSolver::factor(x, None)?;
+                let rank = qr.rank();
+                let df_check = (n as f64) - (rank as f64);
+                if df_check <= 0.0 {
+                    return Err(SoError::InsufficientObservations {
+                        context: "RestrictedLsModel::fit unrestricted baseline".to_owned(),
+                        required: rank + 1,
+                        actual: n,
+                    });
+                }
+                let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
+                let bread = qr.xtx_pinv()?;
+                (rank, beta, bread)
+            };
         let df_unres = (n as f64) - (rank as f64);
         if df_unres <= 0.0 {
             return Err(SoError::InsufficientObservations {
@@ -1053,9 +1354,6 @@ impl RestrictedLsModel {
                 actual: n,
             });
         }
-
-        let beta_ols = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-        let bread = qr.xtx_pinv()?;
 
         // M = R B R^T (m x m SPD).
         let rb = mat_mul(r_mat, bread.as_ref());

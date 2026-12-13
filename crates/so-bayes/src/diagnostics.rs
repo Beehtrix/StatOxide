@@ -15,6 +15,7 @@
 
 use std::f64::consts::PI;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_non_empty};
 use so_optim::{
@@ -666,11 +667,13 @@ pub fn psis_smooth_log_weights(log_weights: &[f64], r_eff: f64) -> SoResult<(Vec
     let tail_m = m_bound_1.min(m_bound_2).max(5).min(s - 1);
 
     let mut order: Vec<usize> = (0..s).collect();
-    order.sort_by(|&a, &b| shifted[a].total_cmp(&shifted[b]));
-
     let cutoff_idx = s - tail_m - 1;
-    let cutoff = shifted[order[cutoff_idx]];
-    let tail_indices = &order[(s - tail_m)..];
+    let cmp = |&a: &usize, &b: &usize| shifted[a].total_cmp(&shifted[b]).then_with(|| a.cmp(&b));
+    let (_, pivot, tail_mut) = order.select_nth_unstable_by(cutoff_idx, cmp);
+    tail_mut.sort_unstable_by(cmp);
+
+    let cutoff = shifted[*pivot];
+    let tail_indices: &[usize] = tail_mut;
 
     // Exceedances on relative linear scale: x_j = exp(shifted[j] - cutoff) - 1 >= 0
     // (immune to underflow even when cutoff << -700).
@@ -797,6 +800,61 @@ fn validate_log_lik(log_lik: &[Vec<Vec<f64>>]) -> SoResult<(usize, usize, usize)
     Ok((n_chains, n_draws, n_obs))
 }
 
+fn psis_loo_obs(
+    log_lik: &[Vec<Vec<f64>>],
+    obs: usize,
+    n_chains: usize,
+    n_draws: usize,
+    total_s: usize,
+    ln_s: f64,
+) -> SoResult<(f64, f64, f64)> {
+    let mut ll_flat = Vec::with_capacity(total_s);
+    let mut neg_ll = Vec::with_capacity(total_s);
+    let mut max_ll = f64::NEG_INFINITY;
+    for chain in log_lik {
+        for draw in chain {
+            let v = draw[obs];
+            ll_flat.push(v);
+            neg_ll.push(-v);
+            if v > max_ll {
+                max_ll = v;
+            }
+        }
+    }
+
+    // Relative efficiency r_eff = ESS(exp(ll - max_ll)) / S (exact R `loo` / ArviZ).
+    let r_eff = if n_draws >= 4 {
+        let half = n_draws / 2;
+        let second_start = n_draws - half;
+        let mut split_lik = Vec::with_capacity(n_chains * 2);
+        for ch in log_lik {
+            let first: Vec<f64> = ch[..half]
+                .iter()
+                .map(|row| (row[obs] - max_ll).exp())
+                .collect();
+            let second: Vec<f64> = ch[second_start..]
+                .iter()
+                .map(|row| (row[obs] - max_ll).exp())
+                .collect();
+            split_lik.push(first);
+            split_lik.push(second);
+        }
+        let ess_l = ess_core(&split_lik);
+        (ess_l / (total_s as f64)).clamp(1e-3, 1.0)
+    } else {
+        1.0
+    };
+
+    let (mut log_w, k_hat) = psis_smooth_log_weights(&neg_ll, r_eff)?;
+    for (lw, &ll) in log_w.iter_mut().zip(ll_flat.iter()) {
+        *lw += ll;
+    }
+    let elpd_obs = logsumexp(&log_w);
+    let lppd_obs = logsumexp(&ll_flat) - ln_s;
+    let p_obs = lppd_obs - elpd_obs;
+    Ok((elpd_obs, p_obs, k_hat))
+}
+
 /// Compute Pareto-Smoothed Importance Sampling Leave-One-Out Cross-Validation (PSIS-LOO)
 /// from pointwise log-likelihood draws `log_lik` indexed as `[chain][draw][obs]`.
 ///
@@ -818,6 +876,17 @@ pub fn psis_loo(log_lik: &[Vec<Vec<f64>>]) -> SoResult<PsisLooResult> {
     }
 
     let ln_s = (total_s as f64).ln();
+    let per_obs: Vec<(f64, f64, f64)> = if n_obs >= 32 {
+        (0..n_obs)
+            .into_par_iter()
+            .map(|obs| psis_loo_obs(log_lik, obs, n_chains, n_draws, total_s, ln_s))
+            .collect::<SoResult<Vec<_>>>()?
+    } else {
+        (0..n_obs)
+            .map(|obs| psis_loo_obs(log_lik, obs, n_chains, n_draws, total_s, ln_s))
+            .collect::<SoResult<Vec<_>>>()?
+    };
+
     let mut elpd_i = Vec::with_capacity(n_obs);
     let mut p_loo_i = Vec::with_capacity(n_obs);
     let mut pareto_k = Vec::with_capacity(n_obs);
@@ -827,47 +896,7 @@ pub fn psis_loo(log_lik: &[Vec<Vec<f64>>]) -> SoResult<PsisLooResult> {
     let mut n_bad = 0usize;
     let mut n_very_bad = 0usize;
 
-    let mut ll_flat = vec![0.0_f64; total_s];
-    let mut neg_ll = vec![0.0_f64; total_s];
-    let mut combined = vec![0.0_f64; total_s];
-    let mut lik_chains = vec![vec![0.0_f64; n_draws]; n_chains];
-
-    for obs in 0..n_obs {
-        let mut idx = 0usize;
-        let mut max_ll = f64::NEG_INFINITY;
-        for chain in log_lik {
-            for draw in chain {
-                let v = draw[obs];
-                ll_flat[idx] = v;
-                neg_ll[idx] = -v;
-                if v > max_ll {
-                    max_ll = v;
-                }
-                idx += 1;
-            }
-        }
-
-        // Relative efficiency r_eff = ESS(exp(ll - max_ll)) / S (exact R `loo` / ArviZ).
-        let r_eff = if n_draws >= 4 {
-            for (c, ch) in log_lik.iter().enumerate() {
-                for (d, row) in ch.iter().enumerate() {
-                    lik_chains[c][d] = (row[obs] - max_ll).exp();
-                }
-            }
-            let ess_l = ess_core(&split_chains(&lik_chains));
-            (ess_l / (total_s as f64)).clamp(1e-3, 1.0)
-        } else {
-            1.0
-        };
-
-        let (log_w, k_hat) = psis_smooth_log_weights(&neg_ll, r_eff)?;
-        for ((dst, &lw), &ll) in combined.iter_mut().zip(log_w.iter()).zip(ll_flat.iter()) {
-            *dst = lw + ll;
-        }
-        let elpd_obs = logsumexp(&combined);
-        let lppd_obs = logsumexp(&ll_flat) - ln_s;
-        let p_obs = lppd_obs - elpd_obs;
-
+    for (elpd_obs, p_obs, k_hat) in per_obs {
         elpd_i.push(elpd_obs);
         p_loo_i.push(p_obs);
         pareto_k.push(k_hat);

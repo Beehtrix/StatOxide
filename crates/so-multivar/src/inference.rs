@@ -1835,7 +1835,9 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
 /// Oracle Approximating Shrinkage (OAS — Chen, Wiesel, Eldar & Hero 2010) analytical
 /// shrinkage covariance estimator toward $\mu I_p$.
 ///
-/// Matches `scikit-learn`'s `oas` to machine precision.
+/// Implements the exact Chen et al. (2010) Eq. (23) OAS shrinkage formula, including the
+/// $(1 - 2/p)\operatorname{tr}(\hat{\Sigma}^2)$ and $(n + 1 - 2/p)$ finite-$p$ terms
+/// (note that `scikit-learn`'s `OAS` drops the $2/p$ term).
 ///
 /// # Errors
 ///
