@@ -1,0 +1,4059 @@
+//! Python bindings (`statoxide.causal`) for `so-causal`.
+//!
+//! Exposes zero-copy NumPy wrappers with GIL release (`py.detach`), pure-Rust built-in
+//! nuisance learner specs (`"ridge"`, `"lasso"`, `"elastic_net"`, `"spline"`, `"tree"`,
+//! `"rf"`, `"honest_rf"`, `"gbdt"`, `"logit"`, `"tree_clf"`, `"rf_clf"`, `"gbdt_clf"`,
+//! plus dict hyperparameter configs), AND a scikit-learn-compatible Python callback
+//! adapter (`PyRegressorFactory` / `PyClassifierFactory`) bridging any Python estimator
+//! directly into StatOxide's cross-fitting engines.
+//!
+//! Covers:
+//! - SCM / DoWhy graphical identification (`CausalGraph`, Bayes-Ball, Backdoor, Frontdoor, IV, Shpitser-Pearl `ID`),
+//! - Refutation & sensitivity (`e_value`, `cinelli_hazlett_sensitivity`, `benchmark_confounder`,
+//!   `placebo_treatment_refuter`, `random_common_cause_refuter`, `data_subset_refuter`,
+//!   `bootstrap_refuter`, `dummy_outcome_refuter`),
+//! - Classical observational causal estimators (`covariate_balance_smd`, `crump_overlap_mask`,
+//!   `fit_matching`, `fit_ipw`, `fit_aipw`, `fit_tmle`),
+//! - DoubleML (`fit_dml_plr`, `fit_dml_pliv`, `fit_dml_irm`, `fit_dml_iivm`, `fit_dml_did`,
+//!   `fit_dml_did_cs`, `fit_dml_ssm`, `multiplier_bootstrap`),
+//! - EconML CATE & Policy Learning (`fit_linear_dml`, `fit_sparse_linear_dml`,
+//!   `fit_nonparam_dml`, `fit_causal_forest_dml`, `fit_dr_learner`, `fit_s_learner`,
+//!   `fit_t_learner`, `fit_x_learner`, `fit_r_learner`, `blp_test`, `gates_test`,
+//!   `uplift_qini_autoc`, `fit_policy_tree`).
+
+use numpy::PyArray1;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyType};
+use so_causal::{
+    AipwConfig, AipwEstimator, BenchmarkConfounderResult, BlpTestResult, CatePrediction,
+    CausalEstimand, CausalForestDml, CausalForestDmlConfig, CausalGraph, CinelliHazlettResult,
+    ClassicalCausalResult, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm, DmlPliv, DmlPlr,
+    DmlResult, DmlSsm, DrFinalKind, DrLearner, DrLearnerConfig, EValueScale, GatesTestResult,
+    IdentificationMethod, IdentificationResult, IpwConfig, IpwEstimator, IrmScore, LinearDml,
+    LinearDmlConfig, MatchingConfig, MatchingEstimator, MatchingMetric, MultiplierBootMethod,
+    NonParamDml, NonParamDmlConfig, PlrScore, PolicyEvaluation, PolicyNode, PolicyTree, RLearner,
+    RefutationResult, SLearner, SparseLinearDml, SparseLinearDmlConfig, TLearner, TmleConfig,
+    TmleEstimator, UpliftRateResult, XLearner,
+};
+use so_core::{SoError, SoResult, VcovKind};
+use so_learners::{
+    ClassifierFactory, ElasticNetLearner, ForestConfig, GbdtConfig, GbdtLoss, GrfConfig,
+    GrfPrediction, LearnerSpec, PenalizedLogitLearner, Predictor, ProbPredictor, RegressorFactory,
+    RidgeLearner, SplineBasisKind, SplineGamLearner, TreeConfig, TreeCriterion,
+};
+use so_linalg::MatRef;
+use so_reg::{DebiasedLassoConfig, RidgeCvCriterion};
+
+use crate::numpy_bridge::{
+    Array1F64, Array2F64, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
+    vec_bool_to_pyarray1, vec_f64_to_pyarray1, vec_i64_to_pyarray1, vec_usize_to_pyarray1,
+    vec_vec_f64_to_pyarray2,
+};
+use crate::{conf_int_to_dict, conf_ints_to_pylist, so_err_to_py};
+
+// ============================================================================
+// 1. Nuisance Learner Spec Parsing & Scikit-Learn-Compatible Python Callbacks
+// ============================================================================
+
+fn py_err_to_so(context: &str, err: PyErr) -> SoError {
+    SoError::InvalidInput(format!("{context}: {err}"))
+}
+
+/// Obtain a fresh unfitted Python estimator instance per cross-fitting fold.
+///
+/// Supports:
+/// 1. Zero-argument callable factories (`lambda: Ridge(alpha=1.0)`) or estimator classes (`Ridge`).
+/// 2. Objects implementing `.clone()`.
+/// 3. Scikit-learn estimators via `sklearn.base.clone(est)`.
+/// 4. Arbitrary Python estimator instances via `copy.deepcopy(est)`.
+fn instantiate_py_estimator<'py>(
+    py: Python<'py>,
+    template: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if template.is_instance_of::<PyType>() || (!template.hasattr("fit")? && template.is_callable())
+    {
+        return template.call0();
+    }
+    if template.hasattr("clone")? {
+        let clone_attr = template.getattr("clone")?;
+        if clone_attr.is_callable() {
+            return clone_attr.call0();
+        }
+    }
+    if let Ok(sk_base) = py.import("sklearn.base")
+        && let Ok(cloned) = sk_base.call_method1("clone", (template,))
+    {
+        return Ok(cloned);
+    }
+    let copy_mod = py.import("copy")?;
+    copy_mod.call_method1("deepcopy", (template,))
+}
+
+fn extract_py_pred_1d(
+    obj: &Bound<'_, PyAny>,
+    expected_len: usize,
+    ctx: &str,
+) -> SoResult<Vec<f64>> {
+    let vals: Vec<f64> = if let Ok(a1) = Array1F64::extract(obj) {
+        a1.as_slice().map_err(|e| py_err_to_so(ctx, e))?.to_vec()
+    } else if let Ok(a2) = Array2F64::extract(obj) {
+        let m = a2.as_mat_ref().map_err(|e| py_err_to_so(ctx, e))?;
+        if m.ncols() != 1 {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{ctx} prediction columns"),
+                expected: 1,
+                actual: m.ncols(),
+            });
+        }
+        (0..m.nrows()).map(|i| m[(i, 0)]).collect()
+    } else {
+        return Err(SoError::InvalidInput(format!(
+            "{ctx}: expected 1D float array or (n, 1) array from Python predictor"
+        )));
+    };
+    if vals.len() != expected_len {
+        return Err(SoError::DimensionMismatch {
+            context: ctx.to_owned(),
+            expected: expected_len,
+            actual: vals.len(),
+        });
+    }
+    for (idx, &v) in vals.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: ctx.to_owned(),
+                index: idx,
+            });
+        }
+    }
+    Ok(vals)
+}
+
+fn extract_py_proba_1d(
+    obj: &Bound<'_, PyAny>,
+    expected_len: usize,
+    ctx: &str,
+) -> SoResult<Vec<f64>> {
+    let raw: Vec<f64> = if let Ok(a2) = Array2F64::extract(obj) {
+        let m = a2.as_mat_ref().map_err(|e| py_err_to_so(ctx, e))?;
+        if m.ncols() == 2 {
+            (0..m.nrows()).map(|i| m[(i, 1)]).collect()
+        } else if m.ncols() == 1 {
+            (0..m.nrows()).map(|i| m[(i, 0)]).collect()
+        } else {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{ctx} predict_proba columns (expected 1 or 2)"),
+                expected: 2,
+                actual: m.ncols(),
+            });
+        }
+    } else if let Ok(a1) = Array1F64::extract(obj) {
+        a1.as_slice().map_err(|e| py_err_to_so(ctx, e))?.to_vec()
+    } else {
+        return Err(SoError::InvalidInput(format!(
+            "{ctx}: expected 1D or (n, 2) float array from Python classifier.predict_proba"
+        )));
+    };
+    if raw.len() != expected_len {
+        return Err(SoError::DimensionMismatch {
+            context: ctx.to_owned(),
+            expected: expected_len,
+            actual: raw.len(),
+        });
+    }
+    let mut clipped = Vec::with_capacity(raw.len());
+    for (idx, v) in raw.into_iter().enumerate() {
+        if !v.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: ctx.to_owned(),
+                index: idx,
+            });
+        }
+        clipped.push(v.clamp(1e-12, 1.0 - 1e-12));
+    }
+    Ok(clipped)
+}
+
+/// Fitted Python continuous predictor bridged via `Python::attach`.
+struct PyFittedPredictor {
+    model: Py<PyAny>,
+}
+
+impl Predictor for PyFittedPredictor {
+    fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let n = x.nrows();
+        Python::attach(|py| {
+            let x_py = mat_to_pyarray2(py, x)
+                .map_err(|e| py_err_to_so("Python predictor X marshaling failed", e))?;
+            let out = self
+                .model
+                .bind(py)
+                .call_method1("predict", (x_py,))
+                .map_err(|e| py_err_to_so("Python predictor .predict(X) failed", e))?;
+            extract_py_pred_1d(&out, n, "PyFittedPredictor::predict")
+        })
+    }
+}
+
+/// Fitted Python binary probability predictor bridged via `Python::attach`.
+struct PyFittedProbPredictor {
+    model: Py<PyAny>,
+}
+
+impl ProbPredictor for PyFittedProbPredictor {
+    fn predict_proba(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let n = x.nrows();
+        Python::attach(|py| {
+            let x_py = mat_to_pyarray2(py, x)
+                .map_err(|e| py_err_to_so("Python classifier X marshaling failed", e))?;
+            let out = self
+                .model
+                .bind(py)
+                .call_method1("predict_proba", (x_py,))
+                .map_err(|e| py_err_to_so("Python classifier .predict_proba(X) failed", e))?;
+            extract_py_proba_1d(&out, n, "PyFittedProbPredictor::predict_proba")
+        })
+    }
+}
+
+/// Scikit-learn / custom Python regressor adapter implementing [`RegressorFactory`].
+struct PyRegressorFactory {
+    template: Py<PyAny>,
+}
+
+impl RegressorFactory for PyRegressorFactory {
+    fn fit(
+        &self,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        _seed: u64,
+    ) -> SoResult<Box<dyn Predictor>> {
+        Python::attach(|py| {
+            let est = instantiate_py_estimator(py, self.template.bind(py))
+                .map_err(|e| py_err_to_so("Python regressor clone/init failed", e))?;
+            let x_py = mat_to_pyarray2(py, x)
+                .map_err(|e| py_err_to_so("Python regressor X marshaling failed", e))?;
+            let y_py = PyArray1::from_slice(py, y);
+            let ret = match weights {
+                None => est
+                    .call_method1("fit", (x_py, y_py))
+                    .map_err(|e| py_err_to_so("Python regressor .fit(X, y) failed", e))?,
+                Some(w) => {
+                    let kwargs = PyDict::new(py);
+                    kwargs
+                        .set_item("sample_weight", PyArray1::from_slice(py, w))
+                        .map_err(|e| py_err_to_so("Python regressor sample_weight failed", e))?;
+                    est.call_method("fit", (x_py, y_py), Some(&kwargs))
+                        .map_err(|e| {
+                            py_err_to_so("Python regressor .fit(X, y, sample_weight=...) failed", e)
+                        })?
+                }
+            };
+            let fitted = if ret.is_none() { est } else { ret };
+            Ok(Box::new(PyFittedPredictor {
+                model: fitted.unbind(),
+            }) as Box<dyn Predictor>)
+        })
+    }
+}
+
+/// Scikit-learn / custom Python classifier adapter implementing [`ClassifierFactory`].
+struct PyClassifierFactory {
+    template: Py<PyAny>,
+}
+
+impl ClassifierFactory for PyClassifierFactory {
+    fn fit(
+        &self,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        _seed: u64,
+    ) -> SoResult<Box<dyn ProbPredictor>> {
+        Python::attach(|py| {
+            let est = instantiate_py_estimator(py, self.template.bind(py))
+                .map_err(|e| py_err_to_so("Python classifier clone/init failed", e))?;
+            let x_py = mat_to_pyarray2(py, x)
+                .map_err(|e| py_err_to_so("Python classifier X marshaling failed", e))?;
+            let is_binary_int = y.iter().all(|&v| v == 0.0 || v == 1.0);
+            let y_py = if is_binary_int {
+                let y_int: Vec<i64> = y.iter().map(|&v| i64::from(v >= 0.5)).collect();
+                vec_i64_to_pyarray1(py, y_int).into_any()
+            } else {
+                PyArray1::from_slice(py, y).into_any()
+            };
+            let ret = match weights {
+                None => est
+                    .call_method1("fit", (x_py, y_py))
+                    .map_err(|e| py_err_to_so("Python classifier .fit(X, y) failed", e))?,
+                Some(w) => {
+                    let kwargs = PyDict::new(py);
+                    kwargs
+                        .set_item("sample_weight", PyArray1::from_slice(py, w))
+                        .map_err(|e| py_err_to_so("Python classifier sample_weight failed", e))?;
+                    est.call_method("fit", (x_py, y_py), Some(&kwargs))
+                        .map_err(|e| {
+                            py_err_to_so(
+                                "Python classifier .fit(X, y, sample_weight=...) failed",
+                                e,
+                            )
+                        })?
+                }
+            };
+            let fitted = if ret.is_none() { est } else { ret };
+            Ok(Box::new(PyFittedProbPredictor {
+                model: fitted.unbind(),
+            }) as Box<dyn ProbPredictor>)
+        })
+    }
+}
+
+/// Thin trait adapter exposing any [`ClassifierFactory`] as a [`RegressorFactory`] predicting
+/// conditional probabilities $\hat{P}(T = 1 \mid X)$ for `discrete_treatment=True` CATE models.
+struct ProbAsPredictor(Box<dyn ProbPredictor>);
+
+impl Predictor for ProbAsPredictor {
+    fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        self.0.predict_proba(x)
+    }
+}
+
+struct ClassifierAsRegressor(Box<dyn ClassifierFactory>);
+
+impl RegressorFactory for ClassifierAsRegressor {
+    fn fit(
+        &self,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        seed: u64,
+    ) -> SoResult<Box<dyn Predictor>> {
+        let fitted = self.0.fit(x, y, weights, seed)?;
+        Ok(Box::new(ProbAsPredictor(fitted)))
+    }
+}
+
+// Dict config extraction helpers for learner specifications.
+fn dict_opt_f64(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<f64>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)?
+            && !v.is_none()
+        {
+            return Ok(Some(v.extract::<f64>()?));
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_usize(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<usize>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)?
+            && !v.is_none()
+        {
+            return Ok(Some(v.extract::<usize>()?));
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_u64(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u64>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)?
+            && !v.is_none()
+        {
+            return Ok(Some(v.extract::<u64>()?));
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_bool(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<bool>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)?
+            && !v.is_none()
+        {
+            return Ok(Some(v.extract::<bool>()?));
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_str(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<String>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)?
+            && !v.is_none()
+        {
+            return Ok(Some(v.extract::<String>()?));
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_vec_f64(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<Vec<f64>>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)?
+            && !v.is_none()
+        {
+            let h = Array1F64::extract(&v)?;
+            return Ok(Some(h.as_slice()?.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_learner_dict(d: &Bound<'_, PyDict>, for_classifier: bool) -> PyResult<LearnerSpec> {
+    let kind = dict_opt_str(d, &["kind", "learner", "name"])?.ok_or_else(|| {
+        PyValueError::new_err(
+            "learner config dict must contain key 'kind' (e.g. {'kind': 'gbdt', 'n_estimators': 80})",
+        )
+    })?;
+    match kind.to_ascii_lowercase().as_str() {
+        "ridge" | "ridge_cv" => {
+            let mut cfg = RidgeLearner::default();
+            if let Some(lam) = dict_opt_f64(d, &["lambda", "lam", "alpha"])? {
+                cfg.lambda = Some(lam);
+            }
+            if let Some(lams) = dict_opt_vec_f64(d, &["lambdas"])? {
+                cfg.lambdas = Some(lams);
+            }
+            if let Some(crit) = dict_opt_str(d, &["criterion"])? {
+                cfg.criterion = match crit.to_ascii_lowercase().as_str() {
+                    "gcv" => RidgeCvCriterion::Gcv,
+                    "loocv" | "loo" => RidgeCvCriterion::Loocv,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "invalid ridge criterion `{other}` (expected 'gcv' or 'loocv')"
+                        )));
+                    }
+                };
+            }
+            if let Some(fi) = dict_opt_bool(d, &["fit_intercept"])? {
+                cfg.fit_intercept = fi;
+            }
+            Ok(LearnerSpec::RidgeCv(cfg))
+        }
+        "lasso" | "lasso_cv" | "elastic_net" | "elasticnet" | "elastic_net_cv" => {
+            let default_alpha = if kind.to_ascii_lowercase().starts_with("lasso") {
+                1.0
+            } else {
+                0.5
+            };
+            let mut cfg = ElasticNetLearner {
+                alpha: default_alpha,
+                ..ElasticNetLearner::default()
+            };
+            if let Some(a) = dict_opt_f64(d, &["alpha", "l1_ratio"])? {
+                cfg.alpha = a;
+            }
+            if let Some(lam) = dict_opt_f64(d, &["lambda", "lam"])? {
+                cfg.lambda = Some(lam);
+            }
+            if let Some(lams) = dict_opt_vec_f64(d, &["lambdas"])? {
+                cfg.lambdas = Some(lams);
+            }
+            if let Some(k) = dict_opt_usize(d, &["n_folds"])? {
+                cfg.n_folds = k;
+            }
+            if let Some(u) = dict_opt_bool(d, &["use_1se"])? {
+                cfg.use_1se = u;
+            }
+            if let Some(fi) = dict_opt_bool(d, &["fit_intercept"])? {
+                cfg.fit_intercept = fi;
+            }
+            if let Some(mi) = dict_opt_usize(d, &["max_iter"])? {
+                cfg.max_iter = mi;
+            }
+            if let Some(t) = dict_opt_f64(d, &["tol"])? {
+                cfg.tol = t;
+            }
+            Ok(LearnerSpec::ElasticNetCv(cfg))
+        }
+        "logit" | "logistic" | "penalized_logit" | "lasso_logit" => {
+            let mut cfg = PenalizedLogitLearner::default();
+            if kind.eq_ignore_ascii_case("lasso_logit") {
+                cfg.alpha = 1.0;
+            }
+            if let Some(a) = dict_opt_f64(d, &["alpha", "l1_ratio"])? {
+                cfg.alpha = a;
+            }
+            if let Some(lam) = dict_opt_f64(d, &["lambda", "lam"])? {
+                cfg.lambda = Some(lam);
+            }
+            if let Some(lams) = dict_opt_vec_f64(d, &["lambdas"])? {
+                cfg.lambdas = Some(lams);
+            }
+            if let Some(k) = dict_opt_usize(d, &["n_folds"])? {
+                cfg.n_folds = k;
+            }
+            if let Some(fi) = dict_opt_bool(d, &["fit_intercept"])? {
+                cfg.fit_intercept = fi;
+            }
+            if let Some(mi) = dict_opt_usize(d, &["max_iter"])? {
+                cfg.max_iter = mi;
+            }
+            if let Some(t) = dict_opt_f64(d, &["tol"])? {
+                cfg.tol = t;
+            }
+            Ok(LearnerSpec::PenalizedLogit(cfg))
+        }
+        "spline" | "spline_gam" | "gam" => {
+            let mut cfg = SplineGamLearner::default();
+            if let Some(bk) = dict_opt_str(d, &["basis_kind", "basis"])? {
+                cfg.basis_kind = match bk.to_ascii_lowercase().as_str() {
+                    "bspline" | "b_spline" | "bs" => SplineBasisKind::BSpline,
+                    "natural" | "natural_spline" | "ns" => SplineBasisKind::NaturalSpline,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "invalid spline basis_kind `{other}` (expected 'bspline' or 'natural')"
+                        )));
+                    }
+                };
+            }
+            if let Some(nb) = dict_opt_usize(d, &["n_basis", "df"])? {
+                cfg.n_basis = nb;
+            }
+            if let Some(deg) = dict_opt_usize(d, &["degree"])? {
+                cfg.degree = deg;
+            }
+            if let Some(lams) = dict_opt_vec_f64(d, &["lambdas"])? {
+                cfg.lambdas = Some(lams);
+            }
+            if let Some(mi) = dict_opt_usize(d, &["max_iter"])? {
+                cfg.max_iter = mi;
+            }
+            if let Some(t) = dict_opt_f64(d, &["tol"])? {
+                cfg.tol = t;
+            }
+            Ok(LearnerSpec::SplineGam(cfg))
+        }
+        "tree" | "tree_clf" | "decision_tree" | "cart" => {
+            let mut cfg = TreeConfig {
+                criterion: if for_classifier {
+                    TreeCriterion::Gini
+                } else {
+                    TreeCriterion::Mse
+                },
+                ..TreeConfig::default()
+            };
+            if let Some(md) = dict_opt_usize(d, &["max_depth"])? {
+                cfg.max_depth = md;
+            }
+            if let Some(ms) = dict_opt_usize(d, &["min_samples_split"])? {
+                cfg.min_samples_split = ms;
+            }
+            if let Some(ml) = dict_opt_usize(d, &["min_samples_leaf"])? {
+                cfg.min_samples_leaf = ml;
+            }
+            if let Some(mf) = dict_opt_usize(d, &["max_features"])? {
+                cfg.max_features = Some(mf);
+            }
+            if let Some(mid) = dict_opt_f64(d, &["min_impurity_decrease"])? {
+                cfg.min_impurity_decrease = mid;
+            }
+            if let Some(hf) = dict_opt_f64(d, &["honest_split_fraction"])? {
+                cfg.honest_split_fraction = Some(hf);
+            }
+            if let Some(crit) = dict_opt_str(d, &["criterion"])? {
+                cfg.criterion = match crit.to_ascii_lowercase().as_str() {
+                    "mse" => TreeCriterion::Mse,
+                    "gini" => TreeCriterion::Gini,
+                    "entropy" => TreeCriterion::Entropy,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "invalid tree criterion `{other}` (expected 'mse', 'gini', or 'entropy')"
+                        )));
+                    }
+                };
+            }
+            Ok(LearnerSpec::DecisionTree(cfg))
+        }
+        "rf" | "rf_clf" | "random_forest" | "honest_rf" | "honest_forest" => {
+            let is_honest = kind.to_ascii_lowercase().starts_with("honest");
+            let mut cfg = if is_honest {
+                ForestConfig::honest(100)
+            } else {
+                ForestConfig {
+                    n_trees: 100,
+                    ..ForestConfig::default()
+                }
+            };
+            if for_classifier {
+                cfg.criterion = TreeCriterion::Gini;
+            }
+            if let Some(nt) = dict_opt_usize(d, &["n_trees", "n_estimators"])? {
+                cfg.n_trees = nt;
+            }
+            if let Some(md) = dict_opt_usize(d, &["max_depth"])? {
+                cfg.max_depth = md;
+            }
+            if let Some(ms) = dict_opt_usize(d, &["min_samples_split"])? {
+                cfg.min_samples_split = ms;
+            }
+            if let Some(ml) = dict_opt_usize(d, &["min_samples_leaf"])? {
+                cfg.min_samples_leaf = ml;
+            }
+            if let Some(mf) = dict_opt_usize(d, &["max_features"])? {
+                cfg.max_features = Some(mf);
+            }
+            if let Some(sf) = dict_opt_f64(d, &["sample_fraction"])? {
+                cfg.sample_fraction = sf;
+            }
+            if let Some(h) = dict_opt_bool(d, &["honesty"])? {
+                cfg.honesty = h;
+            }
+            if let Some(hf) = dict_opt_f64(d, &["honesty_fraction"])? {
+                cfg.honesty_fraction = hf;
+            }
+            if let Some(s) = dict_opt_u64(d, &["seed"])? {
+                cfg.seed = s;
+            }
+            if cfg.honesty {
+                Ok(LearnerSpec::HonestForest(cfg))
+            } else {
+                Ok(LearnerSpec::RandomForest(cfg))
+            }
+        }
+        "gbdt" | "gbdt_clf" | "hist_gbdt" | "lgbm" => {
+            let mut cfg = GbdtConfig {
+                loss: if for_classifier {
+                    GbdtLoss::LogLoss
+                } else {
+                    GbdtLoss::Squared
+                },
+                ..GbdtConfig::default()
+            };
+            if let Some(ne) = dict_opt_usize(d, &["n_estimators"])? {
+                cfg.n_estimators = ne;
+            }
+            if let Some(lr) = dict_opt_f64(d, &["learning_rate"])? {
+                cfg.learning_rate = lr;
+            }
+            if let Some(md) = dict_opt_usize(d, &["max_depth"])? {
+                cfg.max_depth = md;
+            }
+            if let Some(ml) = dict_opt_usize(d, &["max_leaves"])? {
+                cfg.max_leaves = ml;
+            }
+            if let Some(mc) = dict_opt_usize(d, &["min_samples_leaf", "min_child_samples"])? {
+                cfg.min_child_samples = mc;
+            }
+            if let Some(mcw) = dict_opt_f64(d, &["min_child_weight"])? {
+                cfg.min_child_weight = mcw;
+            }
+            if let Some(l2) = dict_opt_f64(d, &["l2_reg", "reg_lambda"])? {
+                cfg.reg_lambda = l2;
+            }
+            if let Some(l1) = dict_opt_f64(d, &["l1_reg", "reg_alpha"])? {
+                cfg.reg_alpha = l1;
+            }
+            if let Some(msg) = dict_opt_f64(d, &["min_split_gain"])? {
+                cfg.min_split_gain = msg;
+            }
+            if let Some(mb) = dict_opt_usize(d, &["max_bins"])? {
+                cfg.max_bins = mb;
+            }
+            if let Some(cs) = dict_opt_f64(d, &["colsample", "colsample_bytree"])? {
+                cfg.colsample_bytree = cs;
+            }
+            if let Some(ss) = dict_opt_f64(d, &["subsample"])? {
+                cfg.subsample = ss;
+            }
+            if let Some(es) = dict_opt_usize(d, &["early_stopping_rounds"])? {
+                cfg.early_stopping_rounds = Some(es);
+            }
+            if let Some(vf) = dict_opt_f64(d, &["validation_fraction"])? {
+                cfg.validation_fraction = vf;
+            }
+            if let Some(s) = dict_opt_u64(d, &["seed"])? {
+                cfg.seed = s;
+            }
+            if !for_classifier && let Some(loss_name) = dict_opt_str(d, &["loss"])? {
+                let delta = dict_opt_f64(d, &["huber_delta"])?.unwrap_or(1.0);
+                let tau = dict_opt_f64(d, &["quantile_alpha", "tau"])?.unwrap_or(0.5);
+                cfg.loss = match loss_name.to_ascii_lowercase().as_str() {
+                    "l2" | "squared" | "mse" => GbdtLoss::Squared,
+                    "huber" => GbdtLoss::Huber { delta },
+                    "quantile" | "pinball" => GbdtLoss::Quantile { tau },
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "invalid gbdt regression loss `{other}`"
+                        )));
+                    }
+                };
+            }
+            Ok(LearnerSpec::HistGbdt(cfg))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown learner kind `{other}` in config dict"
+        ))),
+    }
+}
+
+fn parse_regressor_str(name: &str) -> PyResult<Box<dyn RegressorFactory>> {
+    let spec = match name.to_ascii_lowercase().as_str() {
+        "ridge" | "ridge_cv" => LearnerSpec::ridge_cv(),
+        "lasso" | "lasso_cv" => LearnerSpec::lasso_cv(),
+        "elastic_net" | "elasticnet" | "elastic_net_cv" => LearnerSpec::elastic_net_cv(0.5),
+        "spline" | "spline_gam" | "gam" => LearnerSpec::spline_gam(),
+        "tree" | "decision_tree" | "cart" => LearnerSpec::decision_tree(8),
+        "rf" | "random_forest" => LearnerSpec::random_forest(100),
+        "honest_rf" | "honest_forest" => LearnerSpec::honest_forest(100),
+        "gbdt" | "hist_gbdt" | "lgbm" => LearnerSpec::hist_gbdt(100),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid regressor spec `{other}` (expected 'ridge', 'lasso', 'elastic_net', 'spline', 'tree', 'rf', 'honest_rf', 'gbdt', a config dict, or a Python regressor)"
+            )));
+        }
+    };
+    spec.into_regressor().map_err(so_err_to_py)
+}
+
+fn parse_classifier_str(name: &str) -> PyResult<Box<dyn ClassifierFactory>> {
+    let spec = match name.to_ascii_lowercase().as_str() {
+        "logit" | "logistic" | "penalized_logit" => LearnerSpec::penalized_logit(0.0),
+        "lasso_logit" | "logit_l1" => LearnerSpec::penalized_logit(1.0),
+        "spline" | "spline_gam" | "gam" => LearnerSpec::spline_gam(),
+        "tree" | "tree_clf" | "decision_tree" | "cart" => LearnerSpec::decision_tree(8),
+        "rf" | "rf_clf" | "random_forest" => LearnerSpec::random_forest(100),
+        "honest_rf" | "honest_forest" => LearnerSpec::honest_forest(100),
+        "gbdt" | "gbdt_clf" | "hist_gbdt" | "lgbm" => LearnerSpec::hist_gbdt(100),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid classifier spec `{other}` (expected 'logit', 'lasso_logit', 'spline', 'tree_clf', 'rf_clf', 'honest_rf', 'gbdt_clf', a config dict, or a Python classifier)"
+            )));
+        }
+    };
+    spec.into_classifier().map_err(so_err_to_py)
+}
+
+/// Parse a regression nuisance learner from a string spec, hyperparameter dict, or Python estimator.
+fn parse_regressor_spec(obj: &Bound<'_, PyAny>) -> PyResult<Box<dyn RegressorFactory>> {
+    if let Ok(name) = obj.extract::<String>() {
+        return parse_regressor_str(&name);
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        return parse_learner_dict(d, false)?
+            .into_regressor()
+            .map_err(so_err_to_py);
+    }
+    if obj.is_callable() || (obj.hasattr("fit")? && obj.hasattr("predict")?) {
+        return Ok(Box::new(PyRegressorFactory {
+            template: obj.clone().unbind(),
+        }));
+    }
+    Err(PyTypeError::new_err(
+        "regressor learner must be a string spec, config dict, callable factory, or object with .fit(X, y) and .predict(X)",
+    ))
+}
+
+/// Parse a binary classification nuisance learner from a string spec, hyperparameter dict, or Python estimator.
+fn parse_classifier_spec(obj: &Bound<'_, PyAny>) -> PyResult<Box<dyn ClassifierFactory>> {
+    if let Ok(name) = obj.extract::<String>() {
+        return parse_classifier_str(&name);
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        return parse_learner_dict(d, true)?
+            .into_classifier()
+            .map_err(so_err_to_py);
+    }
+    if obj.is_callable() || (obj.hasattr("fit")? && obj.hasattr("predict_proba")?) {
+        return Ok(Box::new(PyClassifierFactory {
+            template: obj.clone().unbind(),
+        }));
+    }
+    Err(PyTypeError::new_err(
+        "classifier learner must be a string spec, config dict, callable factory, or object with .fit(X, y) and .predict_proba(X)",
+    ))
+}
+
+fn parse_regressor_opt(
+    obj: Option<&Bound<'_, PyAny>>,
+    default_kind: &str,
+) -> PyResult<Box<dyn RegressorFactory>> {
+    match obj {
+        Some(v) => parse_regressor_spec(v),
+        None => parse_regressor_str(default_kind),
+    }
+}
+
+fn parse_classifier_opt(
+    obj: Option<&Bound<'_, PyAny>>,
+    default_kind: &str,
+) -> PyResult<Box<dyn ClassifierFactory>> {
+    match obj {
+        Some(v) => parse_classifier_spec(v),
+        None => parse_classifier_str(default_kind),
+    }
+}
+
+fn parse_treatment_model(
+    obj: Option<&Bound<'_, PyAny>>,
+    discrete_treatment: bool,
+    default_continuous: &str,
+    default_discrete: &str,
+) -> PyResult<Box<dyn RegressorFactory>> {
+    if discrete_treatment {
+        let clf = parse_classifier_opt(obj, default_discrete)?;
+        Ok(Box::new(ClassifierAsRegressor(clf)))
+    } else {
+        parse_regressor_opt(obj, default_continuous)
+    }
+}
+
+// ============================================================================
+// 2. Shared Parsing & Result-Conversion Helpers
+// ============================================================================
+
+fn extract_str_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if let Ok(single) = obj.extract::<String>() {
+        return Ok(vec![single]);
+    }
+    if let Ok(list) = obj.extract::<Vec<String>>() {
+        return Ok(list);
+    }
+    Err(PyTypeError::new_err(
+        "expected a node name string or sequence of node name strings",
+    ))
+}
+
+fn parse_estimand(name: &str) -> PyResult<CausalEstimand> {
+    match name.to_ascii_lowercase().as_str() {
+        "ate" => Ok(CausalEstimand::Ate),
+        "att" | "atte" => Ok(CausalEstimand::Att),
+        other => Err(PyValueError::new_err(format!(
+            "invalid estimand `{other}` (expected 'ate' or 'att')"
+        ))),
+    }
+}
+
+fn estimand_label(est: CausalEstimand) -> &'static str {
+    match est {
+        CausalEstimand::Ate => "ate",
+        CausalEstimand::Att => "att",
+    }
+}
+
+fn parse_e_value_scale(scale: &str, rare_outcome: bool) -> PyResult<EValueScale> {
+    match scale.to_ascii_lowercase().as_str() {
+        "rr" | "risk_ratio" | "risk-ratio" => Ok(EValueScale::RiskRatio),
+        "or" | "odds_ratio" | "odds-ratio" => {
+            if rare_outcome {
+                Ok(EValueScale::OddsRatioRare)
+            } else {
+                Ok(EValueScale::OddsRatio)
+            }
+        }
+        "or_rare" | "odds_ratio_rare" => Ok(EValueScale::OddsRatioRare),
+        "hr" | "hazard_ratio" | "hazard-ratio" => {
+            if rare_outcome {
+                Ok(EValueScale::HazardRatioRare)
+            } else {
+                Ok(EValueScale::HazardRatio)
+            }
+        }
+        "hr_rare" | "hazard_ratio_rare" => Ok(EValueScale::HazardRatioRare),
+        "smd" | "d" | "cohens_d" => Ok(EValueScale::Smd),
+        other => Err(PyValueError::new_err(format!(
+            "invalid E-value scale `{other}` (expected 'rr', 'or', 'hr', or 'smd')"
+        ))),
+    }
+}
+
+fn e_value_scale_label(scale: EValueScale) -> &'static str {
+    match scale {
+        EValueScale::RiskRatio => "risk_ratio",
+        EValueScale::OddsRatio => "odds_ratio",
+        EValueScale::OddsRatioRare => "odds_ratio_rare",
+        EValueScale::HazardRatio => "hazard_ratio",
+        EValueScale::HazardRatioRare => "hazard_ratio_rare",
+        EValueScale::Smd => "smd",
+    }
+}
+
+fn parse_plr_score(name: &str) -> PyResult<PlrScore> {
+    match name.to_ascii_lowercase().as_str() {
+        "partialling_out" | "partialling-out" | "robinson" => Ok(PlrScore::PartiallingOut),
+        "iv_type" | "iv-type" | "iv" => Ok(PlrScore::IvType),
+        other => Err(PyValueError::new_err(format!(
+            "invalid PLR score `{other}` (expected 'partialling_out' or 'iv_type')"
+        ))),
+    }
+}
+
+fn parse_irm_score(name: &str) -> PyResult<IrmScore> {
+    match name.to_ascii_lowercase().as_str() {
+        "ate" => Ok(IrmScore::Ate),
+        "atte" | "att" => Ok(IrmScore::Atte),
+        other => Err(PyValueError::new_err(format!(
+            "invalid IRM score `{other}` (expected 'ate' or 'atte')"
+        ))),
+    }
+}
+
+fn parse_boot_method(name: &str) -> PyResult<MultiplierBootMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "normal" | "gaussian" => Ok(MultiplierBootMethod::Normal),
+        "rademacher" => Ok(MultiplierBootMethod::Rademacher),
+        "wild" | "mammen" => Ok(MultiplierBootMethod::Wild),
+        other => Err(PyValueError::new_err(format!(
+            "invalid multiplier bootstrap method `{other}` (expected 'normal', 'rademacher', or 'wild')"
+        ))),
+    }
+}
+
+fn parse_linear_vcov(name: &str, clusters: Option<&[usize]>) -> PyResult<VcovKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "homoskedastic" | "classical" | "iid" | "nonrobust" => Ok(VcovKind::Homoskedastic),
+        "hc0" => Ok(VcovKind::HC0),
+        "hc1" | "robust" => Ok(VcovKind::HC1),
+        "hc2" => Ok(VcovKind::HC2),
+        "hc3" => Ok(VcovKind::HC3),
+        "hc4" => Ok(VcovKind::HC4),
+        "clustered" | "cluster" | "cl" => {
+            let cl = clusters.ok_or_else(|| {
+                PyValueError::new_err("vcov='clustered' requires `clusters` to be provided")
+            })?;
+            let mut uniq = cl.to_vec();
+            uniq.sort_unstable();
+            uniq.dedup();
+            Ok(VcovKind::Clustered {
+                groups: uniq.len(),
+                small_sample_correction: true,
+            })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid vcov `{other}` (expected 'homoskedastic', 'hc0'..'hc4', or 'clustered')"
+        ))),
+    }
+}
+
+fn extract_score_rows(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
+    if let Ok(a2) = Array2F64::extract(obj) {
+        let m = a2.as_mat_ref()?;
+        let mut rows = Vec::with_capacity(m.nrows());
+        for i in 0..m.nrows() {
+            let mut row = Vec::with_capacity(m.ncols());
+            for j in 0..m.ncols() {
+                row.push(m[(i, j)]);
+            }
+            rows.push(row);
+        }
+        return Ok(rows);
+    }
+    if let Ok(a1) = Array1F64::extract(obj) {
+        return Ok(vec![a1.as_slice()?.to_vec()]);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "expected a 1D float array, 2D (n_treat, n_obs) array, or sequence of 1D float arrays",
+        )
+    })?;
+    let mut rows = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let a1 = Array1F64::extract(&elem)?;
+        rows.push(a1.as_slice()?.to_vec());
+    }
+    Ok(rows)
+}
+
+fn extract_policy_rewards(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    if let Ok(a1) = Array1F64::extract(obj) {
+        return Ok(a1.as_slice()?.to_vec());
+    }
+    if let Ok(a2) = Array2F64::extract(obj) {
+        let m = a2.as_mat_ref()?;
+        if m.ncols() == 2 {
+            return Ok((0..m.nrows()).map(|i| m[(i, 1)] - m[(i, 0)]).collect());
+        }
+        if m.ncols() == 1 {
+            return Ok((0..m.nrows()).map(|i| m[(i, 0)]).collect());
+        }
+        return Err(PyValueError::new_err(format!(
+            "policy rewards 2D matrix must have 1 or 2 columns, got {}",
+            m.ncols()
+        )));
+    }
+    Err(PyTypeError::new_err(
+        "policy rewards must be a 1D DR-score array (n,) or 2D binary reward matrix (n, 2)",
+    ))
+}
+
+fn identification_result_to_dict<'py>(
+    py: Python<'py>,
+    res: IdentificationResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    match res {
+        IdentificationResult::Identifiable {
+            method,
+            estimand,
+            backdoor_sets,
+            frontdoor_sets,
+            iv_candidates,
+        } => {
+            let method_str = match method {
+                IdentificationMethod::Backdoor => "backdoor",
+                IdentificationMethod::Frontdoor => "frontdoor",
+                IdentificationMethod::GeneralId => "general_id",
+            };
+            let adjustment_set = backdoor_sets.first().cloned();
+            out.set_item("identified", true)?;
+            out.set_item("method", method_str)?;
+            out.set_item("estimand_str", estimand.to_string())?;
+            out.set_item("adjustment_set", adjustment_set)?;
+            out.set_item("backdoor_sets", backdoor_sets)?;
+            out.set_item("frontdoor_sets", frontdoor_sets)?;
+            out.set_item("iv_candidates", iv_candidates)?;
+            out.set_item("hedge_f", py.None())?;
+            out.set_item("hedge_f_prime", py.None())?;
+        }
+        IdentificationResult::NonIdentifiable {
+            hedge_f,
+            hedge_f_prime,
+            iv_candidates,
+        } => {
+            out.set_item("identified", false)?;
+            out.set_item("method", py.None())?;
+            out.set_item("estimand_str", py.None())?;
+            out.set_item("adjustment_set", py.None())?;
+            out.set_item("backdoor_sets", Vec::<Vec<String>>::new())?;
+            out.set_item("frontdoor_sets", Vec::<Vec<String>>::new())?;
+            out.set_item("iv_candidates", iv_candidates)?;
+            out.set_item("hedge_f", hedge_f)?;
+            out.set_item("hedge_f_prime", hedge_f_prime)?;
+        }
+    }
+    Ok(out)
+}
+
+fn cinelli_result_to_dict<'py>(
+    py: Python<'py>,
+    res: CinelliHazlettResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("se", res.se)?;
+    out.set_item("df", res.df)?;
+    out.set_item("t_stat", res.t_stat)?;
+    out.set_item("partial_r2_yd_x", res.partial_r2_yd_x)?;
+    out.set_item("rv_q", res.rv_q)?;
+    out.set_item("rv_qa", res.rv_q_alpha)?;
+    out.set_item("rv_q_alpha", res.rv_q_alpha)?;
+    out.set_item("q", res.q)?;
+    out.set_item("alpha", res.alpha)?;
+    out.set_item("r2_dz", res.r2_dz)?;
+    out.set_item("r2_dz_x", res.r2_dz)?;
+    out.set_item("r2_yz_dx", res.r2_yz_dx)?;
+    out.set_item("bias_magnitude", res.bias_magnitude)?;
+    out.set_item("adjusted_estimate", res.adjusted_estimate)?;
+    out.set_item("adjusted_se", res.adjusted_se)?;
+    out.set_item("adjusted_t", res.adjusted_t_stat)?;
+    out.set_item("adjusted_t_stat", res.adjusted_t_stat)?;
+    out.set_item("adjusted_p_value", res.adjusted_p_value)?;
+    Ok(out)
+}
+
+fn refutation_result_to_dict<'py>(
+    py: Python<'py>,
+    res: RefutationResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("method", res.method)?;
+    out.set_item("original_estimate", res.original_estimate)?;
+    out.set_item("refuted_estimate", res.refuted_estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("passed", res.passed)?;
+    out.set_item("n_sims", res.n_sims)?;
+    out.set_item(
+        "simulated_estimates",
+        vec_f64_to_pyarray1(py, res.simulated_estimates),
+    )?;
+    Ok(out)
+}
+
+fn classical_result_to_dict<'py>(
+    py: Python<'py>,
+    res: ClassicalCausalResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("se", res.std_error)?;
+    out.set_item("z_stat", res.z_stat)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("conf_int", conf_int_to_dict(py, res.conf_int)?)?;
+    out.set_item(
+        "influence_function",
+        vec_f64_to_pyarray1(py, res.influence_function),
+    )?;
+    out.set_item(
+        "propensity_scores",
+        vec_f64_to_pyarray1(py, res.propensity_scores),
+    )?;
+    out.set_item("n_obs", res.n_obs)?;
+    out.set_item("estimand", estimand_label(res.estimand))?;
+    Ok(out)
+}
+
+fn dml_result_to_dict<'py>(py: Python<'py>, res: DmlResult) -> PyResult<Bound<'py, PyDict>> {
+    let n_treat = res.coef.len();
+    let estimate = res.estimate();
+    let conf_int = conf_ints_to_pylist(py, &res.conf_int)?;
+    let vcov = mat_to_pyarray2(py, res.vcov.as_ref())?;
+    let psi = vec_vec_f64_to_pyarray2(py, &res.psi)?;
+    let psi_a = vec_vec_f64_to_pyarray2(py, &res.psi_a)?;
+    let psi_b = vec_vec_f64_to_pyarray2(py, &res.psi_b)?;
+    let all_rep_coefs = vec_vec_f64_to_pyarray2(py, &res.all_rep_coefs)?;
+    let all_rep_ses = vec_vec_f64_to_pyarray2(py, &res.all_rep_ses)?;
+    let se_copy = res.std_error.clone();
+
+    let out = PyDict::new(py);
+    out.set_item("coef", vec_f64_to_pyarray1(py, res.coef))?;
+    out.set_item("estimate", estimate)?;
+    out.set_item("se", vec_f64_to_pyarray1(py, se_copy))?;
+    out.set_item("std_error", vec_f64_to_pyarray1(py, res.std_error))?;
+    out.set_item("t_stat", vec_f64_to_pyarray1(py, res.t_stat))?;
+    out.set_item("p_value", vec_f64_to_pyarray1(py, res.p_value))?;
+    out.set_item("conf_int", conf_int)?;
+    out.set_item("vcov", vcov)?;
+    out.set_item("psi", psi)?;
+    out.set_item("psi_a", psi_a)?;
+    out.set_item("psi_b", psi_b)?;
+    out.set_item("all_rep_coefs", all_rep_coefs)?;
+    out.set_item("all_rep_ses", all_rep_ses)?;
+    out.set_item("n_obs", res.n_obs)?;
+    out.set_item("n_treat", n_treat)?;
+    out.set_item("n_rep", res.n_rep)?;
+    Ok(out)
+}
+
+fn cate_prediction_to_dict<'py>(
+    py: Python<'py>,
+    pred: CatePrediction,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ci_lower: Vec<f64> = pred.conf_int.iter().map(|c| c.lower).collect();
+    let ci_upper: Vec<f64> = pred.conf_int.iter().map(|c| c.upper).collect();
+    let conf_int = conf_ints_to_pylist(py, &pred.conf_int)?;
+    let out = PyDict::new(py);
+    out.set_item("estimates", vec_f64_to_pyarray1(py, pred.estimates))?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, pred.std_errors))?;
+    out.set_item("ci_lower", vec_f64_to_pyarray1(py, ci_lower))?;
+    out.set_item("ci_upper", vec_f64_to_pyarray1(py, ci_upper))?;
+    out.set_item("conf_int", conf_int)?;
+    Ok(out)
+}
+
+fn grf_prediction_to_dict<'py>(
+    py: Python<'py>,
+    pred: GrfPrediction,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ci_lower: Vec<f64> = pred.conf_int.iter().map(|c| c.lower).collect();
+    let ci_upper: Vec<f64> = pred.conf_int.iter().map(|c| c.upper).collect();
+    let conf_int = conf_ints_to_pylist(py, &pred.conf_int)?;
+    let out = PyDict::new(py);
+    out.set_item("estimates", vec_f64_to_pyarray1(py, pred.estimates))?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, pred.std_errors))?;
+    out.set_item("ci_lower", vec_f64_to_pyarray1(py, ci_lower))?;
+    out.set_item("ci_upper", vec_f64_to_pyarray1(py, ci_upper))?;
+    out.set_item("conf_int", conf_int)?;
+    Ok(out)
+}
+
+fn policy_node_to_dict<'py>(py: Python<'py>, node: &PolicyNode) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    match node {
+        PolicyNode::Leaf {
+            action,
+            n_samples,
+            sum_gamma,
+        } => {
+            out.set_item("type", "leaf")?;
+            out.set_item("action", i64::from(*action))?;
+            out.set_item("n_samples", *n_samples)?;
+            out.set_item("sum_gamma", *sum_gamma)?;
+        }
+        PolicyNode::Split {
+            feature,
+            threshold,
+            left,
+            right,
+        } => {
+            out.set_item("type", "split")?;
+            out.set_item("feature", *feature)?;
+            out.set_item("threshold", *threshold)?;
+            out.set_item("left", policy_node_to_dict(py, left)?)?;
+            out.set_item("right", policy_node_to_dict(py, right)?)?;
+        }
+    }
+    Ok(out)
+}
+
+fn policy_eval_to_dict<'py>(
+    py: Python<'py>,
+    eval: PolicyEvaluation,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("policy_value", eval.policy_value)?;
+    out.set_item("std_error", eval.std_error)?;
+    out.set_item("se", eval.std_error)?;
+    out.set_item("conf_int", conf_int_to_dict(py, eval.conf_int)?)?;
+    out.set_item("treat_fraction", eval.treat_fraction)?;
+    out.set_item("always_treat_value", eval.always_treat_value)?;
+    out.set_item("never_treat_value", eval.never_treat_value)?;
+    out.set_item("gain_over_always_treat", eval.gain_over_always_treat)?;
+    out.set_item("gain_over_always_treat_se", eval.gain_over_always_treat_se)?;
+    out.set_item(
+        "gain_over_always_treat_p_value",
+        eval.gain_over_always_treat_p_value,
+    )?;
+    out.set_item(
+        "gain_over_never_treat_p_value",
+        eval.gain_over_never_treat_p_value,
+    )?;
+    Ok(out)
+}
+
+type RefuterCallback = Box<dyn Fn(&[f64], &[f64], MatRef<'_, f64>) -> SoResult<f64> + Send + Sync>;
+
+fn make_refuter_callback(estimator: &Bound<'_, PyAny>) -> PyResult<RefuterCallback> {
+    if !estimator.is_callable() {
+        return Err(PyTypeError::new_err(
+            "refuter `estimator` must be a callable fn(y, d, x) -> float",
+        ));
+    }
+    let func = estimator.clone().unbind();
+    Ok(Box::new(
+        move |y_arg: &[f64], d_arg: &[f64], x_arg: MatRef<'_, f64>| -> SoResult<f64> {
+            Python::attach(|py| {
+                let y_py = PyArray1::from_slice(py, y_arg);
+                let d_py = PyArray1::from_slice(py, d_arg);
+                let x_py = mat_to_pyarray2(py, x_arg)
+                    .map_err(|e| py_err_to_so("refuter X marshaling failed", e))?;
+                let res = func
+                    .bind(py)
+                    .call1((y_py, d_py, x_py))
+                    .map_err(|e| py_err_to_so("refuter estimator callback failed", e))?;
+                let val = res
+                    .extract::<f64>()
+                    .map_err(|e| py_err_to_so("refuter estimator must return a float", e))?;
+                if !val.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "refuter estimator return value".to_owned(),
+                        index: 0,
+                    });
+                }
+                Ok(val)
+            })
+        },
+    ))
+}
+
+// ============================================================================
+// 3. SCM / DoWhy Graphical Causal Identification (`CausalGraph`)
+// ============================================================================
+
+/// Acyclic Directed Mixed Graph (ADMG) for Structural Causal Model identification:
+/// exact Bayes-Ball d-separation, Markov blanket, Backdoor, Frontdoor, IV discovery,
+/// and the complete Shpitser-Pearl (2006) recursive `ID` algorithm.
+#[pyclass(name = "CausalGraph", module = "statoxide.causal")]
+struct PyCausalGraph {
+    inner: CausalGraph,
+}
+
+#[pymethods]
+impl PyCausalGraph {
+    /// Construct an empty `CausalGraph` or initialize from directed and optional bidirected edges.
+    #[new]
+    #[pyo3(signature = (directed = None, bidirected = None))]
+    fn new(
+        directed: Option<Vec<(String, String)>>,
+        bidirected: Option<Vec<(String, String)>>,
+    ) -> PyResult<Self> {
+        let dir = directed.unwrap_or_default();
+        let bi = bidirected.unwrap_or_default();
+        let dir_refs: Vec<(&str, &str)> =
+            dir.iter().map(|(u, v)| (u.as_str(), v.as_str())).collect();
+        let bi_refs: Vec<(&str, &str)> = bi.iter().map(|(u, v)| (u.as_str(), v.as_str())).collect();
+        let inner = CausalGraph::from_edges(&dir_refs, &bi_refs).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Construct a `CausalGraph` from directed `(u, v)` and optional bidirected `(u, v)` edges.
+    #[staticmethod]
+    #[pyo3(signature = (directed, bidirected = None))]
+    fn from_edges(
+        directed: Vec<(String, String)>,
+        bidirected: Option<Vec<(String, String)>>,
+    ) -> PyResult<Self> {
+        Self::new(Some(directed), bidirected)
+    }
+
+    /// Parse a `CausalGraph` from a Graphviz DOT string or edge-list specification.
+    #[staticmethod]
+    fn from_dot(dot_str: &str) -> PyResult<Self> {
+        let inner = CausalGraph::from_dot(dot_str).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Insert a node into the graph (idempotent).
+    fn add_node(&mut self, name: &str) -> PyResult<()> {
+        self.inner.add_node(name).map_err(so_err_to_py)?;
+        Ok(())
+    }
+
+    /// Add a directed causal edge `from_node -> to_node`, validating strict acyclicity.
+    fn add_directed(&mut self, from_node: &str, to_node: &str) -> PyResult<()> {
+        self.inner
+            .add_directed(from_node, to_node)
+            .map_err(so_err_to_py)?;
+        Ok(())
+    }
+
+    /// Add a bidirected latent-confounder arc `u <-> v`.
+    fn add_bidirected(&mut self, u: &str, v: &str) -> PyResult<()> {
+        self.inner.add_bidirected(u, v).map_err(so_err_to_py)?;
+        Ok(())
+    }
+
+    #[getter]
+    fn nodes(&self) -> Vec<String> {
+        self.inner.nodes()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Direct parents of `node`.
+    fn parents(&self, node: &str) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
+            .parents(node)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Direct children of `node`.
+    fn children(&self, node: &str) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
+            .children(node)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Bidirected latent-confounder neighbors of `node`.
+    fn bidirected_neighbors(&self, node: &str) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
+            .bidirected_neighbors(node)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Ancestors (inclusive) of one or more `targets`.
+    fn ancestors(&self, targets: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+        let names = extract_str_list(targets)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(self
+            .inner
+            .ancestors(&refs)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Descendants (inclusive) of one or more `targets`.
+    fn descendants(&self, targets: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+        let names = extract_str_list(targets)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(self
+            .inner
+            .descendants(&refs)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Deterministic topological ordering of all nodes.
+    fn topological_order(&self) -> Vec<String> {
+        self.inner.topological_order()
+    }
+
+    /// Confounded components (c-components / districts) of the ADMG.
+    fn c_components(&self) -> Vec<Vec<String>> {
+        self.inner
+            .c_components()
+            .into_iter()
+            .map(|c| c.into_iter().collect())
+            .collect()
+    }
+
+    /// Exact Bayes-Ball d-separation / m-separation query `X _|_ Y | Z`.
+    #[pyo3(signature = (x, y, z = None))]
+    fn d_separated(
+        &self,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        z: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        let xv = extract_str_list(x)?;
+        let yv = extract_str_list(y)?;
+        let zv = match z {
+            Some(z_obj) => extract_str_list(z_obj)?,
+            None => Vec::new(),
+        };
+        let xr: Vec<&str> = xv.iter().map(String::as_str).collect();
+        let yr: Vec<&str> = yv.iter().map(String::as_str).collect();
+        let zr: Vec<&str> = zv.iter().map(String::as_str).collect();
+        self.inner
+            .is_d_separated(&xr, &yr, &zr)
+            .map_err(so_err_to_py)
+    }
+
+    /// Generalized ADMG Markov blanket of `node`.
+    fn markov_blanket(&self, node: &str) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
+            .markov_blanket(node)
+            .map_err(so_err_to_py)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Test whether `z` satisfies Pearl's exact Backdoor Criterion for `(treatment, outcome)`.
+    fn is_valid_backdoor_set(
+        &self,
+        treatment: &str,
+        outcome: &str,
+        z: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let zv = extract_str_list(z)?;
+        let zr: Vec<&str> = zv.iter().map(String::as_str).collect();
+        self.inner
+            .is_valid_backdoor_set(treatment, outcome, &zr)
+            .map_err(so_err_to_py)
+    }
+
+    /// Discover minimal valid backdoor adjustment sets for `(treatment, outcome)`.
+    fn backdoor_sets(
+        &self,
+        py: Python<'_>,
+        treatment: &str,
+        outcome: &str,
+    ) -> PyResult<Vec<Vec<String>>> {
+        py.detach(|| self.inner.find_backdoor_sets(treatment, outcome))
+            .map_err(so_err_to_py)
+    }
+
+    /// Discover minimal valid frontdoor mediator sets for `(treatment, outcome)`.
+    fn frontdoor_sets(
+        &self,
+        py: Python<'_>,
+        treatment: &str,
+        outcome: &str,
+    ) -> PyResult<Vec<Vec<String>>> {
+        py.detach(|| self.inner.find_frontdoor_sets(treatment, outcome))
+            .map_err(so_err_to_py)
+    }
+
+    /// Discover graphical Instrumental Variable (IV) candidates for `(treatment, outcome)`.
+    #[pyo3(signature = (treatment, outcome, conditioning = None))]
+    fn instrumental_variables(
+        &self,
+        treatment: &str,
+        outcome: &str,
+        conditioning: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<String>> {
+        let wv = match conditioning {
+            Some(c) => extract_str_list(c)?,
+            None => Vec::new(),
+        };
+        let wr: Vec<&str> = wv.iter().map(String::as_str).collect();
+        self.inner
+            .find_instrumental_variables(treatment, outcome, &wr)
+            .map_err(so_err_to_py)
+    }
+
+    /// Run the complete Shpitser-Pearl (2006) recursive `ID` algorithm for `P(outcome | do(treatment))`.
+    fn identify<'py>(
+        &self,
+        py: Python<'py>,
+        treatment: &str,
+        outcome: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let res = py
+            .detach(|| self.inner.identify_causal_effect(treatment, outcome))
+            .map_err(so_err_to_py)?;
+        identification_result_to_dict(py, res)
+    }
+
+    /// Run the Shpitser-Pearl (2006) `ID` algorithm for a general joint intervention `P(y | do(x))`.
+    fn identify_joint<'py>(
+        &self,
+        py: Python<'py>,
+        y: &Bound<'py, PyAny>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let yv = extract_str_list(y)?;
+        let xv = extract_str_list(x)?;
+        let res = py
+            .detach(|| {
+                let yr: Vec<&str> = yv.iter().map(String::as_str).collect();
+                let xr: Vec<&str> = xv.iter().map(String::as_str).collect();
+                self.inner.identify_joint_effect(&yr, &xr)
+            })
+            .map_err(so_err_to_py)?;
+        identification_result_to_dict(py, res)
+    }
+}
+
+// ============================================================================
+// 4. Refuters & Unobserved-Confounding Sensitivity Analysis
+// ============================================================================
+
+/// Compute the VanderWeele & Ding (2017) E-value for an effect estimate and optional CI bound.
+#[pyfunction]
+#[pyo3(signature = (estimate, ci_bound = None, scale = "rr", rare_outcome = false))]
+fn e_value<'py>(
+    py: Python<'py>,
+    estimate: f64,
+    ci_bound: Option<f64>,
+    scale: &str,
+    rare_outcome: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sc = parse_e_value_scale(scale, rare_outcome)?;
+    let res = so_causal::e_value(estimate, ci_bound, sc).map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("e_value_point", res.e_value_point)?;
+    out.set_item("e_value_ci", res.e_value_ci)?;
+    out.set_item("approx_rr", res.approx_rr)?;
+    out.set_item("scale", e_value_scale_label(res.scale))?;
+    Ok(out)
+}
+
+/// Cinelli & Hazlett (2020) omitted variable bias sensitivity analysis.
+#[pyfunction]
+#[pyo3(signature = (
+    estimate,
+    se,
+    df,
+    r2_yz_dx = None,
+    r2_dz_x = None,
+    q = 1.0,
+    alpha = 0.05,
+    r2_dz = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Cinelli-Hazlett sensitivity analysis parameters and aliases"
+)]
+fn cinelli_hazlett_sensitivity<'py>(
+    py: Python<'py>,
+    estimate: f64,
+    se: f64,
+    df: f64,
+    r2_yz_dx: Option<f64>,
+    r2_dz_x: Option<f64>,
+    q: f64,
+    alpha: f64,
+    r2_dz: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dz = r2_dz_x.or(r2_dz).unwrap_or(0.0);
+    let yz = r2_yz_dx.unwrap_or(0.0);
+    let res = so_causal::cinelli_hazlett_sensitivity(estimate, se, df, dz, yz, q, alpha)
+        .map_err(so_err_to_py)?;
+    cinelli_result_to_dict(py, res)
+}
+
+/// Cinelli & Hazlett (2020) Theorem 2 observed-covariate confounder benchmarking.
+///
+/// Supply either explicit partial $R^2$ benchmarks (`r2_dxj` and `r2_yxj_d`) or a
+/// benchmark covariate $t$-statistic (`t_benchmark`, mapped via $R^2 = t^2 / (t^2 + \mathrm{df})$).
+#[pyfunction]
+#[pyo3(signature = (
+    estimate,
+    se,
+    df,
+    r2_dxj = None,
+    r2_yxj_d = None,
+    kd = 1.0,
+    ky = 1.0,
+    q = 1.0,
+    alpha = 0.05,
+    t_benchmark = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Cinelli-Hazlett Theorem 2 benchmarking surface"
+)]
+fn benchmark_confounder<'py>(
+    py: Python<'py>,
+    estimate: f64,
+    se: f64,
+    df: f64,
+    r2_dxj: Option<f64>,
+    r2_yxj_d: Option<f64>,
+    kd: f64,
+    ky: f64,
+    q: f64,
+    alpha: f64,
+    t_benchmark: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (dxj, yxj) = match (r2_dxj, r2_yxj_d, t_benchmark) {
+        (Some(d), Some(y), _) => (d, y),
+        (d_opt, y_opt, Some(tb)) => {
+            if !tb.is_finite() || !df.is_finite() || df <= 0.0 {
+                return Err(PyValueError::new_err(
+                    "benchmark_confounder requires finite `t_benchmark` and `df > 0`",
+                ));
+            }
+            let r2 = (tb * tb) / (tb * tb + df);
+            (d_opt.unwrap_or(r2), y_opt.unwrap_or(r2))
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "benchmark_confounder requires either both (`r2_dxj`, `r2_yxj_d`) or `t_benchmark`",
+            ));
+        }
+    };
+    let res: BenchmarkConfounderResult =
+        so_causal::benchmark_confounder_from_stats(estimate, se, df, dxj, yxj, kd, ky, q, alpha)
+            .map_err(so_err_to_py)?;
+    let sens_dict = cinelli_result_to_dict(py, res.sensitivity)?;
+    let out = PyDict::new(py);
+    out.set_item("r2_dz", res.r2_dz)?;
+    out.set_item("r2_yz_dx", res.r2_yz_dx)?;
+    out.set_item("k_d", res.k_d)?;
+    out.set_item("k_y", res.k_y)?;
+    out.set_item("rv_q", res.sensitivity.rv_q)?;
+    out.set_item("rv_qa", res.sensitivity.rv_q_alpha)?;
+    out.set_item("adjusted_estimate", res.sensitivity.adjusted_estimate)?;
+    out.set_item("adjusted_se", res.sensitivity.adjusted_se)?;
+    out.set_item("adjusted_t", res.sensitivity.adjusted_t_stat)?;
+    out.set_item("adjusted_p_value", res.sensitivity.adjusted_p_value)?;
+    out.set_item("sensitivity", sens_dict)?;
+    Ok(out)
+}
+
+/// Placebo treatment refuter: permutes `d` and tests whether the effect collapses to zero.
+#[pyfunction]
+#[pyo3(signature = (y, d, x, estimator, n_sims = 50, alpha = 0.05, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoWhy placebo_treatment_refuter signature"
+)]
+fn placebo_treatment_refuter<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimator: &Bound<'py, PyAny>,
+    n_sims: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cb = make_refuter_callback(estimator)?;
+    let res = py
+        .detach(|| so_causal::placebo_treatment_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
+        .map_err(so_err_to_py)?;
+    refutation_result_to_dict(py, res)
+}
+
+/// Random common cause refuter: appends standard normal noise to `x` and tests stability.
+#[pyfunction]
+#[pyo3(signature = (y, d, x, estimator, n_sims = 50, alpha = 0.05, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoWhy random_common_cause_refuter signature"
+)]
+fn random_common_cause_refuter<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimator: &Bound<'py, PyAny>,
+    n_sims: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cb = make_refuter_callback(estimator)?;
+    let res = py
+        .detach(|| so_causal::random_common_cause_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
+        .map_err(so_err_to_py)?;
+    refutation_result_to_dict(py, res)
+}
+
+/// Data subset refuter: repeatedly subsamples `subset_fraction` of rows and tests stability.
+#[pyfunction]
+#[pyo3(signature = (y, d, x, estimator, subset_fraction = 0.8, n_sims = 50, alpha = 0.05, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoWhy data_subset_refuter signature"
+)]
+fn data_subset_refuter<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimator: &Bound<'py, PyAny>,
+    subset_fraction: f64,
+    n_sims: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cb = make_refuter_callback(estimator)?;
+    let res = py
+        .detach(|| {
+            so_causal::data_subset_refuter(ys, ds, xr, cb, subset_fraction, n_sims, alpha, seed)
+        })
+        .map_err(so_err_to_py)?;
+    refutation_result_to_dict(py, res)
+}
+
+/// Bootstrap refuter: resamples observations with replacement and tests stability.
+#[pyfunction]
+#[pyo3(signature = (y, d, x, estimator, n_sims = 50, alpha = 0.05, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoWhy bootstrap_refuter signature"
+)]
+fn bootstrap_refuter<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimator: &Bound<'py, PyAny>,
+    n_sims: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cb = make_refuter_callback(estimator)?;
+    let res = py
+        .detach(|| so_causal::bootstrap_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
+        .map_err(so_err_to_py)?;
+    refutation_result_to_dict(py, res)
+}
+
+/// Dummy outcome refuter: replaces `y` with matched Gaussian noise and tests null collapse.
+#[pyfunction]
+#[pyo3(signature = (y, d, x, estimator, n_sims = 50, alpha = 0.05, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoWhy dummy_outcome_refuter signature"
+)]
+fn dummy_outcome_refuter<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimator: &Bound<'py, PyAny>,
+    n_sims: usize,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cb = make_refuter_callback(estimator)?;
+    let res = py
+        .detach(|| so_causal::dummy_outcome_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
+        .map_err(so_err_to_py)?;
+    refutation_result_to_dict(py, res)
+}
+
+// ============================================================================
+// 5. Classical Observational Causal Estimators
+// ============================================================================
+
+/// Compute treated vs control Standardized Mean Differences (SMD) and variance ratios.
+#[pyfunction]
+#[pyo3(signature = (x, d, weights = None))]
+fn covariate_balance_smd<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    weights: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = extract_design_2d(x)?;
+    let dh = Array1F64::extract(d)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let ds = dh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let res = py
+        .detach(|| so_causal::covariate_balance_smd(xr, ds, ws))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("mean_treated", vec_f64_to_pyarray1(py, res.mean_treated))?;
+    out.set_item("mean_control", vec_f64_to_pyarray1(py, res.mean_control))?;
+    out.set_item("var_treated", vec_f64_to_pyarray1(py, res.var_treated))?;
+    out.set_item("var_control", vec_f64_to_pyarray1(py, res.var_control))?;
+    out.set_item("smd", vec_f64_to_pyarray1(py, res.smd))?;
+    out.set_item(
+        "variance_ratio",
+        vec_f64_to_pyarray1(py, res.variance_ratio),
+    )?;
+    out.set_item("max_abs_smd", res.max_abs_smd)?;
+    Ok(out)
+}
+
+/// Compute Crump et al. (2009) variance-optimal or fixed-cutoff propensity overlap trimming mask.
+#[pyfunction]
+#[pyo3(signature = (propensity, alpha = None))]
+fn crump_overlap_mask<'py>(
+    py: Python<'py>,
+    propensity: &Bound<'py, PyAny>,
+    alpha: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ph = Array1F64::extract(propensity)?;
+    let ps = ph.as_slice()?;
+    let res = py
+        .detach(|| so_causal::crump_overlap_mask(ps, alpha))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("mask", vec_bool_to_pyarray1(py, res.mask))?;
+    out.set_item("alpha", res.threshold)?;
+    out.set_item("threshold", res.threshold)?;
+    out.set_item("n_kept", res.n_kept)?;
+    out.set_item("n_trimmed", res.n_trimmed)?;
+    Ok(out)
+}
+
+/// Abadie-Imbens (2006, 2011) nearest-k matching estimator with regression bias adjustment.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    k = 1,
+    metric = "mahalanobis",
+    estimand = "ate",
+    bias_adjust = true,
+    caliper = None,
+    propensity_scores = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches MatchingConfig hyperparameter surface"
+)]
+fn fit_matching<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    k: usize,
+    metric: &str,
+    estimand: &str,
+    bias_adjust: bool,
+    caliper: Option<f64>,
+    propensity_scores: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let parsed_metric = match metric.to_ascii_lowercase().as_str() {
+        "mahalanobis" | "mahal" => MatchingMetric::Mahalanobis,
+        "euclidean" | "standardized_euclidean" | "standardized" => {
+            MatchingMetric::StandardizedEuclidean
+        }
+        "propensity" | "pscore" => {
+            let ps_obj = propensity_scores.ok_or_else(|| {
+                PyValueError::new_err(
+                    "metric='propensity' requires `propensity_scores` to be provided",
+                )
+            })?;
+            let ps_h = Array1F64::extract(ps_obj)?;
+            MatchingMetric::Propensity {
+                scores: ps_h.as_slice()?.to_vec(),
+            }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid matching metric `{other}` (expected 'mahalanobis', 'standardized_euclidean', or 'propensity')"
+            )));
+        }
+    };
+    let cfg = MatchingConfig {
+        estimand: parse_estimand(estimand)?,
+        metric: parsed_metric,
+        n_neighbors: k,
+        caliper,
+        bias_adjustment: bias_adjust,
+        alpha,
+    };
+    let res = py
+        .detach(|| MatchingEstimator::fit(ys, ds, xr, &cfg))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("se", res.std_error)?;
+    out.set_item("z_stat", res.z_stat)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("conf_int", conf_int_to_dict(py, res.conf_int)?)?;
+    out.set_item("estimand", estimand_label(res.estimand))?;
+    out.set_item("n_matched", res.n_matched)?;
+    out.set_item("n_dropped", res.n_dropped)?;
+    out.set_item("match_counts", vec_f64_to_pyarray1(py, res.match_counts))?;
+    Ok(out)
+}
+
+/// Inverse Probability Weighting (Horvitz-Thompson or stabilized Hajek IPW).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    estimand = "ate",
+    stabilized = true,
+    trim = 0.01,
+    ml_m = None,
+    seed = 42,
+    n_folds = 5,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches IpwConfig hyperparameter surface"
+)]
+fn fit_ipw<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimand: &str,
+    stabilized: bool,
+    trim: f64,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    seed: u64,
+    n_folds: usize,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let prop_clf = parse_classifier_opt(ml_m, "logit")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cfg = IpwConfig {
+        estimand: parse_estimand(estimand)?,
+        stabilized,
+        n_folds,
+        propensity_clip: trim,
+        alpha,
+        seed,
+    };
+    let res = py
+        .detach(|| IpwEstimator::fit(ys, ds, xr, prop_clf.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    classical_result_to_dict(py, res)
+}
+
+/// Cross-fitted Doubly Robust Augmented IPW (AIPW) estimator with EIF standard errors.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    estimand = "ate",
+    n_folds = 5,
+    trim = 0.01,
+    ml_g = None,
+    ml_m = None,
+    seed = 42,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches AipwConfig hyperparameter surface"
+)]
+fn fit_aipw<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimand: &str,
+    n_folds: usize,
+    trim: f64,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    seed: u64,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let out_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let prop_clf = parse_classifier_opt(ml_m, "logit")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cfg = AipwConfig {
+        estimand: parse_estimand(estimand)?,
+        n_folds,
+        propensity_clip: trim,
+        alpha,
+        seed,
+    };
+    let res = py
+        .detach(|| AipwEstimator::fit(ys, ds, xr, out_reg.as_ref(), prop_clf.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    classical_result_to_dict(py, res)
+}
+
+/// Targeted Maximum Likelihood Estimation (van der Laan & Rubin 2006) / CV-TMLE.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    estimand = "ate",
+    n_folds = 5,
+    trim = 0.01,
+    ml_g = None,
+    ml_m = None,
+    seed = 42,
+    max_iter = 100,
+    tol = 1e-10,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches TmleConfig hyperparameter surface"
+)]
+fn fit_tmle<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    estimand: &str,
+    n_folds: usize,
+    trim: f64,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    seed: u64,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let out_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let prop_clf = parse_classifier_opt(ml_m, "logit")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let cfg = TmleConfig {
+        estimand: parse_estimand(estimand)?,
+        n_folds,
+        propensity_clip: trim,
+        max_iter,
+        tol,
+        alpha,
+        seed,
+    };
+    let res = py
+        .detach(|| TmleEstimator::fit(ys, ds, xr, out_reg.as_ref(), prop_clf.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("estimate", res.estimate)?;
+    out.set_item("std_error", res.std_error)?;
+    out.set_item("se", res.std_error)?;
+    out.set_item("z_stat", res.z_stat)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("conf_int", conf_int_to_dict(py, res.conf_int)?)?;
+    out.set_item("epsilon", res.epsilon)?;
+    out.set_item("converged", res.converged)?;
+    out.set_item("iterations", res.iterations)?;
+    out.set_item(
+        "influence_function",
+        vec_f64_to_pyarray1(py, res.influence_function),
+    )?;
+    out.set_item(
+        "propensity_scores",
+        vec_f64_to_pyarray1(py, res.propensity_scores),
+    )?;
+    out.set_item("n_obs", res.n_obs)?;
+    out.set_item("estimand", estimand_label(res.estimand))?;
+    Ok(out)
+}
+
+// ============================================================================
+// 6. DoubleML Suite (Chernozhukov et al. 2018)
+// ============================================================================
+
+/// DoubleML Partially Linear Regression (PLR) supporting single or multiple treatments.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    ml_l = None,
+    ml_m = None,
+    score = "partialling_out",
+    n_folds = 5,
+    n_rep = 1,
+    clusters = None,
+    seed = 42,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML PLR configuration surface"
+)]
+fn fit_dml_plr<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_l: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    score: &str,
+    n_folds: usize,
+    n_rep: usize,
+    clusters: Option<&Bound<'py, PyAny>>,
+    seed: u64,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = extract_design_2d(d)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let l_reg = parse_regressor_opt(ml_l, "ridge")?;
+    let m_reg = parse_regressor_opt(ml_m, "ridge")?;
+    let score_kind = parse_plr_score(score)?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: 0.01,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let dr = dh.as_mat_ref()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| DmlPlr::fit(ys, dr, xr, l_reg.as_ref(), m_reg.as_ref(), score_kind, &cfg))
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// DoubleML Partially Linear Instrumental Variable (PLIV) model.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    z,
+    x,
+    ml_l = None,
+    ml_m = None,
+    ml_r = None,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML PLIV configuration surface"
+)]
+fn fit_dml_pliv<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    z: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_l: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    ml_r: Option<&Bound<'py, PyAny>>,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let zh = Array1F64::extract(z)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let l_reg = parse_regressor_opt(ml_l, "ridge")?;
+    let m_reg = parse_regressor_opt(ml_m, "ridge")?;
+    let r_reg = parse_regressor_opt(ml_r, "ridge")?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: 0.01,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let zs = zh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            DmlPliv::fit(
+                ys,
+                ds,
+                zs,
+                xr,
+                l_reg.as_ref(),
+                m_reg.as_ref(),
+                r_reg.as_ref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// DoubleML Interactive Regression Model (IRM) for binary treatments (ATE & ATTE).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    ml_g = None,
+    ml_m = None,
+    score = "ate",
+    trim = 0.01,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML IRM configuration surface"
+)]
+fn fit_dml_irm<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    score: &str,
+    trim: f64,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let score_kind = parse_irm_score(score)?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: trim,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| DmlIrm::fit(ys, ds, xr, g_reg.as_ref(), m_clf.as_ref(), score_kind, &cfg))
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// DoubleML Interactive Instrumental Variable Model (IIVM) for LATE under binary Z and D.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    z,
+    x,
+    ml_g = None,
+    ml_m = None,
+    ml_r = None,
+    trim = 0.01,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML IIVM configuration surface"
+)]
+fn fit_dml_iivm<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    z: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    ml_r: Option<&Bound<'py, PyAny>>,
+    trim: f64,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let zh = Array1F64::extract(z)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let r_clf = parse_classifier_opt(ml_r, "logit")?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: trim,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let zs = zh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            DmlIivm::fit(
+                ys,
+                ds,
+                zs,
+                xr,
+                g_reg.as_ref(),
+                m_clf.as_ref(),
+                r_clf.as_ref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// Panel DoubleML Difference-in-Differences (Sant'Anna & Zhao 2020; Chang 2020).
+#[pyfunction]
+#[pyo3(signature = (
+    y_pre,
+    y_post,
+    d,
+    x,
+    ml_g = None,
+    ml_m = None,
+    in_sample_normalization = true,
+    trim = 0.01,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML Panel DiD configuration surface"
+)]
+fn fit_dml_did<'py>(
+    py: Python<'py>,
+    y_pre: &Bound<'py, PyAny>,
+    y_post: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    in_sample_normalization: bool,
+    trim: f64,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let y0h = Array1F64::extract(y_pre)?;
+    let y1h = Array1F64::extract(y_post)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: trim,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let y0s = y0h.as_slice()?;
+    let y1s = y1h.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            DmlDid::fit(
+                y0s,
+                y1s,
+                ds,
+                xr,
+                g_reg.as_ref(),
+                m_clf.as_ref(),
+                in_sample_normalization,
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// Repeated Cross-Section DoubleML Difference-in-Differences (Sant'Anna & Zhao 2020).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    t,
+    x,
+    ml_g = None,
+    ml_m = None,
+    trim = 0.01,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML Repeated Cross-Section DiD configuration surface"
+)]
+fn fit_dml_did_cs<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    t: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    trim: f64,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let th = Array1F64::extract(t)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: trim,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let ts = th.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| DmlDidCs::fit(ys, ds, ts, xr, g_reg.as_ref(), m_clf.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// DoubleML Sample Selection Model under Missing-At-Random (MAR) selection (Bia et al. 2023).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    s,
+    x,
+    ml_g = None,
+    ml_pi = None,
+    ml_m = None,
+    trim = 0.01,
+    n_folds = 5,
+    n_rep = 1,
+    seed = 42,
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML SSM configuration surface"
+)]
+fn fit_dml_ssm<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    d: &Bound<'py, PyAny>,
+    s: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ml_g: Option<&Bound<'py, PyAny>>,
+    ml_pi: Option<&Bound<'py, PyAny>>,
+    ml_m: Option<&Bound<'py, PyAny>>,
+    trim: f64,
+    n_folds: usize,
+    n_rep: usize,
+    seed: u64,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let sh = Array1F64::extract(s)?;
+    let xh = extract_design_2d(x)?;
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+    let pi_clf = parse_classifier_opt(ml_pi, "logit")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let cfg = DmlConfig {
+        n_folds,
+        n_rep,
+        propensity_clip: trim,
+        alpha,
+        seed,
+        clusters: cl,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let ss = sh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            DmlSsm::fit(
+                ys,
+                ds,
+                ss,
+                xr,
+                g_reg.as_ref(),
+                pi_clf.as_ref(),
+                m_clf.as_ref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    dml_result_to_dict(py, res)
+}
+
+/// Simultaneous multiplier bootstrap computing uniform confidence bands and
+/// Romano-Wolf (2005) stepdown FWER-adjusted p-values across DoubleML estimates.
+#[pyfunction]
+#[pyo3(signature = (estimates, psi, psi_a, n_boot = 500, method = "normal", alpha = 0.05, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DoubleML simultaneous multiplier_bootstrap signature"
+)]
+fn multiplier_bootstrap<'py>(
+    py: Python<'py>,
+    estimates: &Bound<'py, PyAny>,
+    psi: &Bound<'py, PyAny>,
+    psi_a: &Bound<'py, PyAny>,
+    n_boot: usize,
+    method: &str,
+    alpha: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let est_vec: Vec<f64> = if let Ok(scalar) = estimates.extract::<f64>() {
+        vec![scalar]
+    } else {
+        Array1F64::extract(estimates)?.as_slice()?.to_vec()
+    };
+    let psi_rows = extract_score_rows(psi)?;
+    let psi_a_rows = extract_score_rows(psi_a)?;
+    let boot_method = parse_boot_method(method)?;
+    let res = py
+        .detach(|| {
+            so_causal::multiplier_bootstrap(
+                &est_vec,
+                &psi_rows,
+                &psi_a_rows,
+                n_boot,
+                boot_method,
+                alpha,
+                seed,
+            )
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("critical_value", res.critical_value)?;
+    out.set_item("std_errors", vec_f64_to_pyarray1(py, res.std_errors))?;
+    out.set_item("t_stats", vec_f64_to_pyarray1(py, res.t_stats))?;
+    out.set_item(
+        "joint_conf_int",
+        conf_ints_to_pylist(py, &res.joint_conf_int)?,
+    )?;
+    out.set_item(
+        "romano_wolf_p_values",
+        vec_f64_to_pyarray1(py, res.romano_wolf_p_values),
+    )?;
+    out.set_item(
+        "unadjusted_p_values",
+        vec_f64_to_pyarray1(py, res.unadjusted_p_values),
+    )?;
+    out.set_item("n_boot", res.n_boot)?;
+    out.set_item("alpha", res.alpha)?;
+    Ok(out)
+}
+
+// ============================================================================
+// 7. EconML CATE Estimators, Heterogeneity Tests & Optimal Policy Trees
+// ============================================================================
+
+/// Fitted parametric linear CATE DoubleML model (`so_causal::LinearDml`).
+#[pyclass(frozen, name = "LinearDml", module = "statoxide.causal")]
+struct PyLinearDml {
+    inner: LinearDml,
+}
+
+#[pymethods]
+impl PyLinearDml {
+    /// Predict pointwise CATE for every row of `x_new`.
+    fn effect<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let eff = py.detach(|| self.inner.effect(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, eff))
+    }
+
+    /// Predict pointwise CATE with analytical standard errors and `(1 - alpha)` CIs.
+    #[pyo3(signature = (x_new, alpha = 0.05))]
+    fn effect_inference<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py
+            .detach(|| self.inner.effect_interval(xr, alpha))
+            .map_err(so_err_to_py)?;
+        cate_prediction_to_dict(py, pred)
+    }
+
+    /// Compute estimated ATE, standard error, and `(1 - alpha)` CI.
+    #[pyo3(signature = (alpha = 0.05))]
+    fn ate_inference<'py>(&self, py: Python<'py>, alpha: f64) -> PyResult<Bound<'py, PyDict>> {
+        let (ate, se, ci) = self.inner.ate_interval(alpha).map_err(so_err_to_py)?;
+        let out = PyDict::new(py);
+        out.set_item("ate", ate)?;
+        out.set_item("se", se)?;
+        out.set_item("std_error", se)?;
+        out.set_item("conf_int", conf_int_to_dict(py, ci)?)?;
+        Ok(out)
+    }
+
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.coef)
+    }
+
+    #[getter]
+    fn se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+
+    #[getter]
+    fn ate(&self) -> f64 {
+        self.inner.ate()
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn y_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.y_tilde)
+    }
+
+    #[getter]
+    fn t_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.t_tilde)
+    }
+
+    /// Convert fitted `LinearDml` summary into a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item("coef", PyArray1::from_slice(py, &self.inner.coef))?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item("se", PyArray1::from_slice(py, &self.inner.std_errors))?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item("fit_intercept", self.inner.fit_intercept)?;
+        out.set_item("ate", self.inner.ate())?;
+        out.set_item("y_tilde", PyArray1::from_slice(py, &self.inner.y_tilde))?;
+        out.set_item("t_tilde", PyArray1::from_slice(py, &self.inner.t_tilde))?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        Ok(out)
+    }
+}
+
+/// Fit a parametric linear CATE DoubleML model (`LinearDml`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    w = None,
+    ml_y = None,
+    ml_t = None,
+    n_folds = 5,
+    discrete_treatment = false,
+    seed = 42,
+    fit_intercept = true,
+    vcov = "hc3",
+    clusters = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches LinearDmlConfig and nuisance specification surface"
+)]
+fn fit_linear_dml(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    w: Option<&Bound<'_, PyAny>>,
+    ml_y: Option<&Bound<'_, PyAny>>,
+    ml_t: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    discrete_treatment: bool,
+    seed: u64,
+    fit_intercept: bool,
+    vcov: &str,
+    clusters: Option<&Bound<'_, PyAny>>,
+    alpha: f64,
+) -> PyResult<PyLinearDml> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let wh = match w {
+        Some(w_obj) => Some(extract_design_2d(w_obj)?),
+        None => None,
+    };
+    let cl = match clusters {
+        Some(c) => Some(extract_usize_vec(c)?),
+        None => None,
+    };
+    let vcov_kind = parse_linear_vcov(vcov, cl.as_deref())?;
+    let y_reg = parse_regressor_opt(ml_y, "ridge")?;
+    let t_reg = parse_treatment_model(ml_t, discrete_treatment, "ridge", "logit")?;
+    let cfg = LinearDmlConfig {
+        n_folds,
+        fit_intercept,
+        vcov_kind,
+        clusters: cl,
+        alpha,
+        seed,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let wr = match &wh {
+        Some(m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| LinearDml::fit(ys, ds, xr, wr, y_reg.as_ref(), t_reg.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyLinearDml { inner })
+}
+
+/// Fitted high-dimensional Debiased Lasso CATE DoubleML model (`so_causal::SparseLinearDml`).
+#[pyclass(frozen, name = "SparseLinearDml", module = "statoxide.causal")]
+struct PySparseLinearDml {
+    inner: SparseLinearDml,
+}
+
+#[pymethods]
+impl PySparseLinearDml {
+    /// Predict pointwise debiased CATE for every row of `x_new`.
+    fn effect<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let eff = py.detach(|| self.inner.effect(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, eff))
+    }
+
+    /// Predict pointwise debiased CATE with post-selection SEs and `(1 - alpha)` CIs.
+    #[pyo3(signature = (x_new, alpha = 0.05))]
+    fn effect_inference<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py
+            .detach(|| self.inner.effect_interval(xr, alpha))
+            .map_err(so_err_to_py)?;
+        cate_prediction_to_dict(py, pred)
+    }
+
+    /// Compute estimated ATE, standard error, and `(1 - alpha)` CI.
+    #[pyo3(signature = (alpha = 0.05))]
+    fn ate_inference<'py>(&self, py: Python<'py>, alpha: f64) -> PyResult<Bound<'py, PyDict>> {
+        let (ate, se, ci) = self.inner.ate_interval(alpha).map_err(so_err_to_py)?;
+        let out = PyDict::new(py);
+        out.set_item("ate", ate)?;
+        out.set_item("se", se)?;
+        out.set_item("std_error", se)?;
+        out.set_item("conf_int", conf_int_to_dict(py, ci)?)?;
+        Ok(out)
+    }
+
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.coef)
+    }
+
+    #[getter]
+    fn lasso_coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lasso_coef)
+    }
+
+    #[getter]
+    fn se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+
+    #[getter]
+    fn ate(&self) -> f64 {
+        self.inner.ate()
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    /// Convert fitted `SparseLinearDml` summary into a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item("coef", PyArray1::from_slice(py, &self.inner.coef))?;
+        out.set_item(
+            "lasso_coef",
+            PyArray1::from_slice(py, &self.inner.lasso_coef),
+        )?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item("se", PyArray1::from_slice(py, &self.inner.std_errors))?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item("fit_intercept", self.inner.fit_intercept)?;
+        out.set_item("ate", self.inner.ate())?;
+        out.set_item("y_tilde", PyArray1::from_slice(py, &self.inner.y_tilde))?;
+        out.set_item("t_tilde", PyArray1::from_slice(py, &self.inner.t_tilde))?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        Ok(out)
+    }
+}
+
+/// Fit a high-dimensional Debiased Lasso CATE DoubleML model (`SparseLinearDml`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    w = None,
+    ml_y = None,
+    ml_t = None,
+    n_folds = 5,
+    discrete_treatment = false,
+    seed = 42,
+    fit_intercept = true,
+    lambda_init = None,
+    lambda_nodewise = None,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SparseLinearDmlConfig hyperparameter surface"
+)]
+fn fit_sparse_linear_dml(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    w: Option<&Bound<'_, PyAny>>,
+    ml_y: Option<&Bound<'_, PyAny>>,
+    ml_t: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    discrete_treatment: bool,
+    seed: u64,
+    fit_intercept: bool,
+    lambda_init: Option<f64>,
+    lambda_nodewise: Option<f64>,
+    alpha: f64,
+) -> PyResult<PySparseLinearDml> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let wh = match w {
+        Some(w_obj) => Some(extract_design_2d(w_obj)?),
+        None => None,
+    };
+    let y_reg = parse_regressor_opt(ml_y, "lasso")?;
+    let t_reg = parse_treatment_model(ml_t, discrete_treatment, "lasso", "logit")?;
+    let cfg = SparseLinearDmlConfig {
+        n_folds,
+        fit_intercept,
+        debiased_config: DebiasedLassoConfig {
+            fit_intercept: false,
+            lambda_init,
+            lambda_nodewise,
+            n_folds,
+            seed,
+            alpha,
+        },
+        seed,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let wr = match &wh {
+        Some(m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| SparseLinearDml::fit(ys, ds, xr, wr, y_reg.as_ref(), t_reg.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySparseLinearDml { inner })
+}
+
+/// Fitted Nonparametric DoubleML CATE model (`so_causal::NonParamDml`).
+#[pyclass(frozen, name = "NonParamDml", module = "statoxide.causal")]
+struct PyNonParamDml {
+    inner: NonParamDml,
+}
+
+#[pymethods]
+impl PyNonParamDml {
+    /// Predict heterogeneous CATE for every row of `x_new`.
+    fn effect<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let eff = py.detach(|| self.inner.effect(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, eff))
+    }
+
+    #[getter]
+    fn ate(&self) -> f64 {
+        self.inner.ate()
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs()
+    }
+
+    #[getter]
+    fn n_used(&self) -> usize {
+        self.inner.n_used()
+    }
+
+    #[getter]
+    fn y_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.y_tilde())
+    }
+
+    #[getter]
+    fn t_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.t_tilde())
+    }
+
+    /// Return fitted `NonParamDml` summary metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("ate", self.inner.ate())?;
+        out.set_item("n_obs", self.inner.n_obs())?;
+        out.set_item("n_used", self.inner.n_used())?;
+        out.set_item("y_tilde", PyArray1::from_slice(py, self.inner.y_tilde()))?;
+        out.set_item("t_tilde", PyArray1::from_slice(py, self.inner.t_tilde()))?;
+        Ok(out)
+    }
+}
+
+/// Fit a Nonparametric DoubleML model minimizing weighted Robinson R-loss (`NonParamDml`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    w = None,
+    ml_y = None,
+    ml_t = None,
+    ml_final = None,
+    n_folds = 5,
+    discrete_treatment = false,
+    min_t_tilde_tol = 1e-4,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches NonParamDmlConfig and nuisance specification surface"
+)]
+fn fit_nonparam_dml(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    w: Option<&Bound<'_, PyAny>>,
+    ml_y: Option<&Bound<'_, PyAny>>,
+    ml_t: Option<&Bound<'_, PyAny>>,
+    ml_final: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    discrete_treatment: bool,
+    min_t_tilde_tol: f64,
+    seed: u64,
+) -> PyResult<PyNonParamDml> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let wh = match w {
+        Some(w_obj) => Some(extract_design_2d(w_obj)?),
+        None => None,
+    };
+    let y_reg = parse_regressor_opt(ml_y, "ridge")?;
+    let t_reg = parse_treatment_model(ml_t, discrete_treatment, "ridge", "logit")?;
+    let final_reg = parse_regressor_opt(ml_final, "ridge")?;
+    let cfg = NonParamDmlConfig {
+        n_folds,
+        min_t_tilde_tol,
+        seed,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let wr = match &wh {
+        Some(m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| {
+            NonParamDml::fit(
+                ys,
+                ds,
+                xr,
+                wr,
+                y_reg.as_ref(),
+                t_reg.as_ref(),
+                final_reg.as_ref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyNonParamDml { inner })
+}
+
+/// Fitted Causal Forest DML model (`so_causal::CausalForestDml`).
+#[pyclass(frozen, name = "CausalForestDml", module = "statoxide.causal")]
+struct PyCausalForestDml {
+    inner: CausalForestDml,
+}
+
+#[pymethods]
+impl PyCausalForestDml {
+    /// Predict heterogeneous CATE for every row of `x_new`.
+    fn effect<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let eff = py.detach(|| self.inner.effect(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, eff))
+    }
+
+    /// Predict heterogeneous CATE with honest BLB standard errors and `(1 - alpha)` CIs.
+    #[pyo3(signature = (x_new, alpha = 0.05))]
+    fn effect_inference<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py
+            .detach(|| self.inner.effect_interval(xr, alpha))
+            .map_err(so_err_to_py)?;
+        grf_prediction_to_dict(py, pred)
+    }
+
+    #[getter]
+    fn ate(&self) -> f64 {
+        self.inner.ate()
+    }
+
+    #[getter]
+    fn variable_importances<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.variable_importances())
+    }
+
+    #[getter]
+    fn y_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.y_tilde())
+    }
+
+    #[getter]
+    fn t_tilde<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.t_tilde())
+    }
+
+    /// Return fitted `CausalForestDml` summary metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("ate", self.inner.ate())?;
+        out.set_item(
+            "variable_importances",
+            PyArray1::from_slice(py, self.inner.variable_importances()),
+        )?;
+        out.set_item("y_tilde", PyArray1::from_slice(py, self.inner.y_tilde()))?;
+        out.set_item("t_tilde", PyArray1::from_slice(py, self.inner.t_tilde()))?;
+        Ok(out)
+    }
+}
+
+/// Fit a Causal Forest DML model (`CausalForestDml`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    w = None,
+    ml_y = None,
+    ml_t = None,
+    n_trees = 100,
+    n_folds = 5,
+    discrete_treatment = false,
+    seed = 42,
+    sample_fraction = 0.5,
+    honesty = true,
+    honesty_fraction = 0.5,
+    min_node_size = 5,
+    max_depth = 12,
+    mtry = None,
+    alpha_imbalance = 0.05,
+    num_groups = 50,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches CausalForestDmlConfig and GrfConfig hyperparameter surface"
+)]
+fn fit_causal_forest_dml(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    w: Option<&Bound<'_, PyAny>>,
+    ml_y: Option<&Bound<'_, PyAny>>,
+    ml_t: Option<&Bound<'_, PyAny>>,
+    n_trees: usize,
+    n_folds: usize,
+    discrete_treatment: bool,
+    seed: u64,
+    sample_fraction: f64,
+    honesty: bool,
+    honesty_fraction: f64,
+    min_node_size: usize,
+    max_depth: usize,
+    mtry: Option<usize>,
+    alpha_imbalance: f64,
+    num_groups: usize,
+) -> PyResult<PyCausalForestDml> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let wh = match w {
+        Some(w_obj) => Some(extract_design_2d(w_obj)?),
+        None => None,
+    };
+    let y_reg = parse_regressor_opt(ml_y, "gbdt")?;
+    let t_reg = parse_treatment_model(ml_t, discrete_treatment, "gbdt", "gbdt_clf")?;
+    let cfg = CausalForestDmlConfig {
+        n_folds,
+        grf_config: GrfConfig {
+            n_trees,
+            sample_fraction,
+            honesty,
+            honesty_fraction,
+            min_node_size,
+            max_depth,
+            mtry,
+            alpha_imbalance,
+            num_groups,
+            seed,
+        },
+        seed,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let wr = match &wh {
+        Some(m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| CausalForestDml::fit(ys, ds, xr, wr, y_reg.as_ref(), t_reg.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyCausalForestDml { inner })
+}
+
+/// Fitted Doubly Robust CATE Learner (`so_causal::DrLearner`).
+#[pyclass(frozen, name = "DrLearner", module = "statoxide.causal")]
+struct PyDrLearner {
+    inner: DrLearner,
+}
+
+#[pymethods]
+impl PyDrLearner {
+    /// Predict heterogeneous CATE for every row of `x_new`.
+    fn effect<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let eff = py.detach(|| self.inner.effect(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, eff))
+    }
+
+    /// Predict pointwise CATE with SEs and `(1 - alpha)` CIs (for `final_model="linear"` or `"forest"`).
+    #[pyo3(signature = (x_new, alpha = 0.05))]
+    fn effect_inference<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py
+            .detach(|| self.inner.effect_interval(xr, alpha))
+            .map_err(so_err_to_py)?;
+        cate_prediction_to_dict(py, pred)
+    }
+
+    #[getter]
+    fn ate(&self) -> f64 {
+        self.inner.ate()
+    }
+
+    #[getter]
+    fn ate_se(&self) -> f64 {
+        self.inner.ate_se()
+    }
+
+    #[getter]
+    fn dr_scores<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.dr_scores())
+    }
+
+    #[getter]
+    fn propensity_scores<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.propensity_scores())
+    }
+
+    /// Return fitted `DrLearner` summary metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("ate", self.inner.ate())?;
+        out.set_item("ate_se", self.inner.ate_se())?;
+        out.set_item(
+            "dr_scores",
+            PyArray1::from_slice(py, self.inner.dr_scores()),
+        )?;
+        out.set_item(
+            "propensity_scores",
+            PyArray1::from_slice(py, self.inner.propensity_scores()),
+        )?;
+        Ok(out)
+    }
+}
+
+/// Fit a Kennedy (2023) Doubly Robust CATE Learner (`DrLearner`).
+///
+/// `final_model` accepts `"linear"` (enables analytical `effect_inference`), `"forest"` / `"grf"`
+/// (enables BLB `effect_inference`), or any regressor spec / dict / Python estimator (default `"ridge"`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    w = None,
+    ml_y = None,
+    ml_m = None,
+    final_model = None,
+    n_folds = 5,
+    seed = 42,
+    trim = 0.01,
+    alpha = 0.05,
+    fit_intercept = true,
+    vcov = "hc3",
+    n_trees = 100,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DrLearnerConfig and DrFinalKind specification surface"
+)]
+fn fit_dr_learner(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    w: Option<&Bound<'_, PyAny>>,
+    ml_y: Option<&Bound<'_, PyAny>>,
+    ml_m: Option<&Bound<'_, PyAny>>,
+    final_model: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    seed: u64,
+    trim: f64,
+    alpha: f64,
+    fit_intercept: bool,
+    vcov: &str,
+    n_trees: usize,
+) -> PyResult<PyDrLearner> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let wh = match w {
+        Some(w_obj) => Some(extract_design_2d(w_obj)?),
+        None => None,
+    };
+    let y_reg = parse_regressor_opt(ml_y, "ridge")?;
+    let m_clf = parse_classifier_opt(ml_m, "logit")?;
+    let cfg = DrLearnerConfig {
+        n_folds,
+        propensity_clip: trim,
+        alpha,
+        seed,
+    };
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let wr = match &wh {
+        Some(m) => Some(m.as_mat_ref()?),
+        None => None,
+    };
+
+    enum ResolvedDrFinal {
+        Linear {
+            fit_intercept: bool,
+            vcov_kind: VcovKind,
+        },
+        Forest(GrfConfig),
+        NonParam(Box<dyn RegressorFactory>),
+    }
+
+    let resolved = match final_model {
+        Some(obj) => {
+            if let Ok(s) = obj.extract::<String>() {
+                match s.to_ascii_lowercase().as_str() {
+                    "linear" | "ols" => ResolvedDrFinal::Linear {
+                        fit_intercept,
+                        vcov_kind: parse_linear_vcov(vcov, None)?,
+                    },
+                    "forest" | "grf" | "grf_forest" => ResolvedDrFinal::Forest(GrfConfig {
+                        n_trees,
+                        seed,
+                        ..GrfConfig::default()
+                    }),
+                    _ => ResolvedDrFinal::NonParam(parse_regressor_str(&s)?),
+                }
+            } else {
+                ResolvedDrFinal::NonParam(parse_regressor_spec(obj)?)
+            }
+        }
+        None => ResolvedDrFinal::NonParam(parse_regressor_str("ridge")?),
+    };
+
+    let inner = py
+        .detach(|| {
+            let final_kind = match &resolved {
+                ResolvedDrFinal::Linear {
+                    fit_intercept: fi,
+                    vcov_kind: vk,
+                } => DrFinalKind::Linear {
+                    fit_intercept: *fi,
+                    vcov_kind: *vk,
+                },
+                ResolvedDrFinal::Forest(grf_cfg) => DrFinalKind::Forest(grf_cfg.clone()),
+                ResolvedDrFinal::NonParam(reg) => DrFinalKind::NonParam(reg.as_ref()),
+            };
+            DrLearner::fit(
+                ys,
+                ds,
+                xr,
+                wr,
+                y_reg.as_ref(),
+                m_clf.as_ref(),
+                final_kind,
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyDrLearner { inner })
+}
+
+enum CateModelInner {
+    S(SLearner),
+    T(TLearner),
+    X(XLearner),
+    R(RLearner),
+}
+
+/// Fitted meta-learner CATE model (`SLearner`, `TLearner`, `XLearner`, or `RLearner`).
+#[pyclass(frozen, name = "CateModel", module = "statoxide.causal")]
+struct PyCateModel {
+    inner: CateModelInner,
+}
+
+#[pymethods]
+impl PyCateModel {
+    /// Predict heterogeneous CATE for every row of `x_new`.
+    fn effect<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let eff = py
+            .detach(|| match &self.inner {
+                CateModelInner::S(m) => m.effect(xr),
+                CateModelInner::T(m) => m.effect(xr),
+                CateModelInner::X(m) => m.effect(xr),
+                CateModelInner::R(m) => m.effect(xr),
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, eff))
+    }
+
+    #[getter]
+    fn ate(&self) -> f64 {
+        match &self.inner {
+            CateModelInner::S(m) => m.ate(),
+            CateModelInner::T(m) => m.ate(),
+            CateModelInner::X(m) => m.ate(),
+            CateModelInner::R(m) => m.ate(),
+        }
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match &self.inner {
+            CateModelInner::S(_) => "s_learner",
+            CateModelInner::T(_) => "t_learner",
+            CateModelInner::X(_) => "x_learner",
+            CateModelInner::R(_) => "r_learner",
+        }
+    }
+
+    /// Return fitted meta-learner summary metadata as a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("kind", self.kind())?;
+        out.set_item("ate", self.ate())?;
+        if let CateModelInner::R(m) = &self.inner {
+            out.set_item("y_tilde", PyArray1::from_slice(py, m.y_tilde()))?;
+            out.set_item("t_tilde", PyArray1::from_slice(py, m.t_tilde()))?;
+        }
+        Ok(out)
+    }
+}
+
+/// Fit an S-Learner meta-estimator (`SLearner`).
+#[pyfunction]
+#[pyo3(signature = (y, d, x, ml_overall = None, seed = 42))]
+fn fit_s_learner(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    ml_overall: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyCateModel> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let model = parse_regressor_opt(ml_overall, "gbdt")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let fitted = py
+        .detach(|| SLearner::fit(ys, ds, xr, model.as_ref(), seed))
+        .map_err(so_err_to_py)?;
+    Ok(PyCateModel {
+        inner: CateModelInner::S(fitted),
+    })
+}
+
+/// Fit a T-Learner meta-estimator (`TLearner`).
+#[pyfunction]
+#[pyo3(signature = (y, d, x, ml_0 = None, ml_1 = None, seed = 42))]
+fn fit_t_learner(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    ml_0: Option<&Bound<'_, PyAny>>,
+    ml_1: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyCateModel> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let m0 = parse_regressor_opt(ml_0, "ridge")?;
+    let m1 = parse_regressor_opt(ml_1.or(ml_0), "ridge")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let fitted = py
+        .detach(|| TLearner::fit(ys, ds, xr, m0.as_ref(), m1.as_ref(), seed))
+        .map_err(so_err_to_py)?;
+    Ok(PyCateModel {
+        inner: CateModelInner::T(fitted),
+    })
+}
+
+/// Fit a Künzel et al. (2019) X-Learner meta-estimator (`XLearner`).
+#[pyfunction]
+#[pyo3(signature = (y, d, x, ml_0 = None, ml_1 = None, cate_0 = None, cate_1 = None, ml_m = None, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches XLearner 5-model signature"
+)]
+fn fit_x_learner(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    ml_0: Option<&Bound<'_, PyAny>>,
+    ml_1: Option<&Bound<'_, PyAny>>,
+    cate_0: Option<&Bound<'_, PyAny>>,
+    cate_1: Option<&Bound<'_, PyAny>>,
+    ml_m: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyCateModel> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let m0 = parse_regressor_opt(ml_0, "ridge")?;
+    let m1 = parse_regressor_opt(ml_1.or(ml_0), "ridge")?;
+    let c0 = parse_regressor_opt(cate_0, "ridge")?;
+    let c1 = parse_regressor_opt(cate_1.or(cate_0), "ridge")?;
+    let prop = parse_classifier_opt(ml_m, "logit")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let fitted = py
+        .detach(|| {
+            XLearner::fit(
+                ys,
+                ds,
+                xr,
+                m0.as_ref(),
+                m1.as_ref(),
+                c0.as_ref(),
+                c1.as_ref(),
+                prop.as_ref(),
+                seed,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyCateModel {
+        inner: CateModelInner::X(fitted),
+    })
+}
+
+/// Fit a Nie & Wager (2021) R-Learner meta-estimator (`RLearner`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    d,
+    x,
+    ml_y = None,
+    ml_t = None,
+    ml_tau = None,
+    n_folds = 5,
+    discrete_treatment = false,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches RLearner 3-model cross-fitting signature"
+)]
+fn fit_r_learner(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    ml_y: Option<&Bound<'_, PyAny>>,
+    ml_t: Option<&Bound<'_, PyAny>>,
+    ml_tau: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    discrete_treatment: bool,
+    seed: u64,
+) -> PyResult<PyCateModel> {
+    let yh = Array1F64::extract(y)?;
+    let dh = Array1F64::extract(d)?;
+    let xh = extract_design_2d(x)?;
+    let y_reg = parse_regressor_opt(ml_y, "ridge")?;
+    let t_reg = parse_treatment_model(ml_t, discrete_treatment, "ridge", "logit")?;
+    let tau_reg = parse_regressor_opt(ml_tau, "ridge")?;
+    let ys = yh.as_slice()?;
+    let ds = dh.as_slice()?;
+    let xr = xh.as_mat_ref()?;
+    let fitted = py
+        .detach(|| {
+            RLearner::fit(
+                ys,
+                ds,
+                xr,
+                y_reg.as_ref(),
+                t_reg.as_ref(),
+                tau_reg.as_ref(),
+                n_folds,
+                seed,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyCateModel {
+        inner: CateModelInner::R(fitted),
+    })
+}
+
+/// Best Linear Projection (BLP) calibration and omnibus CATE heterogeneity test.
+///
+/// Accepts either:
+/// - 2 arrays: `blp_test(dr_scores, cate_hat, alpha=0.05)` (Chernozhukov et al. 2018 DR-score BLP), or
+/// - 3 arrays: `blp_test(y_tilde, t_tilde, cate_hat, alpha=0.05)` (Robinson / GRF `test_calibration` BLP).
+#[pyfunction]
+#[pyo3(signature = (y_tilde, t_tilde, cate_hat = None, alpha = 0.05))]
+fn blp_test<'py>(
+    py: Python<'py>,
+    y_tilde: &Bound<'py, PyAny>,
+    t_tilde: &Bound<'py, PyAny>,
+    cate_hat: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let a0 = Array1F64::extract(y_tilde)?;
+    let a1 = Array1F64::extract(t_tilde)?;
+    let res: BlpTestResult = match cate_hat {
+        Some(c_obj) => {
+            let a2 = Array1F64::extract(c_obj)?;
+            let s0 = a0.as_slice()?;
+            let s1 = a1.as_slice()?;
+            let s2 = a2.as_slice()?;
+            py.detach(|| so_causal::blp_test(s0, s1, s2, alpha))
+                .map_err(so_err_to_py)?
+        }
+        None => {
+            let dr_scores = a0.as_slice()?;
+            let cate = a1.as_slice()?;
+            let ones = vec![1.0_f64; dr_scores.len()];
+            py.detach(|| so_causal::blp_test(dr_scores, &ones, cate, alpha))
+                .map_err(so_err_to_py)?
+        }
+    };
+    let out = PyDict::new(py);
+    out.set_item("ate_coef", res.ate_coef)?;
+    out.set_item("ate_se", res.ate_se)?;
+    out.set_item("ate_t_stat", res.ate_t_stat)?;
+    out.set_item("ate_p_value", res.ate_p_value)?;
+    out.set_item("ate_conf_int", conf_int_to_dict(py, res.ate_conf_int)?)?;
+    out.set_item("het_coef", res.het_coef)?;
+    out.set_item("het_se", res.het_se)?;
+    out.set_item("het_t_stat", res.het_t_stat)?;
+    out.set_item("het_p_value", res.het_p_value)?;
+    out.set_item("het_conf_int", conf_int_to_dict(py, res.het_conf_int)?)?;
+    out.set_item("n_obs", res.n_obs)?;
+    Ok(out)
+}
+
+/// Sorted Group Average Treatment Effects (GATES) test across `n_groups` CATE quantiles.
+#[pyfunction]
+#[pyo3(signature = (dr_scores, cate_hat, n_groups = 5, alpha = 0.05))]
+fn gates_test<'py>(
+    py: Python<'py>,
+    dr_scores: &Bound<'py, PyAny>,
+    cate_hat: &Bound<'py, PyAny>,
+    n_groups: usize,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dh = Array1F64::extract(dr_scores)?;
+    let ch = Array1F64::extract(cate_hat)?;
+    let ds = dh.as_slice()?;
+    let cs = ch.as_slice()?;
+    let res: GatesTestResult = py
+        .detach(|| so_causal::gates_test(ds, cs, n_groups, alpha))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("group_ates", vec_f64_to_pyarray1(py, res.group_ates))?;
+    out.set_item("group_ses", vec_f64_to_pyarray1(py, res.group_ses))?;
+    out.set_item(
+        "group_conf_ints",
+        conf_ints_to_pylist(py, &res.group_conf_ints)?,
+    )?;
+    out.set_item("group_sizes", vec_usize_to_pyarray1(py, res.group_sizes)?)?;
+    out.set_item("top_minus_bottom", res.top_minus_bottom)?;
+    out.set_item("top_minus_bottom_se", res.top_minus_bottom_se)?;
+    out.set_item("top_minus_bottom_p_value", res.top_minus_bottom_p_value)?;
+    out.set_item(
+        "top_minus_bottom_conf_int",
+        conf_int_to_dict(py, res.top_minus_bottom_conf_int)?,
+    )?;
+    out.set_item("omnibus_wald_stat", res.omnibus_wald_stat)?;
+    out.set_item("omnibus_p_value", res.omnibus_p_value)?;
+    Ok(out)
+}
+
+/// Uplift curve, Qini AUC, and Yadlowsky et al. (2024) RATE / AUTOC evaluation.
+#[pyfunction]
+#[pyo3(signature = (dr_scores, cate_hat, alpha = 0.05))]
+fn uplift_qini_autoc<'py>(
+    py: Python<'py>,
+    dr_scores: &Bound<'py, PyAny>,
+    cate_hat: &Bound<'py, PyAny>,
+    alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dh = Array1F64::extract(dr_scores)?;
+    let ch = Array1F64::extract(cate_hat)?;
+    let ds = dh.as_slice()?;
+    let cs = ch.as_slice()?;
+    let res: UpliftRateResult = py
+        .detach(|| so_causal::uplift_qini_autoc(ds, cs, alpha))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("autoc", res.autoc)?;
+    out.set_item("autoc_se", res.autoc_se)?;
+    out.set_item("autoc_z_stat", res.autoc_z_stat)?;
+    out.set_item("autoc_p_value", res.autoc_p_value)?;
+    out.set_item("autoc_conf_int", conf_int_to_dict(py, res.autoc_conf_int)?)?;
+    out.set_item("qini_auc", res.qini_auc)?;
+    out.set_item("uplift_auc", res.uplift_auc)?;
+    out.set_item("fractions", vec_f64_to_pyarray1(py, res.fractions))?;
+    out.set_item("uplift_curve", vec_f64_to_pyarray1(py, res.uplift_curve))?;
+    out.set_item("qini_curve", vec_f64_to_pyarray1(py, res.qini_curve))?;
+    out.set_item("toc_curve", vec_f64_to_pyarray1(py, res.toc_curve))?;
+    Ok(out)
+}
+
+/// Fitted globally optimal Doubly-Robust Policy Tree (`so_causal::PolicyTree`).
+#[pyclass(frozen, name = "PolicyTree", module = "statoxide.causal")]
+struct PyPolicyTree {
+    inner: PolicyTree,
+}
+
+#[pymethods]
+impl PyPolicyTree {
+    /// Predict optimal binary treatment actions (`0` or `1`) for every row of `x_new`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let actions = py
+            .detach(|| self.inner.predict_action(xr))
+            .map_err(so_err_to_py)?;
+        let as_i64: Vec<i64> = actions.into_iter().map(i64::from).collect();
+        Ok(vec_i64_to_pyarray1(py, as_i64))
+    }
+
+    /// Evaluate the learned policy on `(x, rewards)` returning DR policy value, SE, CI, and baseline gains.
+    #[pyo3(signature = (x, rewards, alpha = 0.05))]
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        rewards: &Bound<'py, PyAny>,
+        alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d(x)?;
+        let dr_scores = extract_policy_rewards(rewards)?;
+        let xr = xh.as_mat_ref()?;
+        let eval = py
+            .detach(|| self.inner.evaluate_policy(xr, &dr_scores, alpha))
+            .map_err(so_err_to_py)?;
+        policy_eval_to_dict(py, eval)
+    }
+
+    #[getter]
+    fn in_sample_value(&self) -> f64 {
+        self.inner.in_sample_value()
+    }
+
+    #[getter]
+    fn always_treat_value(&self) -> f64 {
+        self.inner.always_treat_value()
+    }
+
+    #[getter]
+    fn depth(&self) -> usize {
+        self.inner.depth()
+    }
+
+    #[getter]
+    fn max_depth(&self) -> usize {
+        self.inner.max_depth()
+    }
+
+    #[getter]
+    fn min_leaf_size(&self) -> usize {
+        self.inner.min_leaf_size()
+    }
+
+    /// Serialize fitted policy tree rules and summary values into a Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("depth", self.inner.depth())?;
+        out.set_item("max_depth", self.inner.max_depth())?;
+        out.set_item("min_leaf_size", self.inner.min_leaf_size())?;
+        out.set_item("in_sample_value", self.inner.in_sample_value())?;
+        out.set_item("always_treat_value", self.inner.always_treat_value())?;
+        out.set_item("tree", policy_node_to_dict(py, self.inner.root())?)?;
+        Ok(out)
+    }
+}
+
+/// Fit a globally optimal shallow Doubly-Robust Policy Tree (Athey & Wager 2021).
+///
+/// `rewards` may be a 1D DR-score vector `(n,)` (`Gamma_i = reward(1) - reward(0)`) or
+/// a 2D binary reward matrix `(n, 2)` (`[reward_0, reward_1]`).
+#[pyfunction]
+#[pyo3(signature = (x, rewards, depth = 2, min_leaf_size = 5, max_thresholds = None))]
+fn fit_policy_tree(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    rewards: &Bound<'_, PyAny>,
+    depth: usize,
+    min_leaf_size: usize,
+    max_thresholds: Option<usize>,
+) -> PyResult<PyPolicyTree> {
+    let xh = extract_design_2d(x)?;
+    let dr_scores = extract_policy_rewards(rewards)?;
+    let xr = xh.as_mat_ref()?;
+    let inner = py
+        .detach(|| match max_thresholds {
+            Some(mt) => {
+                PolicyTree::fit_with_max_thresholds(xr, &dr_scores, depth, min_leaf_size, mt)
+            }
+            None => PolicyTree::fit(xr, &dr_scores, depth, min_leaf_size),
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyPolicyTree { inner })
+}
+
+// ============================================================================
+// Submodule registration
+// ============================================================================
+
+/// Register the `causal` submodule on `parent`.
+pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let sub = PyModule::new(py, "causal")?;
+
+    // Classes
+    sub.add_class::<PyCausalGraph>()?;
+    sub.add_class::<PyLinearDml>()?;
+    sub.add_class::<PySparseLinearDml>()?;
+    sub.add_class::<PyNonParamDml>()?;
+    sub.add_class::<PyCausalForestDml>()?;
+    sub.add_class::<PyDrLearner>()?;
+    sub.add_class::<PyCateModel>()?;
+    sub.add_class::<PyPolicyTree>()?;
+
+    // Refutation & sensitivity
+    sub.add_function(wrap_pyfunction!(e_value, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cinelli_hazlett_sensitivity, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(benchmark_confounder, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(placebo_treatment_refuter, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(random_common_cause_refuter, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(data_subset_refuter, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bootstrap_refuter, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(dummy_outcome_refuter, &sub)?)?;
+
+    // Classical observational causal
+    sub.add_function(wrap_pyfunction!(covariate_balance_smd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(crump_overlap_mask, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_matching, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_ipw, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_aipw, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_tmle, &sub)?)?;
+
+    // DoubleML
+    sub.add_function(wrap_pyfunction!(fit_dml_plr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_pliv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_irm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_iivm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_did, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_did_cs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dml_ssm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(multiplier_bootstrap, &sub)?)?;
+
+    // EconML CATE, heterogeneity tests & PolicyTree
+    sub.add_function(wrap_pyfunction!(fit_linear_dml, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sparse_linear_dml, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_nonparam_dml, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_causal_forest_dml, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dr_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_s_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_t_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_x_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_r_learner, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(blp_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(gates_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(uplift_qini_autoc, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_policy_tree, &sub)?)?;
+
+    parent.add_submodule(&sub)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("statoxide._core.causal", &sub)?;
+    Ok(())
+}

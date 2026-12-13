@@ -27,6 +27,11 @@ EXPECTED_SUBMODULES = (
     "reg",
     "panel",
     "tsa",
+    "learners",
+    "causal",
+    "survival",
+    "multivar",
+    "bayes",
 )
 
 
@@ -36,7 +41,7 @@ def _registered_pyclasses(path: Path) -> set[str]:
     public_by_rust = {
         rust_type: public_name
         for public_name, rust_type in re.findall(
-            r'#\[pyclass\(name = "([^"]+)"[^\]]*\)\]\s*'
+            r'#\[pyclass\([^\]]*\bname = "([^"]+)"[^\]]*\)\]\s*'
             r"(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]+\))?\s+)?struct\s+(\w+)",
             source,
         )
@@ -493,3 +498,80 @@ def test_panel_and_tsa_submodules_smoke() -> None:
 
     sb = so.tsa.stationary_bootstrap_mean_ci(ar1, avg_block_len=5.0, n_boot=200, seed=42)
     assert sb["lower"] < sb["estimate"] < sb["upper"]
+
+
+def test_wave4_and_wave5_surface_smoke() -> None:
+    """Smoke tests for learners, causal, survival, multivar, bayes, and bayes_dsl.Model."""
+    from statoxide.bayes_dsl import Model
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Learners: HistGBDT + GRF CausalForest
+    n = 160
+    x = rng.normal(size=(n, 3))
+    w = (x[:, 0] + rng.normal(scale=0.5, size=n) > 0.0).astype(float)
+    tau_true = 1.5 + 0.5 * x[:, 0]
+    y = 2.0 * x[:, 0] - x[:, 1] + tau_true * w + rng.normal(scale=0.3, size=n)
+
+    gbdt = so.learners.fit_hist_gbdt_regressor(x, y, n_estimators=30, learning_rate=0.1, seed=42)
+    preds = gbdt.predict(x[:10])
+    assert preds.shape == (10,) and np.all(np.isfinite(preds))
+
+    cf = so.learners.fit_grf_causal_forest(x, y, w, n_trees=40, seed=42)
+    cf_pred = cf.predict(x[:5])
+    assert cf_pred["predictions"].shape == (5,)
+    assert np.all(cf_pred["std_errors"] >= 0.0)
+
+    # 2. Causal: SCM identification + DoubleML PLR (built-in Rust + Python callback!)
+    g = so.causal.CausalGraph.from_edges([("Z", "D"), ("Z", "Y"), ("D", "Y")])
+    ident = g.identify("D", "Y")
+    assert ident["identified"]
+    assert "Z" in ident["adjustment_set"]
+
+    d_cont = 0.5 * x[:, 0] + rng.normal(size=n)
+    y_plr = 2.0 * d_cont + 1.5 * x[:, 0] - 0.8 * x[:, 1] + rng.normal(scale=0.4, size=n)
+    plr = so.causal.fit_dml_plr(y_plr, d_cont, x, ml_l="ridge", ml_m="ridge", n_folds=3, seed=42)
+    assert abs(plr["coef"][0] - 2.0) < 0.25
+
+    class _TinyOls:
+        def fit(self, X: np.ndarray, target: np.ndarray) -> _TinyOls:
+            X_aug = np.column_stack([np.ones(len(target)), X])
+            self._beta = np.linalg.lstsq(X_aug, target, rcond=None)[0]
+            return self
+
+        def predict(self, X: np.ndarray) -> np.ndarray:
+            X_aug = np.column_stack([np.ones(X.shape[0]), X])
+            return X_aug @ self._beta
+
+    plr_py = so.causal.fit_dml_plr(
+        y_plr, d_cont, x, ml_l=_TinyOls, ml_m=_TinyOls, n_folds=3, seed=42
+    )
+    assert abs(plr_py["coef"][0] - 2.0) < 0.25
+
+    # 3. Survival: Kaplan-Meier + Cox PH + Harrell C-index
+    t_surv = rng.exponential(scale=np.exp(-0.5 * x[:, 0]), size=n)
+    e_surv = (rng.uniform(size=n) < 0.8).astype(float)
+    km = so.survival.kaplan_meier(t_surv, e_surv)
+    assert km["survival"][0] <= 1.0 and km["survival"][-1] >= 0.0
+    cox = so.survival.fit_cox_ph(t_surv, e_surv, x[:, :2])
+    assert cox["converged"] and cox["concordance"] > 0.55
+
+    # 4. Multivar: PCA + SEM + GEV
+    pca = so.multivar.fit_pca(x, n_components=2)
+    assert pca["components"].shape == (3, 2)
+    gev = so.multivar.fit_gev(rng.gumbel(loc=10.0, scale=2.0, size=120))
+    assert abs(gev["loc"] - 10.0) < 1.0
+
+    # 5. Bayes: Ergonomic `with Model() as m:` context manager + NUTS + ArviZ summary/PSIS-LOO
+    y_norm = rng.normal(loc=3.0, scale=1.0, size=40)
+    with Model() as m:
+        mu = m.normal("mu", 0.0, 10.0)
+        sigma = m.half_normal("sigma", 5.0)
+        m.observe_normal("y", mu, sigma, y_norm)
+        idata = m.sample_nuts(n_draws=200, n_warmup=200, n_chains=2, seed=42)
+    summ = idata.summary()
+    mu_row = next(row for row in summ if row["name"] == "mu")
+    assert abs(mu_row["mean"] - float(np.mean(y_norm))) < 0.35
+    assert mu_row["r_hat"] < 1.15
+    loo = idata.psis_loo()
+    assert np.isfinite(loo["elpd_loo"])

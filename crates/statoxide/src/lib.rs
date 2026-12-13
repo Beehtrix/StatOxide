@@ -1,10 +1,13 @@
 //! Pure-Rust umbrella facade for the StatOxide statistical computing workspace.
 //!
-//! Re-exports the Wave 1 mathematical & statistical kernel crates (`core`, `special`,
-//! `linalg`, `autodiff`, `optim`, `dist`, `formula`), Wave 2 core modeling domain
-//! crates (`stats`, `reg`), and Wave 3 econometrics & time series domain crates
-//! (`panel`, `tsa`) under feature-gated modules along with a curated [`prelude`]
-//! of high-frequency traits, models, and tests.
+//! Re-exports all 16 workspace `kernel` and `domain` crates under feature-gated
+//! modules along with a curated [`prelude`] of high-frequency traits, models,
+//! and statistical procedures:
+//!
+//! - **Kernel (`kernel`):** `core` (always enabled), `special`, `linalg`,
+//!   `autodiff`, `optim`, `dist`, `formula`
+//! - **Modeling Domains (`domain`):** `stats`, `reg`, `panel`, `tsa`,
+//!   `learners`, `causal`, `survival`, `multivar`, `bayes`
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -53,6 +56,21 @@ pub use so_panel as panel;
 
 #[cfg(feature = "tsa")]
 pub use so_tsa as tsa;
+
+#[cfg(feature = "learners")]
+pub use so_learners as learners;
+
+#[cfg(feature = "causal")]
+pub use so_causal as causal;
+
+#[cfg(feature = "survival")]
+pub use so_survival as survival;
+
+#[cfg(feature = "multivar")]
+pub use so_multivar as multivar;
+
+#[cfg(feature = "bayes")]
+pub use so_bayes as bayes;
 
 /// Curated prelude re-exporting high-frequency StatOxide kernel and domain types.
 pub mod prelude {
@@ -157,6 +175,83 @@ pub mod prelude {
         periodogram, phillips_perron_test, realized_kernel, realized_variance, select_var_order,
         simulation_smoother, spa_test, stationary_bootstrap, stl_decompose, variance_ratio_test,
         welch_psd, zivot_andrews_test,
+    };
+
+    #[cfg(feature = "learners")]
+    pub use so_learners::{
+        ClassifierFactory, DecisionTreeClassifier, DecisionTreeClassifierFactory,
+        DecisionTreeRegressor, DecisionTreeRegressorFactory, ElasticNetLearner, FittedElasticNet,
+        FittedPenalizedLogit, FittedRidge, FittedSplineGamClassifier, FittedSplineGamRegressor,
+        ForestConfig, GbdtConfig, GbdtLoss, GbdtNode, GbdtTree, GrfCausalForest, GrfConfig,
+        GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest, HistGbdtClassifier,
+        HistGbdtClassifierFactory, HistGbdtRegressor, HistGbdtRegressorFactory, LearnerSpec,
+        PenalizedLogitLearner, Predictor, ProbPredictor, RandomForestClassifier,
+        RandomForestClassifierFactory, RandomForestRegressor, RandomForestRegressorFactory,
+        RegressorFactory, RidgeLearner, SparseForestWeights, SplineBasisKind, SplineGamLearner,
+        TreeConfig, TreeCriterion, TreeNode,
+    };
+
+    #[cfg(feature = "causal")]
+    pub use so_causal::{
+        AipwConfig, AipwEstimator, BenchmarkConfounderResult, BlpTestResult, CatePrediction,
+        CausalEstimand, CausalForestDml, CausalForestDmlConfig, CausalGraph, CinelliHazlettResult,
+        ClassicalCausalResult, CovariateBalance, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm,
+        DmlPliv, DmlPlr, DmlResult, DmlSsm, DrFinalKind, DrLearner, DrLearnerConfig, EValueResult,
+        EValueScale, GatesTestResult, IdentificationMethod, IdentificationResult, IpwConfig,
+        IpwEstimator, IrmScore, LinearDml, LinearDmlConfig, MatchingConfig, MatchingEstimator,
+        MatchingMetric, MatchingResult, MultiplierBootMethod, MultiplierBootstrapResult,
+        NonParamDml, NonParamDmlConfig, OverlapMask, PlrScore, PolicyEvaluation, PolicyNode,
+        PolicyTree, ProbExpr, RLearner, RefutationResult, SLearner, SparseLinearDml,
+        SparseLinearDmlConfig, TLearner, TmleConfig, TmleEstimator, TmleResult, UpliftRateResult,
+        XLearner, benchmark_confounder_from_stats, blp_test, bootstrap_refuter,
+        cinelli_hazlett_sensitivity, covariate_balance_smd, crump_overlap_mask,
+        data_subset_refuter, dummy_outcome_refuter, e_value, gates_test, multiplier_bootstrap,
+        placebo_treatment_refuter, random_common_cause_refuter, uplift_qini_autoc,
+    };
+
+    #[cfg(feature = "survival")]
+    pub use so_survival::{
+        AalenJohansen, AalenJohansenFit, AftConfig, AftFamily, AftFit, AftModel, ConcordanceResult,
+        CoxConfig, CoxPhFit, CoxPhModel, CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult,
+        FineGrayConfig, FineGrayFit, FineGrayModel, FlemingHarrington, FlemingHarringtonFit,
+        KaplanMeier, KaplanMeierFit, KmCiMethod, LifeTableRow, LogRankTestResult, LogRankWeight,
+        MedianSurvival, NelsonAalen, NelsonAalenFit, RmstResult, RoystonParmarConfig,
+        RoystonParmarFit, RoystonParmarModel, RoystonParmarScale, StratumBaseline,
+        TieMethod as SurvTieMethod, ZphCovariateRow, ZphTransform, concordance_index,
+        concordance_index_details, cox_zph_test, integrated_brier_score, ipcw_brier_score,
+        logrank_test, time_dependent_auc, uno_c_index, weighted_logrank_test,
+    };
+
+    #[cfg(feature = "multivar")]
+    pub use so_multivar::{
+        BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
+        FactorAnalysis, FactorMethod, FactorRotation, FactorScoreMethod, GaussianCopula,
+        GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, GraphicalLassoResult,
+        HenzeZirklerResult, HotellingResult, LdaModel, ManovaResult, ManovaStat, MardiaTestResult,
+        MeanResidualLifePoint, ModificationIndex, Pca, ProbabilisticPca, QdaModel, RandomizedPca,
+        ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel,
+        SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm, ShrinkageCovResult,
+        SparsePca, StudentTCopula, TailIndexEstimate, VineCopula, VineCriterion, VineStructure,
+        box_m_test, graphical_lasso, henze_zirkler_test, hill_estimator, hotelling_t2_1samp,
+        hotelling_t2_2samp, ledoit_wolf_cov, manova, mardia_normality_test, mean_residual_life,
+        oas_cov, pickands_estimator, pseudo_observations,
+    };
+
+    #[cfg(feature = "bayes")]
+    pub use so_bayes::{
+        AdviConfig, AdviMode, AdviResult, BayesFactorResult, BayesLinearConfig,
+        BayesLogisticConfig, BayesRegressionResult, ClosureLogDensity, CompiledBayesModel,
+        HierarchicalNormalConfig, HmcConfig, InferenceData, LaplaceConfig, LaplaceResult,
+        LogDensity, LogDensityEval, MassMatrixKind, MetropolisConfig, ModelBuilder,
+        ModelComparisonResult, ModelComparisonRow, NutsConfig, Param, ParamSummary,
+        PathfinderConfig, PathfinderResult, PosteriorSummary, PredictiveSamples, PsisLooResult,
+        RvHandle, RvVecHandle, SampleStats, SavageDickeyResult, SigmaPrior, SliceConfig, SmcConfig,
+        SmcKernel, SmcResult, SmcTarget, WaicResult, WeightMethod, bayes_factor,
+        bayesian_linear_regression, bayesian_logistic_regression, bfmi_per_chain, compare_models,
+        ess_bulk, ess_tail, eti, fit_advi, fit_hierarchical_normal, fit_laplace, fit_pathfinder,
+        hdi, hierarchical_normal_model, hierarchical_normal_model_configured, mcse_mean, mcse_sd,
+        psis_loo, psis_smooth_log_weights, r_hat, sample_hmc, sample_metropolis, sample_nuts,
+        sample_slice, sample_smc, savage_dickey_bf, summarize, waic,
     };
 }
 
@@ -668,5 +763,348 @@ mod tests {
             .forecast(5, VolForecastMethod::Analytic)
             .expect("garch fc");
         assert_eq!(gfc.variance.len(), 5);
+    }
+
+    #[cfg(all(feature = "learners", feature = "linalg"))]
+    #[test]
+    fn end_to_end_learners_umbrella_gbdt_and_grf_causal_forest() {
+        use crate::prelude::*;
+
+        let mut rng = SoRng::seed(4041);
+
+        // 1. HistGbdtRegressor on a nonlinear regression surface
+        let n_tr = 240usize;
+        let n_te = 60usize;
+        let p = 3usize;
+        let x_tr = Mat::from_fn(n_tr, p, |_, _| rng.uniform(-2.0, 2.0).expect("uniform"));
+        let x_te = Mat::from_fn(n_te, p, |_, _| rng.uniform(-2.0, 2.0).expect("uniform"));
+        let signal = |x: &Mat<f64>, i: usize| 2.0 * x[(i, 0)].sin() + 1.2 * x[(i, 1)];
+        let y_tr: Vec<f64> = (0..n_tr)
+            .map(|i| signal(&x_tr, i) + 0.2 * rng.standard_normal())
+            .collect();
+        let y_te: Vec<f64> = (0..n_te).map(|i| signal(&x_te, i)).collect();
+
+        let gbdt_cfg = GbdtConfig {
+            loss: GbdtLoss::Squared,
+            n_estimators: 60,
+            learning_rate: 0.1,
+            max_depth: 4,
+            max_leaves: 15,
+            min_child_samples: 8,
+            seed: 11,
+            ..GbdtConfig::default()
+        };
+        let gbdt = HistGbdtRegressor::fit(x_tr.as_ref(), &y_tr, None, &gbdt_cfg).expect("gbdt");
+        let preds = gbdt.predict(x_te.as_ref()).expect("gbdt predict");
+        assert_eq!(preds.len(), n_te);
+        let y_mean = y_te.iter().sum::<f64>() / (n_te as f64);
+        let sst: f64 = y_te.iter().map(|&v| (v - y_mean).powi(2)).sum();
+        let sse: f64 = y_te
+            .iter()
+            .zip(preds.iter())
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum();
+        assert!(1.0 - sse / sst > 0.80);
+        let imp = gbdt.feature_importances();
+        assert!((imp.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(imp[0] + imp[1] > 0.80);
+
+        // 2. Auto-orthogonalized GrfCausalForest on a confounded heterogeneous CATE DGP
+        let n_cf = 360usize;
+        let x_cf = Mat::from_fn(n_cf, p, |_, _| rng.uniform(-1.0, 1.0).expect("uniform"));
+        let mut y_cf = Vec::with_capacity(n_cf);
+        let mut w_cf = Vec::with_capacity(n_cf);
+        for i in 0..n_cf {
+            let x0 = x_cf[(i, 0)];
+            let x1 = x_cf[(i, 1)];
+            let m0 = 1.2 * x1;
+            let e = 1.0 / (1.0 + (-(0.5 * x0 - 0.3 * x1)).exp());
+            let w = if rng.next_f64() < e { 1.0 } else { 0.0 };
+            let tau = if x0 > 0.0 { 2.5 } else { 0.5 };
+            y_cf.push(m0 + tau * (w - e) + 0.3 * rng.standard_normal());
+            w_cf.push(w);
+        }
+
+        let grf_cfg = GrfConfig {
+            n_trees: 80,
+            sample_fraction: 0.5,
+            honesty: true,
+            honesty_fraction: 0.5,
+            min_node_size: 6,
+            max_depth: 6,
+            mtry: Some(p),
+            alpha_imbalance: 0.05,
+            num_groups: 20,
+            seed: 42,
+        };
+        let cf = GrfCausalForest::fit(x_cf.as_ref(), &y_cf, &w_cf, &grf_cfg).expect("grf causal");
+        assert!(cf.y_hat().is_some() && cf.w_hat().is_some());
+        assert!((cf.global_ate() - 1.5).abs() < 0.5);
+
+        let x_q = Mat::from_fn(20, p, |i, j| match j {
+            0 => {
+                if i < 10 {
+                    -0.6
+                } else {
+                    0.6
+                }
+            }
+            1 => -0.45 + 0.1 * ((i % 10) as f64),
+            _ => 0.0,
+        });
+        let pred = cf.predict_with_se(x_q.as_ref(), 0.05).expect("grf pred");
+        assert_eq!(pred.estimates.len(), 20);
+        assert!(pred.std_errors.iter().all(|&s| s.is_finite() && s > 0.0));
+        let mean_low = pred.estimates[..10].iter().sum::<f64>() / 10.0;
+        let mean_high = pred.estimates[10..].iter().sum::<f64>() / 10.0;
+        assert!(mean_high > mean_low + 1.0);
+    }
+
+    #[cfg(all(feature = "causal", feature = "learners", feature = "linalg"))]
+    #[test]
+    fn end_to_end_causal_umbrella_scm_and_dml_plr() {
+        use crate::prelude::*;
+
+        // 1. CausalGraph backdoor adjustment, Shpitser-Pearl general ID, and non-identifiable hedge
+        let g_bd = CausalGraph::from_dot("digraph { Z -> X; Z -> Y; X -> Y; }").expect("dot");
+        assert_eq!(
+            g_bd.find_backdoor_sets("X", "Y").expect("backdoor"),
+            vec![vec!["Z"]]
+        );
+        assert!(matches!(
+            g_bd.identify_causal_effect("X", "Y").expect("id bd"),
+            IdentificationResult::Identifiable {
+                method: IdentificationMethod::Backdoor,
+                ..
+            }
+        ));
+
+        let g_napkin = CausalGraph::from_edges(
+            &[("W", "Z"), ("Z", "X"), ("X", "Y")],
+            &[("W", "X"), ("W", "Y")],
+        )
+        .expect("napkin");
+        assert!(matches!(
+            g_napkin
+                .identify_causal_effect("X", "Y")
+                .expect("id napkin"),
+            IdentificationResult::Identifiable {
+                method: IdentificationMethod::GeneralId,
+                ..
+            }
+        ));
+
+        let g_bow = CausalGraph::from_edges(&[("X", "Y")], &[("X", "Y")]).expect("bow");
+        assert!(matches!(
+            g_bow.identify_causal_effect("X", "Y").expect("id bow"),
+            IdentificationResult::NonIdentifiable { .. }
+        ));
+
+        // 2. Double/Debiased ML Partially Linear Regression (DmlPlr)
+        let mut rng = SoRng::seed(301);
+        let n = 240usize;
+        let p = 3usize;
+        let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        let mut d = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let di = 0.7 * x[(i, 0)] - 0.5 * x[(i, 1)] + rng.standard_normal();
+            let yi = 2.0 * di + 1.2 * x[(i, 0)] + 0.8 * x[(i, 2)] + 0.5 * rng.standard_normal();
+            d.push(di);
+            y.push(yi);
+        }
+
+        let ridge = RidgeLearner {
+            lambda: Some(0.05),
+            ..RidgeLearner::default()
+        };
+        let cfg = DmlConfig {
+            n_folds: 4,
+            n_rep: 2,
+            seed: 77,
+            ..DmlConfig::default()
+        };
+        let plr = DmlPlr::fit_single(
+            &y,
+            &d,
+            x.as_ref(),
+            &ridge,
+            &ridge,
+            PlrScore::PartiallingOut,
+            &cfg,
+        )
+        .expect("dml plr");
+        assert!((plr.estimate() - 2.0).abs() < 0.25);
+        assert!(plr.se().is_finite() && plr.se() > 0.0);
+        assert_eq!(plr.all_rep_coefs.len(), 2);
+        assert!(plr.conf_int[0].contains(plr.estimate()));
+        assert!(plr.p_value[0] < 1e-10);
+    }
+
+    #[cfg(all(feature = "survival", feature = "linalg"))]
+    #[test]
+    fn end_to_end_survival_umbrella_kaplan_meier_and_cox_ph() {
+        use crate::prelude::*;
+
+        // 1. Kaplan-Meier product-limit survival, median survival, and RMST
+        let durations = [2.0, 4.0, 4.0, 6.0, 7.0, 10.0, 12.0, 15.0];
+        let events = [true, true, false, true, false, true, true, false];
+        let km = KaplanMeier::fit(&durations, &events, None, 0.05).expect("km fit");
+        assert!((km.survival_at(4.0) - 0.75).abs() < 1e-12);
+        assert!((km.survival_at(10.0) - 0.4).abs() < 1e-12);
+        assert_eq!(km.median_survival().estimate, Some(10.0));
+        let rmst = km.rmst(10.0).expect("rmst");
+        assert!((rmst.rmst - 7.65).abs() < 1e-12);
+
+        // 2. Cox Proportional Hazards with Efron ties (disambiguated prelude SurvTieMethod)
+        let mut rng = SoRng::seed(202605);
+        let n = 250usize;
+        let x = Mat::from_fn(n, 2, |_, _| rng.standard_normal());
+        let mut cox_dur = Vec::with_capacity(n);
+        let mut cox_ev = Vec::with_capacity(n);
+        for i in 0..n {
+            let rate = (0.8 * x[(i, 0)] - 0.6 * x[(i, 1)]).exp();
+            let t_ev = rng.standard_exponential() / rate;
+            let t_cen = rng.standard_exponential() / 0.25;
+            if t_ev <= t_cen {
+                cox_dur.push(t_ev);
+                cox_ev.push(true);
+            } else {
+                cox_dur.push(t_cen);
+                cox_ev.push(false);
+            }
+        }
+
+        let cfg = CoxConfig::default().with_tie_method(SurvTieMethod::Efron);
+        let cox = CoxPhModel::fit(x.as_ref(), &cox_dur, &cox_ev, &cfg).expect("cox fit");
+        assert!(cox.converged);
+        assert!((cox.coefficients[0] - 0.8).abs() < 0.35);
+        assert!((cox.coefficients[1] + 0.6).abs() < 0.35);
+        assert!(cox.concordance > 0.65);
+        assert!(cox.lr_test.p_value < 1e-4);
+        assert!(!cox.summary().to_markdown().is_empty());
+    }
+
+    #[cfg(all(feature = "multivar", feature = "linalg", feature = "dist"))]
+    #[test]
+    fn end_to_end_multivar_umbrella_pca_sem_and_gev() {
+        use crate::prelude::*;
+
+        let mut rng = SoRng::seed(2027);
+
+        // 1. Exact SVD PCA with full reconstruction invariance
+        let n_pca = 120usize;
+        let p_pca = 4usize;
+        let mut x_pca = Mat::<f64>::zeros(n_pca, p_pca);
+        for i in 0..n_pca {
+            let z1 = rng.standard_normal();
+            let z2 = rng.standard_normal();
+            x_pca[(i, 0)] = 2.0 * z1 + 0.2 * rng.standard_normal();
+            x_pca[(i, 1)] = 1.8 * z1 + 0.2 * rng.standard_normal();
+            x_pca[(i, 2)] = 1.9 * z2 + 0.2 * rng.standard_normal();
+            x_pca[(i, 3)] = 1.7 * z2 + 0.2 * rng.standard_normal();
+        }
+        let pca = Pca::fit(x_pca.as_ref(), p_pca, false).expect("pca fit");
+        let ratio_sum: f64 = pca.explained_variance_ratio.iter().sum();
+        assert!((ratio_sum - 1.0).abs() < 1e-12);
+        assert!(pca.explained_variance_ratio[0] + pca.explained_variance_ratio[1] > 0.95);
+        let recon = pca.inverse_transform(pca.scores.as_ref()).expect("pca inv");
+        let mut max_err = 0.0_f64;
+        for j in 0..p_pca {
+            for i in 0..n_pca {
+                max_err = max_err.max((recon[(i, j)] - x_pca[(i, j)]).abs());
+            }
+        }
+        assert!(max_err < 1e-11);
+
+        // 2. Two-factor CFA via lavaan-style SemModel
+        let n_sem = 400usize;
+        let mut data_cfa = Mat::<f64>::zeros(n_sem, 6);
+        for i in 0..n_sem {
+            let f1 = rng.standard_normal();
+            let f2 = 0.4 * f1 + (1.0 - 0.16_f64).sqrt() * rng.standard_normal();
+            data_cfa[(i, 0)] = f1 + 0.6 * rng.standard_normal();
+            data_cfa[(i, 1)] = 0.8 * f1 + 0.6 * rng.standard_normal();
+            data_cfa[(i, 2)] = 0.9 * f1 + 0.6 * rng.standard_normal();
+            data_cfa[(i, 3)] = f2 + 0.6 * rng.standard_normal();
+            data_cfa[(i, 4)] = 0.75 * f2 + 0.6 * rng.standard_normal();
+            data_cfa[(i, 5)] = 1.1 * f2 + 0.6 * rng.standard_normal();
+        }
+        let spec = SemModelSpec::parse("f1 =~ x1 + x2 + x3\nf2 =~ x4 + x5 + x6").expect("sem spec");
+        let cols = ["x1", "x2", "x3", "x4", "x5", "x6"];
+        let sem =
+            SemModel::fit(&spec, data_cfa.as_ref(), &cols, &SemConfig::default()).expect("sem fit");
+        assert!(sem.converged);
+        assert_eq!(sem.fit_indices.df, 8);
+        assert!(sem.fit_indices.cfi > 0.95);
+        assert!(sem.fit_indices.rmsea < 0.08);
+        assert!(sem.fit_indices.srmr < 0.06);
+
+        // 3. Block Maxima GEV MLE + 50-year return level
+        let gev_dist = dist::GeneralizedExtremeValue::new(10.0, 2.0, 0.2).expect("gev dist");
+        let maxima = gev_dist.sample_vec(&mut rng, 400);
+        let gev = GevFit::fit(&maxima, EvtMethod::Mle).expect("gev mle");
+        assert!(gev.converged);
+        assert!((gev.loc - 10.0).abs() < 0.5);
+        assert!((gev.scale - 2.0).abs() < 0.5);
+        assert!((gev.shape - 0.2).abs() < 0.2);
+        let rl = gev.return_level(50.0, 0.05).expect("gev rl");
+        assert!(rl.ci_lower < rl.level && rl.level < rl.ci_upper);
+    }
+
+    #[cfg(feature = "bayes")]
+    #[test]
+    fn end_to_end_bayes_umbrella_ppl_nuts_summary_and_psis_loo() {
+        use crate::prelude::*;
+
+        // Conjugate Normal-Normal model: mu ~ N(2.0, 1.5^2), y_i ~ N(mu, 1.2^2)
+        let mu0 = 2.0_f64;
+        let tau0 = 1.5_f64;
+        let sigma = 1.2_f64;
+        let mut rng = SoRng::seed(101);
+        let n = 25usize;
+        let y: Vec<f64> = (0..n)
+            .map(|_| 4.5 + sigma * rng.standard_normal())
+            .collect();
+
+        let y_bar = y.iter().sum::<f64>() / (n as f64);
+        let prec_post = 1.0 / (tau0 * tau0) + (n as f64) / (sigma * sigma);
+        let var_post = 1.0 / prec_post;
+        let sd_post = var_post.sqrt();
+        let mean_post = var_post * (mu0 / (tau0 * tau0) + (n as f64) * y_bar / (sigma * sigma));
+
+        let mut mb = ModelBuilder::new();
+        let mu = mb.normal("mu", mu0, tau0).expect("normal prior");
+        mb.observe_normal("y", mu, sigma, &y)
+            .expect("observe normal");
+        let model = mb.compile().expect("compile model");
+
+        let idata = sample_nuts(
+            &model,
+            &NutsConfig {
+                n_chains: 4,
+                n_warmup: 200,
+                n_draws: 250,
+                seed: 2,
+                ..NutsConfig::default()
+            },
+        )
+        .expect("sample nuts");
+        assert_eq!(idata.total_divergences(), 0);
+
+        let summary = summarize(&idata, 0.94).expect("summarize");
+        let mu_row = summary.get("mu").expect("mu summary");
+        assert!(mu_row.r_hat < 1.03);
+        assert!(mu_row.ess_bulk > 150.0);
+        assert!((mu_row.mean - mean_post).abs() < 0.08);
+        assert!((mu_row.sd - sd_post).abs() < 0.06);
+        assert!(mu_row.hdi_low < mu_row.mean && mu_row.mean < mu_row.hdi_high);
+
+        let log_lik = idata.log_likelihood.as_ref().expect("pointwise log_lik");
+        let loo = psis_loo(log_lik).expect("psis_loo");
+        assert!(loo.elpd_loo.is_finite());
+        assert!((loo.looic + 2.0 * loo.elpd_loo).abs() < 1e-12);
+        assert_eq!(loo.pareto_k.len(), n);
+        assert_eq!(loo.n_bad + loo.n_very_bad, 0);
     }
 }

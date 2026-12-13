@@ -42,6 +42,10 @@ so-reg = { path = "crates/so-reg", version = "0.3.0-alpha.1" }
 so-panel = { path = "crates/so-panel", version = "0.3.0-alpha.1" }
 so-tsa = { path = "crates/so-tsa", version = "0.3.0-alpha.1" }
 so-learners = { path = "crates/so-learners", version = "0.3.0-alpha.1" }
+so-causal = { path = "crates/so-causal", version = "0.3.0-alpha.1" }
+so-survival = { path = "crates/so-survival", version = "0.3.0-alpha.1" }
+so-multivar = { path = "crates/so-multivar", version = "0.3.0-alpha.1" }
+so-bayes = { path = "crates/so-bayes", version = "0.3.0-alpha.1" }
 
 # Core / error / serialization / collections / RNG / parallelism
 thiserror = "2.0"

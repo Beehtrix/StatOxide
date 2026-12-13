@@ -345,6 +345,39 @@ pub(crate) fn extract_bool_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
             })
             .collect();
     }
+    if let Ok(floats) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        return floats
+            .as_array()
+            .iter()
+            .map(|&v| {
+                if v == 0.0 {
+                    Ok(false)
+                } else if v == 1.0 {
+                    Ok(true)
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "expected boolean or 0/1 indicator, got {v}"
+                    )))
+                }
+            })
+            .collect();
+    }
+    if let Ok(floats) = obj.extract::<Vec<f64>>() {
+        return floats
+            .into_iter()
+            .map(|v| {
+                if v == 0.0 {
+                    Ok(false)
+                } else if v == 1.0 {
+                    Ok(true)
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "expected boolean or 0/1 indicator, got {v}"
+                    )))
+                }
+            })
+            .collect();
+    }
     Err(PyTypeError::new_err(
         "expected a 1D boolean NumPy array or sequence of booleans/0-1 indicators",
     ))

@@ -1,0 +1,471 @@
+"""Type stubs for `statoxide.bayes` (backed by native Rust `so-bayes`)."""
+
+from typing import Any
+
+class Var:
+    """Lightweight handle to a differentiable graph node inside a `ModelBuilder`."""
+
+    def __add__(self, other: Var | float) -> Var: ...
+    def __radd__(self, other: Var | float) -> Var: ...
+    def __sub__(self, other: Var | float) -> Var: ...
+    def __rsub__(self, other: Var | float) -> Var: ...
+    def __mul__(self, other: Var | float) -> Var: ...
+    def __rmul__(self, other: Var | float) -> Var: ...
+    def __truediv__(self, other: Var | float) -> Var: ...
+    def __rtruediv__(self, other: Var | float) -> Var: ...
+    def __neg__(self) -> Var: ...
+    def __abs__(self) -> Var: ...
+    def exp(self) -> Var: ...
+    def ln(self) -> Var: ...
+    def ln_1p(self) -> Var: ...
+    def sqrt(self) -> Var: ...
+    def square(self) -> Var: ...
+    def abs(self) -> Var: ...
+    def tanh(self) -> Var: ...
+    def expit(self) -> Var: ...
+    def softplus(self) -> Var: ...
+    def logit(self) -> Var: ...
+    def lgamma(self) -> Var: ...
+
+class InferenceData:
+    """Posterior draws, sampler diagnostics, and optional pointwise log-likelihoods."""
+
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def unconstrained_dim(self) -> int: ...
+    @property
+    def n_chains(self) -> int: ...
+    @property
+    def n_draws(self) -> int: ...
+    @property
+    def n_warmup(self) -> int: ...
+    def posterior(self) -> dict[str, Any]: ...
+    def posterior_array(self) -> Any: ...
+    def unconstrained_array(self) -> Any: ...
+    def log_likelihood(self) -> Any | None: ...
+    def sample_stats(self) -> dict[str, Any]: ...
+    def summary(self, hdi_prob: float = 0.94) -> list[dict[str, Any]]: ...
+    def psis_loo(self) -> dict[str, Any]: ...
+    def waic(self) -> dict[str, Any]: ...
+    def bfmi(self) -> Any: ...
+
+class CompiledModel:
+    """Immutable, thread-safe compiled Bayesian model for MCMC, VI, SMC, and PPC."""
+
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def unconstrained_names(self) -> list[str]: ...
+    @property
+    def obs_names(self) -> list[str]: ...
+    @property
+    def unconstrained_dim(self) -> int: ...
+    @property
+    def n_obs(self) -> int: ...
+    def eval_logp_and_grad(self, z: Any) -> tuple[float, Any]: ...
+    def eval_logp(self, z: Any) -> float: ...
+    def constrain_draw(self, z: Any) -> Any: ...
+    def sample_nuts(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        target_accept: float = 0.8,
+        max_treedepth: int = 10,
+        mass_matrix: str = "diagonal",
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        max_delta_h: float = 1000.0,
+        init_step_size: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+    ) -> InferenceData: ...
+    def sample_hmc(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        n_leapfrog: int = 15,
+        target_accept: float = 0.65,
+        mass_matrix: str = "diagonal",
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        max_delta_h: float = 1000.0,
+        init_step_size: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+    ) -> InferenceData: ...
+    def sample_slice(
+        self,
+        n_draws: int = 500,
+        n_warmup: int = 250,
+        n_chains: int = 4,
+        initial_width: float = 1.0,
+        max_stepping_out: int = 25,
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+    ) -> InferenceData: ...
+    def sample_metropolis(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        initial_scale: float = 0.5,
+        target_accept: float = 0.234,
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+    ) -> InferenceData: ...
+    def sample_smc(
+        self,
+        n_particles: int = 1000,
+        n_chains: int = 2,
+        ess_threshold: float = 0.5,
+        kernel: str = "mh",
+        n_steps: int = 5,
+        seed: int = 42,
+        hmc_leapfrog: int = 5,
+        hmc_step_size: float = 0.25,
+        max_stages: int = 200,
+        compute_log_lik: bool = True,
+    ) -> dict[str, Any]: ...
+    def fit_advi(
+        self,
+        mode: str = "mean_field",
+        n_iter: int = 2000,
+        n_mc_samples: int = 4,
+        lr: float = 0.05,
+        n_draws: int = 1000,
+        seed: int = 42,
+        tol: float = 1e-4,
+        max_grad_norm: float = 100.0,
+        init: Any | None = None,
+        compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def fit_pathfinder(
+        self,
+        n_paths: int = 4,
+        n_draws: int = 1000,
+        max_iter: int = 200,
+        seed: int = 42,
+        history_size: int = 6,
+        elbo_draws: int = 12,
+        draws_per_path: int = 400,
+        grad_tol: float = 1e-7,
+        init_radius: float = 2.0,
+        init: Any | None = None,
+        compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def fit_laplace(
+        self,
+        n_draws: int = 1000,
+        max_iter: int = 500,
+        seed: int = 42,
+        grad_tol: float = 1e-9,
+        min_eig: float = 1e-6,
+        init: Any | None = None,
+        compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def sample_prior_predictive(
+        self,
+        n_draws: int = 500,
+        seed: int = 42,
+    ) -> dict[str, Any]: ...
+    def sample_posterior_predictive(
+        self,
+        idata: InferenceData,
+        seed: int = 42,
+    ) -> dict[str, Any]: ...
+
+class ModelBuilder:
+    """Native Rust probabilistic programming graph builder."""
+
+    def __init__(self) -> None: ...
+    # Scalar priors
+    def normal(
+        self,
+        name: str,
+        mu: Var | float | None = None,
+        sigma: Var | float | None = None,
+    ) -> Var: ...
+    def half_normal(self, name: str, sigma: Var | float | None = None) -> Var: ...
+    def student_t(
+        self,
+        name: str,
+        df: Var | float,
+        loc: Var | float | None = None,
+        scale: Var | float | None = None,
+    ) -> Var: ...
+    def cauchy(
+        self,
+        name: str,
+        loc: Var | float | None = None,
+        scale: Var | float | None = None,
+    ) -> Var: ...
+    def half_cauchy(self, name: str, scale: Var | float | None = None) -> Var: ...
+    def exponential(self, name: str, rate: Var | float | None = None) -> Var: ...
+    def gamma(
+        self,
+        name: str,
+        shape: Var | float,
+        rate: Var | float | None = None,
+    ) -> Var: ...
+    def inverse_gamma(
+        self,
+        name: str,
+        shape: Var | float,
+        scale: Var | float | None = None,
+    ) -> Var: ...
+    def beta(
+        self,
+        name: str,
+        alpha: Var | float | None = None,
+        beta: Var | float | None = None,
+    ) -> Var: ...
+    def log_normal(
+        self,
+        name: str,
+        mu: Var | float | None = None,
+        sigma: Var | float | None = None,
+    ) -> Var: ...
+    def uniform(self, name: str, low: float = 0.0, high: float = 1.0) -> Var: ...
+    def laplace(
+        self,
+        name: str,
+        loc: Var | float | None = None,
+        scale: Var | float | None = None,
+    ) -> Var: ...
+    # Vector & structured priors
+    def normal_vec(
+        self,
+        name: str,
+        dim: int,
+        mu: Var | float | None = None,
+        sigma: Var | float | None = None,
+    ) -> list[Var]: ...
+    def ordered_normal(
+        self,
+        name: str,
+        dim: int,
+        mu: Var | float | None = None,
+        sigma: Var | float | None = None,
+    ) -> list[Var]: ...
+    def half_normal_vec(
+        self,
+        name: str,
+        dim: int,
+        sigma: Var | float | None = None,
+    ) -> list[Var]: ...
+    def student_t_vec(
+        self,
+        name: str,
+        dim: int,
+        df: Var | float,
+        loc: Var | float | None = None,
+        scale: Var | float | None = None,
+    ) -> list[Var]: ...
+    def exponential_vec(
+        self,
+        name: str,
+        dim: int,
+        rate: Var | float | None = None,
+    ) -> list[Var]: ...
+    def gamma_vec(
+        self,
+        name: str,
+        dim: int,
+        shape: Var | float,
+        rate: Var | float | None = None,
+    ) -> list[Var]: ...
+    def beta_vec(
+        self,
+        name: str,
+        dim: int,
+        alpha: Var | float | None = None,
+        beta: Var | float | None = None,
+    ) -> list[Var]: ...
+    def dirichlet(self, name: str, alpha: Any) -> list[Var]: ...
+    def lkj_cholesky(
+        self,
+        name: str,
+        dim: int,
+        eta: Var | float | None = None,
+    ) -> list[Var]: ...
+    # Algebra & deterministics
+    def constant(self, val: float) -> Var: ...
+    def dot(self, a: Any, b: Any) -> Var: ...
+    def linear_combination(self, weights: Any, vars: Any) -> Var: ...
+    def sum(self, vars: Any) -> Var: ...
+    def logsumexp(self, vars: Any) -> Var: ...
+    def deterministic(self, name: str, var: Var | float) -> Var: ...
+    # Observations & potentials
+    def observe_normal(
+        self,
+        name: str,
+        mu: Any,
+        sigma: Any,
+        y: Any,
+    ) -> None: ...
+    def observe_normal_known_sd(
+        self,
+        name: str,
+        mu: Any,
+        sigma: Any,
+        y: Any,
+    ) -> None: ...
+    def observe_linear_normal(
+        self,
+        name: str,
+        x: Any,
+        beta: Any,
+        sigma: Var | float,
+        y: Any,
+        intercept: Var | float | None = None,
+    ) -> None: ...
+    def observe_bernoulli(self, name: str, p: Var | float, y: Any) -> None: ...
+    def observe_binomial(
+        self,
+        name: str,
+        n_trials: int,
+        p: Var | float,
+        k: int,
+    ) -> None: ...
+    def observe_bernoulli_logit(self, name: str, logit_p: Any, y: Any) -> None: ...
+    def observe_linear_bernoulli_logit(
+        self,
+        name: str,
+        x: Any,
+        beta: Any,
+        y: Any,
+        intercept: Var | float | None = None,
+    ) -> None: ...
+    def observe_poisson_log(self, name: str, log_rate: Any, y: Any) -> None: ...
+    def observe_linear_poisson_log(
+        self,
+        name: str,
+        x: Any,
+        beta: Any,
+        y: Any,
+        intercept: Var | float | None = None,
+    ) -> None: ...
+    def observe_student_t(
+        self,
+        name: str,
+        df: Var | float,
+        loc: Any,
+        scale: Var | float,
+        y: Any,
+    ) -> None: ...
+    def observe_exponential(self, name: str, rate: Any, y: Any) -> None: ...
+    def observe_gamma(
+        self,
+        name: str,
+        shape: Var | float,
+        rate: Any,
+        y: Any,
+    ) -> None: ...
+    def observe_beta(self, name: str, alpha: Any, beta: Any, y: Any) -> None: ...
+    def observe_multinomial(self, name: str, probs: Any, counts: Any) -> None: ...
+    def add_potential(self, name: str, var: Var | float) -> None: ...
+    def compile(self) -> CompiledModel: ...
+
+# High-level Bayesian presets
+def bayesian_linear_regression(
+    x: Any,
+    y: Any,
+    fit_intercept: bool = True,
+    beta_prior_sd: float = 5.0,
+    intercept_prior_sd: float = 10.0,
+    sigma_prior: str = "half_normal",
+    sigma_prior_scale: float = 5.0,
+    n_draws: int = 500,
+    n_warmup: int = 500,
+    n_chains: int = 4,
+    target_accept: float = 0.8,
+    max_treedepth: int = 10,
+    mass_matrix: str = "diagonal",
+    hdi_prob: float = 0.94,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def bayesian_logistic_regression(
+    x: Any,
+    y: Any,
+    fit_intercept: bool = True,
+    beta_prior_sd: float = 2.5,
+    intercept_prior_sd: float = 5.0,
+    n_draws: int = 500,
+    n_warmup: int = 500,
+    n_chains: int = 4,
+    target_accept: float = 0.8,
+    max_treedepth: int = 10,
+    mass_matrix: str = "diagonal",
+    hdi_prob: float = 0.94,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def fit_hierarchical_normal(
+    y: Any,
+    sigma: Any,
+    centered: bool = False,
+    n_draws: int = 1000,
+    n_warmup: int = 1000,
+    n_chains: int = 4,
+    target_accept: float = 0.9,
+    seed: int = 42,
+    mu_prior_loc: float = 0.0,
+    mu_prior_scale: float = 5.0,
+    tau_prior_scale: float = 5.0,
+    max_treedepth: int = 10,
+    mass_matrix: str = "diagonal",
+    hdi_prob: float = 0.94,
+) -> dict[str, Any]: ...
+
+# Standalone ArviZ-grade diagnostics & model comparison
+def r_hat(chains_2d: Any) -> float: ...
+def ess_bulk(chains_2d: Any) -> float: ...
+def ess_tail(chains_2d: Any) -> float: ...
+def mcse_mean(chains_2d: Any) -> float: ...
+def mcse_sd(chains_2d: Any) -> float: ...
+def hdi(samples_1d: Any, prob: float = 0.94) -> tuple[float, float]: ...
+def eti(samples_1d: Any, prob: float = 0.94) -> tuple[float, float]: ...
+def bfmi(energies_2d: Any) -> Any: ...
+def psis_loo(log_lik_3d: Any) -> dict[str, Any]: ...
+def waic(log_lik_3d: Any) -> dict[str, Any]: ...
+def compare_models(
+    named_log_liks: Any,
+    method: str = "stacking",
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def bayes_factor(log_z_1: float, log_z_0: float) -> dict[str, Any]: ...
+def savage_dickey_bf(
+    posterior_1d: Any,
+    prior_density_at_null: float,
+    null_value: float = 0.0,
+) -> dict[str, Any]: ...
+
+__all__ = [
+    "CompiledModel",
+    "InferenceData",
+    "ModelBuilder",
+    "Var",
+    "bayes_factor",
+    "bayesian_linear_regression",
+    "bayesian_logistic_regression",
+    "bfmi",
+    "compare_models",
+    "ess_bulk",
+    "ess_tail",
+    "eti",
+    "fit_hierarchical_normal",
+    "hdi",
+    "mcse_mean",
+    "mcse_sd",
+    "psis_loo",
+    "r_hat",
+    "savage_dickey_bf",
+    "waic",
+]

@@ -6,15 +6,20 @@ import sys as _sys
 
 from ._core import (
     StatOxideError,
+    bayes,
+    causal,
     dist,
     formula,
     ingest_table_summary,
+    learners,
     linalg,
+    multivar,
     optim,
     panel,
     reg,
     special,
     stats,
+    survival,
     tsa,
     version,
 )
@@ -30,20 +35,30 @@ for _sub_name, _sub_mod in (
     ("reg", reg),
     ("panel", panel),
     ("tsa", tsa),
+    ("learners", learners),
+    ("causal", causal),
+    ("survival", survival),
+    ("multivar", multivar),
+    ("bayes", bayes),
 ):
     _sys.modules.setdefault(f"{__name__}.{_sub_name}", _sub_mod)
 
 __all__ = [
     "StatOxideError",
+    "bayes",
+    "causal",
     "dist",
     "formula",
     "ingest_table_summary",
+    "learners",
     "linalg",
+    "multivar",
     "optim",
     "panel",
     "reg",
     "special",
     "stats",
+    "survival",
     "tsa",
     "version",
 ]

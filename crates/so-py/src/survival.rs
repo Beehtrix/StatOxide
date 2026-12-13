@@ -1,0 +1,1758 @@
+//! Python bindings (`statoxide.survival`) for `so-survival`.
+//!
+//! Exposes zero-copy NumPy and Arrow PyCapsule tabular wrappers with GIL release
+//! (`py.detach`) for Kaplan–Meier, Nelson–Aalen, Fleming–Harrington, $K$-sample
+//! stratified weighted Log-Rank / Fleming–Harrington tests, Cox Proportional Hazards
+//! (array & formula), Andersen–Gill time-varying Cox, Grambsch–Therneau `cox_zph_test`,
+//! parametric AFT (right/left/interval-censored), Royston–Parmar spline models,
+//! Aalen–Johansen CIF, Fine & Gray subdistribution hazards, and survival metrics
+//! (Harrell's C-index, Uno IPCW C-index, IPCW Brier / IBS, time-dependent ROC-AUC).
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+use so_core::{ColumnView, Table};
+use so_survival::{
+    AalenJohansen, AalenJohansenFit, AftConfig, AftFamily, AftFit, AftModel, ConcordanceResult,
+    CoxConfig, CoxPhFit, CoxPhModel, CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult,
+    FineGrayConfig, FineGrayFit, FineGrayModel, FlemingHarrington, FlemingHarringtonFit,
+    KaplanMeier, KaplanMeierFit, KmCiMethod, LogRankTestResult, LogRankWeight, NelsonAalen,
+    NelsonAalenFit, RmstResult, RoystonParmarConfig, RoystonParmarFit, RoystonParmarModel,
+    RoystonParmarScale, StratumBaseline, TieMethod, ZphTransform,
+};
+
+use crate::arrow_bridge::extract_table;
+use crate::numpy_bridge::{
+    Array1F64, Array2F64, extract_bool_vec, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
+    vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+};
+use crate::{conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, so_err_to_py};
+
+// ============================================================================
+// Parsing & marshaling helpers
+// ============================================================================
+
+fn parse_km_ci_method(name: &str) -> PyResult<KmCiMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "loglog" | "log-log" | "log_log" => Ok(KmCiMethod::LogLog),
+        "linear" | "plain" => Ok(KmCiMethod::Linear),
+        "log" => Ok(KmCiMethod::Log),
+        other => Err(PyValueError::new_err(format!(
+            "invalid ci_method `{other}` (expected 'loglog', 'linear', or 'log')"
+        ))),
+    }
+}
+
+fn km_ci_method_label(method: KmCiMethod) -> &'static str {
+    match method {
+        KmCiMethod::LogLog => "loglog",
+        KmCiMethod::Linear => "linear",
+        KmCiMethod::Log => "log",
+    }
+}
+
+fn parse_logrank_weight(name: &str, rho: f64, gamma: f64) -> PyResult<LogRankWeight> {
+    match name.to_ascii_lowercase().as_str() {
+        "logrank" | "log-rank" | "log_rank" | "mantel_haenszel" | "mh" => {
+            if rho != 0.0 || gamma != 0.0 {
+                Ok(LogRankWeight::FlemingHarrington { rho, gamma })
+            } else {
+                Ok(LogRankWeight::LogRank)
+            }
+        }
+        "wilcoxon" | "wilcoxon_breslow" | "wilcoxon-breslow" | "gehan" | "breslow" => {
+            Ok(LogRankWeight::WilcoxonBreslow)
+        }
+        "tarone_ware" | "tarone-ware" | "tw" => Ok(LogRankWeight::TaroneWare),
+        "peto" | "peto_peto" | "peto-peto" => Ok(LogRankWeight::PetoPeto),
+        "fleming_harrington" | "fleming-harrington" | "fh" | "g_rho_gamma" => {
+            Ok(LogRankWeight::FlemingHarrington { rho, gamma })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid log-rank weight `{other}` (expected 'logrank', 'wilcoxon', 'tarone_ware', 'peto_peto', or 'fleming_harrington')"
+        ))),
+    }
+}
+
+fn parse_tie_method(name: &str) -> PyResult<TieMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "efron" => Ok(TieMethod::Efron),
+        "breslow" => Ok(TieMethod::Breslow),
+        "exact" => Ok(TieMethod::Exact),
+        other => Err(PyValueError::new_err(format!(
+            "invalid ties `{other}` (expected 'efron', 'breslow', or 'exact')"
+        ))),
+    }
+}
+
+fn tie_method_label(method: TieMethod) -> &'static str {
+    match method {
+        TieMethod::Efron => "efron",
+        TieMethod::Breslow => "breslow",
+        TieMethod::Exact => "exact",
+    }
+}
+
+fn parse_zph_transform(name: &str) -> PyResult<ZphTransform> {
+    match name.to_ascii_lowercase().as_str() {
+        "km" | "kaplan_meier" | "kaplan-meier" => Ok(ZphTransform::KaplanMeier),
+        "rank" => Ok(ZphTransform::Rank),
+        "identity" | "linear" => Ok(ZphTransform::Identity),
+        "log" => Ok(ZphTransform::Log),
+        other => Err(PyValueError::new_err(format!(
+            "invalid transform `{other}` (expected 'km', 'rank', 'identity', or 'log')"
+        ))),
+    }
+}
+
+fn zph_transform_label(tf: ZphTransform) -> &'static str {
+    match tf {
+        ZphTransform::KaplanMeier => "km",
+        ZphTransform::Rank => "rank",
+        ZphTransform::Identity => "identity",
+        ZphTransform::Log => "log",
+    }
+}
+
+fn parse_aft_family(name: &str, knots: Option<Vec<f64>>) -> PyResult<AftFamily> {
+    match name.to_ascii_lowercase().as_str() {
+        "weibull" => Ok(AftFamily::Weibull),
+        "exponential" | "exp" => Ok(AftFamily::Exponential),
+        "lognormal" | "log_normal" | "log-normal" => Ok(AftFamily::LogNormal),
+        "loglogistic" | "log_logistic" | "log-logistic" => Ok(AftFamily::LogLogistic),
+        "generalized_gamma" | "generalized-gamma" | "gengamma" | "gen_gamma" => {
+            Ok(AftFamily::GeneralizedGamma)
+        }
+        "piecewise_exponential" | "piecewise-exponential" | "piecewise" | "pwexp" => {
+            let k = knots.ok_or_else(|| {
+                PyValueError::new_err(
+                    "family='piecewise_exponential' requires `knots` (strictly increasing positive boundaries)",
+                )
+            })?;
+            Ok(AftFamily::PiecewiseExponential { knots: k })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid AFT family `{other}` (expected 'weibull', 'exponential', 'lognormal', 'loglogistic', 'generalized_gamma', or 'piecewise_exponential')"
+        ))),
+    }
+}
+
+fn aft_family_label(family: &AftFamily) -> &'static str {
+    match family {
+        AftFamily::Weibull => "weibull",
+        AftFamily::Exponential => "exponential",
+        AftFamily::LogNormal => "lognormal",
+        AftFamily::LogLogistic => "loglogistic",
+        AftFamily::GeneralizedGamma => "generalized_gamma",
+        AftFamily::PiecewiseExponential { .. } => "piecewise_exponential",
+    }
+}
+
+fn parse_rp_scale(name: &str) -> PyResult<RoystonParmarScale> {
+    match name.to_ascii_lowercase().as_str() {
+        "hazard" | "ph" => Ok(RoystonParmarScale::Hazard),
+        "odds" | "po" => Ok(RoystonParmarScale::Odds),
+        "normal" | "probit" => Ok(RoystonParmarScale::Normal),
+        other => Err(PyValueError::new_err(format!(
+            "invalid Royston-Parmar scale `{other}` (expected 'hazard', 'odds', or 'normal')"
+        ))),
+    }
+}
+
+fn rp_scale_label(scale: RoystonParmarScale) -> &'static str {
+    match scale {
+        RoystonParmarScale::Hazard => "hazard",
+        RoystonParmarScale::Odds => "odds",
+        RoystonParmarScale::Normal => "normal",
+    }
+}
+
+fn extract_table_id_col(table: &Table, col_name: &str) -> PyResult<Vec<usize>> {
+    let view = table.as_view();
+    let col = view.column(col_name).map_err(so_err_to_py)?;
+    match col {
+        ColumnView::I64(vals) => vals
+            .iter()
+            .map(|&v| {
+                usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "id column `{col_name}` must contain non-negative integers, got {v}"
+                    ))
+                })
+            })
+            .collect(),
+        ColumnView::Categorical { codes, .. } => codes
+            .iter()
+            .map(|&c| {
+                usize::try_from(c).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "categorical id column `{col_name}` contains missing code {c}"
+                    ))
+                })
+            })
+            .collect(),
+        ColumnView::F64(vals) => vals
+            .iter()
+            .map(|&v| {
+                if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
+                    Err(PyValueError::new_err(format!(
+                        "id column `{col_name}` must contain non-negative integer values, got {v}"
+                    )))
+                } else {
+                    Ok(v as usize)
+                }
+            })
+            .collect(),
+        ColumnView::Bool(vals) => Ok(vals.iter().map(|&b| usize::from(b)).collect()),
+    }
+}
+
+fn extract_opt_id_with_table(
+    obj: Option<&Bound<'_, PyAny>>,
+    table: Option<&Table>,
+) -> PyResult<Option<Vec<usize>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if let Some(tbl) = table
+        && let Ok(col_name) = val.extract::<String>()
+    {
+        return Ok(Some(extract_table_id_col(tbl, &col_name)?));
+    }
+    Ok(Some(extract_usize_vec(val)?))
+}
+
+fn extract_opt_weights_with_table(
+    obj: Option<&Bound<'_, PyAny>>,
+    table: Option<&Table>,
+) -> PyResult<Option<Vec<f64>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if let Some(tbl) = table
+        && let Ok(col_name) = val.extract::<String>()
+    {
+        let col = tbl.as_view().f64_column(&col_name).map_err(so_err_to_py)?;
+        return Ok(Some(col.to_vec()));
+    }
+    Ok(Some(Array1F64::extract(val)?.as_slice()?.to_vec()))
+}
+
+fn diag_se_from_mat(m: &so_linalg::Mat<f64>) -> Vec<f64> {
+    let p = m.nrows().min(m.ncols());
+    (0..p).map(|j| m[(j, j)].max(0.0).sqrt()).collect()
+}
+
+// ============================================================================
+// Result struct -> Python dict converters
+// ============================================================================
+
+fn rmst_to_dict<'py>(py: Python<'py>, r: RmstResult) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("tau", r.tau)?;
+    out.set_item("rmst", r.rmst)?;
+    out.set_item("variance", r.variance)?;
+    out.set_item("std_err", r.std_error)?;
+    out.set_item("conf_int", conf_int_to_dict(py, r.conf_int)?)?;
+    Ok(out)
+}
+
+fn stratum_baseline_to_dict<'py>(
+    py: Python<'py>,
+    b: &StratumBaseline,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("stratum_id", b.stratum_id)?;
+    out.set_item("timeline", vec_f64_to_pyarray1(py, b.timeline.clone()))?;
+    out.set_item(
+        "cumulative_hazard",
+        vec_f64_to_pyarray1(py, b.cumulative_hazard.clone()),
+    )?;
+    out.set_item(
+        "centered_cumulative_hazard",
+        vec_f64_to_pyarray1(py, b.centered_cumulative_hazard.clone()),
+    )?;
+    out.set_item(
+        "baseline_survival",
+        vec_f64_to_pyarray1(py, b.baseline_survival.clone()),
+    )?;
+    Ok(out)
+}
+
+fn baselines_to_pylist<'py>(
+    py: Python<'py>,
+    baselines: &[StratumBaseline],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for b in baselines {
+        list.append(stratum_baseline_to_dict(py, b)?)?;
+    }
+    Ok(list)
+}
+
+fn cox_ph_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: CoxPhFit,
+    pred_ph: Option<Vec<f64>>,
+    pred_lp: Option<Vec<f64>>,
+    pred_surv: Option<so_linalg::Mat<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let naive_se = diag_se_from_mat(&fit.naive_vcov);
+    let robust_se = diag_se_from_mat(&fit.robust_vcov);
+    let (base_times, base_cum_haz, base_centered_cum_haz, base_surv) =
+        if let Some(first) = fit.baseline_hazards.first() {
+            (
+                first.timeline.clone(),
+                first.cumulative_hazard.clone(),
+                first.centered_cumulative_hazard.clone(),
+                first.baseline_survival.clone(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+    let baselines_py = baselines_to_pylist(py, &fit.baseline_hazards)?;
+    let out = PyDict::new(py);
+    out.set_item("coef", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("hazard_ratios", vec_f64_to_pyarray1(py, fit.hazard_ratios))?;
+    out.set_item("se", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("naive_se", vec_f64_to_pyarray1(py, naive_se))?;
+    out.set_item("robust_se", vec_f64_to_pyarray1(py, robust_se))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("naive_vcov", mat_to_pyarray2(py, fit.naive_vcov.as_ref())?)?;
+    out.set_item(
+        "robust_vcov",
+        mat_to_pyarray2(py, fit.robust_vcov.as_ref())?,
+    )?;
+    out.set_item("z_stats", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item(
+        "hazard_ratio_conf_int",
+        conf_ints_to_pylist(py, &fit.hazard_ratio_conf_int)?,
+    )?;
+    out.set_item("log_likelihood", fit.log_partial_likelihood)?;
+    out.set_item("null_log_likelihood", fit.null_log_partial_likelihood)?;
+    out.set_item("concordance", fit.concordance)?;
+    out.set_item("lr_test", hypothesis_test_to_dict(py, fit.lr_test)?)?;
+    out.set_item("wald_test", hypothesis_test_to_dict(py, fit.wald_test)?)?;
+    out.set_item("score_test", hypothesis_test_to_dict(py, fit.score_test)?)?;
+    out.set_item("baseline_times", vec_f64_to_pyarray1(py, base_times))?;
+    out.set_item("baseline_cum_hazard", vec_f64_to_pyarray1(py, base_cum_haz))?;
+    out.set_item(
+        "baseline_centered_cum_hazard",
+        vec_f64_to_pyarray1(py, base_centered_cum_haz),
+    )?;
+    out.set_item("baseline_survival", vec_f64_to_pyarray1(py, base_surv))?;
+    out.set_item("baseline_hazards", baselines_py)?;
+    out.set_item(
+        "martingale_residuals",
+        vec_f64_to_pyarray1(py, fit.martingale_residuals),
+    )?;
+    out.set_item(
+        "deviance_residuals",
+        vec_f64_to_pyarray1(py, fit.deviance_residuals),
+    )?;
+    out.set_item(
+        "score_residuals",
+        mat_to_pyarray2(py, fit.score_residuals.as_ref())?,
+    )?;
+    out.set_item(
+        "schoenfeld_times",
+        vec_f64_to_pyarray1(py, fit.schoenfeld_times),
+    )?;
+    out.set_item(
+        "schoenfeld_residuals",
+        mat_to_pyarray2(py, fit.schoenfeld_residuals.as_ref())?,
+    )?;
+    out.set_item(
+        "scaled_schoenfeld_residuals",
+        mat_to_pyarray2(py, fit.scaled_schoenfeld_residuals.as_ref())?,
+    )?;
+    out.set_item("x_mean", vec_f64_to_pyarray1(py, fit.x_mean))?;
+    out.set_item("feature_names", fit.col_names)?;
+    out.set_item("ties", tie_method_label(fit.tie_method))?;
+    out.set_item("robust", fit.robust)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_events", fit.n_events)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("summary", summary_md)?;
+    match pred_ph {
+        Some(v) => out.set_item("predicted_partial_hazard", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("predicted_partial_hazard", py.None())?,
+    }
+    match pred_lp {
+        Some(v) => out.set_item("predicted_linear_predictor", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("predicted_linear_predictor", py.None())?,
+    }
+    match pred_surv {
+        Some(m) => out.set_item("predicted_survival", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("predicted_survival", py.None())?,
+    }
+    Ok(out)
+}
+
+fn cox_tv_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: CoxTimeVaryingFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let naive_se = diag_se_from_mat(&fit.naive_vcov);
+    let robust_se = diag_se_from_mat(&fit.robust_vcov);
+    let (base_times, base_cum_haz) = if let Some(first) = fit.baseline_hazards.first() {
+        (first.timeline.clone(), first.cumulative_hazard.clone())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let baselines_py = baselines_to_pylist(py, &fit.baseline_hazards)?;
+    let out = PyDict::new(py);
+    out.set_item("coef", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("hazard_ratios", vec_f64_to_pyarray1(py, fit.hazard_ratios))?;
+    out.set_item("se", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("naive_se", vec_f64_to_pyarray1(py, naive_se))?;
+    out.set_item("robust_se", vec_f64_to_pyarray1(py, robust_se))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("naive_vcov", mat_to_pyarray2(py, fit.naive_vcov.as_ref())?)?;
+    out.set_item(
+        "robust_vcov",
+        mat_to_pyarray2(py, fit.robust_vcov.as_ref())?,
+    )?;
+    out.set_item("z_stats", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("log_likelihood", fit.log_partial_likelihood)?;
+    out.set_item("null_log_likelihood", fit.null_log_partial_likelihood)?;
+    out.set_item("lr_test", hypothesis_test_to_dict(py, fit.lr_test)?)?;
+    out.set_item("wald_test", hypothesis_test_to_dict(py, fit.wald_test)?)?;
+    out.set_item("score_test", hypothesis_test_to_dict(py, fit.score_test)?)?;
+    out.set_item("baseline_times", vec_f64_to_pyarray1(py, base_times))?;
+    out.set_item("baseline_cum_hazard", vec_f64_to_pyarray1(py, base_cum_haz))?;
+    out.set_item("baseline_hazards", baselines_py)?;
+    out.set_item(
+        "score_residuals",
+        mat_to_pyarray2(py, fit.score_residuals.as_ref())?,
+    )?;
+    out.set_item("x_mean", vec_f64_to_pyarray1(py, fit.x_mean))?;
+    out.set_item("feature_names", fit.col_names)?;
+    out.set_item("n_intervals", fit.n_intervals)?;
+    out.set_item("n_subjects", fit.n_subjects)?;
+    out.set_item("n_events", fit.n_events)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("alpha", fit.alpha)?;
+    Ok(out)
+}
+
+fn aft_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: AftFit,
+    pred_median: Option<Vec<f64>>,
+    pred_exp: Option<Vec<Option<f64>>>,
+    pred_surv: Option<so_linalg::Mat<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let fam_label = aft_family_label(&fit.family);
+    let shape_params = PyDict::new(py);
+    shape_params.set_item("scale", fit.scale)?;
+    shape_params.set_item("log_scale", fit.log_scale)?;
+    shape_params.set_item("shape", fit.shape)?;
+    match &fit.piecewise_log_hazards {
+        Some(h) => {
+            shape_params.set_item("piecewise_log_hazards", vec_f64_to_pyarray1(py, h.clone()))?
+        }
+        None => shape_params.set_item("piecewise_log_hazards", py.None())?,
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("family", fam_label)?;
+    out.set_item("coef", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("intercept", fit.intercept)?;
+    out.set_item("scale", fit.scale)?;
+    out.set_item("log_scale", fit.log_scale)?;
+    out.set_item("shape", fit.shape)?;
+    match fit.piecewise_log_hazards {
+        Some(h) => out.set_item("piecewise_log_hazards", vec_f64_to_pyarray1(py, h))?,
+        None => out.set_item("piecewise_log_hazards", py.None())?,
+    }
+    out.set_item("shape_params", shape_params)?;
+    out.set_item("params", vec_f64_to_pyarray1(py, fit.params))?;
+    out.set_item("param_names", fit.param_names)?;
+    out.set_item("se", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("z_stats", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("log_likelihood", fit.log_likelihood)?;
+    out.set_item("aic", fit.aic)?;
+    out.set_item("bic", fit.bic)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_events", fit.n_events)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("feature_names", fit.col_names)?;
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("summary", summary_md)?;
+    match pred_median {
+        Some(v) => out.set_item("predicted_median", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("predicted_median", py.None())?,
+    }
+    match pred_exp {
+        Some(v) => out.set_item("predicted_expectation", v)?,
+        None => out.set_item("predicted_expectation", py.None())?,
+    }
+    match pred_surv {
+        Some(m) => out.set_item("predicted_survival", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("predicted_survival", py.None())?,
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Non-parametric Survival Estimators
+// ============================================================================
+
+/// Fit a Kaplan–Meier product-limit survival curve with Greenwood variance,
+/// log-log / linear / log confidence intervals, Brookmeyer–Crowley median CI,
+/// optional evaluation grid `eval_times`, and optional RMST at horizon `rmst_tau`.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    weights = None,
+    alpha = 0.05,
+    ci_method = "loglog",
+    eval_times = None,
+    rmst_tau = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full Kaplan-Meier options including CI method, eval grid, and RMST horizon"
+)]
+fn kaplan_meier<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    weights: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    ci_method: &str,
+    eval_times: Option<&Bound<'py, PyAny>>,
+    rmst_tau: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let ws = match &wh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let eh = match eval_times {
+        Some(et) => Some(Array1F64::extract(et)?),
+        None => None,
+    };
+    let es = match &eh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let ci_meth = parse_km_ci_method(ci_method)?;
+
+    let (fit, med, surv_at, rmst_res): (
+        KaplanMeierFit,
+        so_survival::MedianSurvival,
+        Option<Vec<f64>>,
+        Option<RmstResult>,
+    ) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = KaplanMeier::fit_with_ci(ts, &ev, ws, alpha, ci_meth)?;
+            let med = fit.median_survival();
+            let surv_at = es.map(|grid| grid.iter().map(|&t| fit.survival_at(t)).collect());
+            let rmst_res = match rmst_tau {
+                Some(tau) => Some(fit.rmst(tau)?),
+                None => None,
+            };
+            Ok((fit, med, surv_at, rmst_res))
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("timeline", vec_f64_to_pyarray1(py, fit.timeline))?;
+    out.set_item("survival", vec_f64_to_pyarray1(py, fit.survival))?;
+    out.set_item("variance", vec_f64_to_pyarray1(py, fit.variance))?;
+    out.set_item("std_err", vec_f64_to_pyarray1(py, fit.std_error))?;
+    out.set_item("ci_lower", vec_f64_to_pyarray1(py, fit.ci_lower))?;
+    out.set_item("ci_upper", vec_f64_to_pyarray1(py, fit.ci_upper))?;
+    out.set_item("n_at_risk", vec_f64_to_pyarray1(py, fit.n_at_risk))?;
+    out.set_item("n_events", vec_f64_to_pyarray1(py, fit.n_events))?;
+    out.set_item("n_censored", vec_f64_to_pyarray1(py, fit.n_censored))?;
+    out.set_item("median", med.estimate)?;
+    out.set_item("median_ci_lower", med.ci_lower)?;
+    out.set_item("median_ci_upper", med.ci_upper)?;
+    match surv_at {
+        Some(v) => out.set_item("survival_at", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("survival_at", py.None())?,
+    }
+    match rmst_res {
+        Some(r) => out.set_item("rmst", rmst_to_dict(py, r)?)?,
+        None => out.set_item("rmst", py.None())?,
+    }
+    out.set_item("ci_method", km_ci_method_label(fit.ci_method))?;
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("total_weight", fit.total_weight)?;
+    out.set_item("total_events", fit.total_events)?;
+    Ok(out)
+}
+
+/// Fit a Nelson–Aalen non-parametric cumulative hazard estimator with Aalen variance
+/// and log-transformed confidence intervals.
+#[pyfunction]
+#[pyo3(signature = (time, event, weights = None, alpha = 0.05, eval_times = None))]
+fn nelson_aalen<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    weights: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    eval_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let ws = match &wh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let eh = match eval_times {
+        Some(et) => Some(Array1F64::extract(et)?),
+        None => None,
+    };
+    let es = match &eh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let (fit, h_at): (NelsonAalenFit, Option<Vec<f64>>) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = NelsonAalen::fit(ts, &ev, ws, alpha)?;
+            let h_at = es.map(|grid| grid.iter().map(|&t| fit.cumulative_hazard_at(t)).collect());
+            Ok((fit, h_at))
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("timeline", vec_f64_to_pyarray1(py, fit.timeline))?;
+    out.set_item("cum_hazard", vec_f64_to_pyarray1(py, fit.cumulative_hazard))?;
+    out.set_item("variance", vec_f64_to_pyarray1(py, fit.variance))?;
+    out.set_item("std_err", vec_f64_to_pyarray1(py, fit.std_error))?;
+    out.set_item("ci_lower", vec_f64_to_pyarray1(py, fit.ci_lower))?;
+    out.set_item("ci_upper", vec_f64_to_pyarray1(py, fit.ci_upper))?;
+    out.set_item(
+        "breslow_survival",
+        vec_f64_to_pyarray1(py, fit.breslow_survival),
+    )?;
+    out.set_item("n_at_risk", vec_f64_to_pyarray1(py, fit.n_at_risk))?;
+    out.set_item("n_events", vec_f64_to_pyarray1(py, fit.n_events))?;
+    out.set_item("n_censored", vec_f64_to_pyarray1(py, fit.n_censored))?;
+    match h_at {
+        Some(v) => out.set_item("cum_hazard_at", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("cum_hazard_at", py.None())?,
+    }
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    Ok(out)
+}
+
+/// Fit the tie-adjusted Fleming–Harrington cumulative hazard and survival estimator.
+#[pyfunction]
+#[pyo3(signature = (time, event, weights = None, alpha = 0.05, eval_times = None))]
+fn fleming_harrington<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    weights: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    eval_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let ws = match &wh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let eh = match eval_times {
+        Some(et) => Some(Array1F64::extract(et)?),
+        None => None,
+    };
+    let es = match &eh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let (fit, surv_at): (FlemingHarringtonFit, Option<Vec<f64>>) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = FlemingHarrington::fit(ts, &ev, ws, alpha)?;
+            let surv_at = es.map(|grid| grid.iter().map(|&t| fit.survival_at(t)).collect());
+            Ok((fit, surv_at))
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("timeline", vec_f64_to_pyarray1(py, fit.timeline))?;
+    out.set_item("cum_hazard", vec_f64_to_pyarray1(py, fit.cumulative_hazard))?;
+    out.set_item("survival", vec_f64_to_pyarray1(py, fit.survival))?;
+    out.set_item("variance", vec_f64_to_pyarray1(py, fit.variance))?;
+    out.set_item("std_err", vec_f64_to_pyarray1(py, fit.std_error))?;
+    out.set_item("ci_lower", vec_f64_to_pyarray1(py, fit.ci_lower))?;
+    out.set_item("ci_upper", vec_f64_to_pyarray1(py, fit.ci_upper))?;
+    out.set_item("n_at_risk", vec_f64_to_pyarray1(py, fit.n_at_risk))?;
+    out.set_item("n_events", vec_f64_to_pyarray1(py, fit.n_events))?;
+    out.set_item("n_censored", vec_f64_to_pyarray1(py, fit.n_censored))?;
+    match surv_at {
+        Some(v) => out.set_item("survival_at", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("survival_at", py.None())?,
+    }
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    Ok(out)
+}
+
+// ============================================================================
+// K-Sample & Stratified Weighted Survival Tests
+// ============================================================================
+
+/// Perform a $K$-sample (optionally stratified) weighted survival comparison test
+/// (Log-Rank, Gehan–Breslow–Wilcoxon, Tarone–Ware, Peto–Peto, or Fleming–Harrington $G^{\rho,\gamma}$).
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    groups,
+    weight = "logrank",
+    rho = 0.0,
+    gamma = 0.0,
+    strata = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches K-sample stratified weighted log-rank and Fleming-Harrington G(rho, gamma) surface"
+)]
+fn logrank_test<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    weight: &str,
+    rho: f64,
+    gamma: f64,
+    strata: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let grps = extract_usize_vec(groups)?;
+    let strata_vec = match strata {
+        Some(s) => Some(extract_usize_vec(s)?),
+        None => None,
+    };
+    let w_scheme = parse_logrank_weight(weight, rho, gamma)?;
+
+    let res: LogRankTestResult = py
+        .detach(|| {
+            so_survival::weighted_logrank_test(ts, &ev, &grps, strata_vec.as_deref(), w_scheme)
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("test_name", &res.test.test_name)?;
+    out.set_item("statistic", res.test.statistic)?;
+    out.set_item("p_value", res.test.p_value)?;
+    out.set_item("df", res.test.df)?;
+    out.set_item("group_ids", vec_usize_to_pyarray1(py, res.group_ids)?)?;
+    out.set_item("observed", vec_f64_to_pyarray1(py, res.observed))?;
+    out.set_item("expected", vec_f64_to_pyarray1(py, res.expected))?;
+    out.set_item(
+        "weighted_score",
+        vec_f64_to_pyarray1(py, res.weighted_score),
+    )?;
+    out.set_item("covariance", mat_to_pyarray2(py, res.covariance.as_ref())?)?;
+    out.set_item("n_strata", res.n_strata)?;
+    out.set_item("test", hypothesis_test_to_dict(py, res.test)?)?;
+    Ok(out)
+}
+
+// ============================================================================
+// Semi-parametric Cox PH, Time-Varying Cox, and Grambsch–Therneau ZPH
+// ============================================================================
+
+/// Fit a semi-parametric Cox Proportional Hazards regression model.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    ties = "efron",
+    strata = None,
+    weights = None,
+    l1_ratio = 0.0,
+    penalizer = 0.0,
+    robust = false,
+    clusters = None,
+    alpha = 0.05,
+    feature_names = None,
+    max_iter = 100,
+    tol = 1e-9,
+    predict_x = None,
+    predict_times = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full CoxConfig + optional prediction evaluation surface"
+)]
+fn fit_cox_ph<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ties: &str,
+    strata: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    l1_ratio: f64,
+    penalizer: f64,
+    robust: bool,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    feature_names: Option<Vec<String>>,
+    max_iter: usize,
+    tol: f64,
+    predict_x: Option<&Bound<'py, PyAny>>,
+    predict_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let pxh = match predict_x {
+        Some(px) => Some(extract_design_2d(px)?),
+        None => None,
+    };
+    let pxref = match &pxh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let pth = match predict_times {
+        Some(pt) => Some(Array1F64::extract(pt)?),
+        None => None,
+    };
+    let pts = match &pth {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let cfg = CoxConfig {
+        tie_method: parse_tie_method(ties)?,
+        strata: extract_opt_id_with_table(strata, None)?,
+        weights: extract_opt_weights_with_table(weights, None)?,
+        clusters: extract_opt_id_with_table(clusters, None)?,
+        penalizer,
+        l1_ratio,
+        robust,
+        max_iter,
+        tol,
+        alpha,
+        col_names: feature_names,
+    };
+
+    let (fit, pred_ph, pred_lp, pred_surv) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = CoxPhModel::fit(xref, ts, &ev, &cfg)?;
+            let (ph, lp, surv) = if let Some(px) = pxref {
+                let ph = fit.predict_partial_hazard(px)?;
+                let lp = fit.predict_linear_predictor(px)?;
+                let surv = match pts {
+                    Some(times) => Some(fit.predict_survival_function(px, times, None)?),
+                    None => None,
+                };
+                (Some(ph), Some(lp), surv)
+            } else {
+                (None, None, None)
+            };
+            Ok((fit, ph, lp, surv))
+        })
+        .map_err(so_err_to_py)?;
+
+    cox_ph_fit_to_dict(py, fit, pred_ph, pred_lp, pred_surv)
+}
+
+/// Fit a Cox Proportional Hazards model directly from a Wilkinson–Rogers formula
+/// against a Polars, PyArrow, Pandas DataFrame (via Arrow PyCapsule) or Python dict.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    time_col,
+    event_col,
+    ties = "efron",
+    strata = None,
+    weights = None,
+    l1_ratio = 0.0,
+    penalizer = 0.0,
+    robust = false,
+    clusters = None,
+    alpha = 0.05,
+    max_iter = 100,
+    tol = 1e-9,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full formula Cox PH configuration surface"
+)]
+fn fit_cox_ph_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    time_col: &str,
+    event_col: &str,
+    ties: &str,
+    strata: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    l1_ratio: f64,
+    penalizer: f64,
+    robust: bool,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let table = extract_table(py, data)?;
+    let cfg = CoxConfig {
+        tie_method: parse_tie_method(ties)?,
+        strata: extract_opt_id_with_table(strata, Some(&table))?,
+        weights: extract_opt_weights_with_table(weights, Some(&table))?,
+        clusters: extract_opt_id_with_table(clusters, Some(&table))?,
+        penalizer,
+        l1_ratio,
+        robust,
+        max_iter,
+        tol,
+        alpha,
+        col_names: None,
+    };
+
+    let fit = py
+        .detach(|| {
+            let view = table.as_view();
+            CoxPhModel::fit_formula(formula, &view, time_col, event_col, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+
+    cox_ph_fit_to_dict(py, fit, None, None, None)
+}
+
+/// Fit an Andersen–Gill counting-process `(start, stop, event)` time-varying Cox model.
+#[pyfunction]
+#[pyo3(signature = (
+    start,
+    stop,
+    event,
+    x,
+    ties = "efron",
+    strata = None,
+    weights = None,
+    clusters = None,
+    alpha = 0.05,
+    l1_ratio = 0.0,
+    penalizer = 0.0,
+    robust = false,
+    max_iter = 100,
+    tol = 1e-9,
+    feature_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full Andersen-Gill time-varying Cox configuration surface"
+)]
+fn fit_cox_time_varying<'py>(
+    py: Python<'py>,
+    start: &Bound<'py, PyAny>,
+    stop: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    ties: &str,
+    strata: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    l1_ratio: f64,
+    penalizer: f64,
+    robust: bool,
+    max_iter: usize,
+    tol: f64,
+    feature_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sh = Array1F64::extract(start)?;
+    let ss = sh.as_slice()?;
+    let eh = Array1F64::extract(stop)?;
+    let es = eh.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let id_vec = extract_opt_id_with_table(clusters, None)?;
+
+    let cfg = CoxConfig {
+        tie_method: parse_tie_method(ties)?,
+        strata: extract_opt_id_with_table(strata, None)?,
+        weights: extract_opt_weights_with_table(weights, None)?,
+        clusters: None,
+        penalizer,
+        l1_ratio,
+        robust,
+        max_iter,
+        tol,
+        alpha,
+        col_names: feature_names,
+    };
+
+    let fit = py
+        .detach(|| CoxTimeVarying::fit(xref, ss, es, &ev, id_vec.as_deref(), &cfg))
+        .map_err(so_err_to_py)?;
+
+    cox_tv_fit_to_dict(py, fit)
+}
+
+/// Run the Grambsch–Therneau (1994) proportional hazards assumption test (`cox.zph`).
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    coef = None,
+    ties = "efron",
+    transform = "km",
+    strata = None,
+    weights = None,
+    feature_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Grambsch-Therneau cox_zph_test surface with tie/strata/transform options"
+)]
+fn cox_zph_test<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    coef: Option<&Bound<'py, PyAny>>,
+    ties: &str,
+    transform: &str,
+    strata: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    feature_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    if let Some(c_obj) = coef {
+        let ch = Array1F64::extract(c_obj)?;
+        let cs = ch.as_slice()?;
+        if cs.len() != xref.ncols() {
+            return Err(PyValueError::new_err(format!(
+                "coef length ({}) must match x columns ({})",
+                cs.len(),
+                xref.ncols()
+            )));
+        }
+    }
+    let tf = parse_zph_transform(transform)?;
+    let cfg = CoxConfig {
+        tie_method: parse_tie_method(ties)?,
+        strata: extract_opt_id_with_table(strata, None)?,
+        weights: extract_opt_weights_with_table(weights, None)?,
+        col_names: feature_names,
+        ..CoxConfig::default()
+    };
+
+    let res: CoxZphResult = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = CoxPhModel::fit(xref, ts, &ev, &cfg)?;
+            so_survival::cox_zph_test(&fit, tf)
+        })
+        .map_err(so_err_to_py)?;
+
+    let covs = PyList::empty(py);
+    for row in res.covariates {
+        let d = PyDict::new(py);
+        d.set_item("name", row.name)?;
+        d.set_item("rho", row.rho)?;
+        d.set_item("chisq", row.chisq)?;
+        d.set_item("df", row.df)?;
+        d.set_item("p_value", row.p_value)?;
+        covs.append(d)?;
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("transform", zph_transform_label(res.transform))?;
+    out.set_item("global_stat", res.global_test.statistic)?;
+    out.set_item("global_df", res.global_test.df)?;
+    out.set_item("global_p_value", res.global_test.p_value)?;
+    out.set_item("global_test", hypothesis_test_to_dict(py, res.global_test)?)?;
+    out.set_item("covariates", covs)?;
+    Ok(out)
+}
+
+// ============================================================================
+// Parametric AFT & Royston–Parmar Spline Survival Models
+// ============================================================================
+
+/// Fit a parametric Accelerated Failure Time (AFT) survival model supporting
+/// right-, left-, and interval-censored data.
+#[pyfunction]
+#[pyo3(signature = (
+    time = None,
+    event = None,
+    x = None,
+    family = "weibull",
+    lower_time = None,
+    upper_time = None,
+    alpha = 0.05,
+    feature_names = None,
+    fit_intercept = true,
+    weights = None,
+    ridge = 0.0,
+    knots = None,
+    predict_x = None,
+    predict_times = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full AftConfig + interval-censoring + prediction surface"
+)]
+fn fit_aft<'py>(
+    py: Python<'py>,
+    time: Option<&Bound<'py, PyAny>>,
+    event: Option<&Bound<'py, PyAny>>,
+    x: Option<&Bound<'py, PyAny>>,
+    family: &str,
+    lower_time: Option<&Bound<'py, PyAny>>,
+    upper_time: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    feature_names: Option<Vec<String>>,
+    fit_intercept: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    ridge: f64,
+    knots: Option<&Bound<'py, PyAny>>,
+    predict_x: Option<&Bound<'py, PyAny>>,
+    predict_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let x_obj = x.ok_or_else(|| PyValueError::new_err("fit_aft requires design matrix `x`"))?;
+    let xh = extract_design_2d(x_obj)?;
+    let xref = xh.as_mat_ref()?;
+    let knots_vec = match knots {
+        Some(k) => Some(Array1F64::extract(k)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let fam = parse_aft_family(family, knots_vec)?;
+    let cfg = AftConfig {
+        fit_intercept,
+        weights: extract_opt_weights_with_table(weights, None)?,
+        ridge,
+        alpha,
+        col_names: feature_names,
+        ..AftConfig::default()
+    };
+
+    let pxh = match predict_x {
+        Some(px) => Some(extract_design_2d(px)?),
+        None => None,
+    };
+    let pxref = match &pxh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let pth = match predict_times {
+        Some(pt) => Some(Array1F64::extract(pt)?),
+        None => None,
+    };
+    let pts = match &pth {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let (fit, pred_med, pred_exp, pred_surv) = match (lower_time, upper_time) {
+        (Some(lo_obj), Some(hi_obj)) => {
+            let loh = Array1F64::extract(lo_obj)?;
+            let hih = Array1F64::extract(hi_obj)?;
+            let los = loh.as_slice()?;
+            let his = hih.as_slice()?;
+            py.detach(|| -> so_core::SoResult<_> {
+                let fit = AftModel::fit_interval(xref, los, his, fam, &cfg)?;
+                let (med, exp, surv) = if let Some(px) = pxref {
+                    let med = fit.predict_median(px)?;
+                    let exp = fit.predict_expectation(px)?;
+                    let surv = match pts {
+                        Some(times) => Some(fit.predict_survival_function(px, times)?),
+                        None => None,
+                    };
+                    (Some(med), Some(exp), surv)
+                } else {
+                    (None, None, None)
+                };
+                Ok((fit, med, exp, surv))
+            })
+            .map_err(so_err_to_py)?
+        }
+        (None, None) => {
+            let t_obj = time.ok_or_else(|| {
+                PyValueError::new_err(
+                    "fit_aft requires (`time`, `event`) or (`lower_time`, `upper_time`)",
+                )
+            })?;
+            let e_obj = event.ok_or_else(|| {
+                PyValueError::new_err(
+                    "fit_aft requires (`time`, `event`) or (`lower_time`, `upper_time`)",
+                )
+            })?;
+            let th = Array1F64::extract(t_obj)?;
+            let ts = th.as_slice()?;
+            let ev = extract_bool_vec(e_obj)?;
+            py.detach(|| -> so_core::SoResult<_> {
+                let fit = AftModel::fit(xref, ts, &ev, fam, &cfg)?;
+                let (med, exp, surv) = if let Some(px) = pxref {
+                    let med = fit.predict_median(px)?;
+                    let exp = fit.predict_expectation(px)?;
+                    let surv = match pts {
+                        Some(times) => Some(fit.predict_survival_function(px, times)?),
+                        None => None,
+                    };
+                    (Some(med), Some(exp), surv)
+                } else {
+                    (None, None, None)
+                };
+                Ok((fit, med, exp, surv))
+            })
+            .map_err(so_err_to_py)?
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "fit_aft requires both `lower_time` and `upper_time` for interval-censored fits",
+            ));
+        }
+    };
+
+    aft_fit_to_dict(py, fit, pred_med, pred_exp, pred_surv)
+}
+
+/// Fit a Royston–Parmar (2002) flexible natural-cubic-spline parametric survival model.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    df = 3,
+    scale = "hazard",
+    alpha = 0.05,
+    feature_names = None,
+    predict_x = None,
+    predict_times = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches RoystonParmarConfig + optional prediction evaluation surface"
+)]
+fn fit_royston_parmar<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    df: usize,
+    scale: &str,
+    alpha: f64,
+    feature_names: Option<Vec<String>>,
+    predict_x: Option<&Bound<'py, PyAny>>,
+    predict_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let rp_scale = parse_rp_scale(scale)?;
+    let cfg = RoystonParmarConfig {
+        alpha,
+        col_names: feature_names,
+        ..RoystonParmarConfig::default()
+    };
+    let pxh = match predict_x {
+        Some(px) => Some(extract_design_2d(px)?),
+        None => None,
+    };
+    let pxref = match &pxh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let pth = match predict_times {
+        Some(pt) => Some(Array1F64::extract(pt)?),
+        None => None,
+    };
+    let pts = match &pth {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let (fit, pred_surv, pred_haz): (
+        RoystonParmarFit,
+        Option<so_linalg::Mat<f64>>,
+        Option<so_linalg::Mat<f64>>,
+    ) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = RoystonParmarModel::fit(xref, ts, &ev, df, rp_scale, &cfg)?;
+            let (surv, haz) = match (pxref, pts) {
+                (Some(px), Some(times)) => (
+                    Some(fit.predict_survival_function(px, times)?),
+                    Some(fit.predict_hazard_function(px, times)?),
+                ),
+                _ => (None, None),
+            };
+            Ok((fit, surv, haz))
+        })
+        .map_err(so_err_to_py)?;
+
+    let summary_md = fit.summary().to_markdown();
+    let out = PyDict::new(py);
+    out.set_item("scale", rp_scale_label(fit.scale))?;
+    out.set_item("df", fit.df)?;
+    out.set_item("gamma_intercept", fit.gamma_intercept)?;
+    out.set_item("gamma", vec_f64_to_pyarray1(py, fit.gamma))?;
+    out.set_item("coef", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("params", vec_f64_to_pyarray1(py, fit.params))?;
+    out.set_item("param_names", fit.param_names)?;
+    out.set_item("se", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("z_stats", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("log_likelihood", fit.log_likelihood)?;
+    out.set_item("aic", fit.aic)?;
+    out.set_item("bic", fit.bic)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_events", fit.n_events)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("feature_names", fit.col_names)?;
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("summary", summary_md)?;
+    match pred_surv {
+        Some(m) => out.set_item("predicted_survival", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("predicted_survival", py.None())?,
+    }
+    match pred_haz {
+        Some(m) => out.set_item("predicted_hazard", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("predicted_hazard", py.None())?,
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Competing Risks (Aalen–Johansen CIF & Fine–Gray Subdistribution Hazards)
+// ============================================================================
+
+/// Fit the non-parametric Aalen–Johansen Cumulative Incidence Function (CIF)
+/// for `event_of_interest >= 1` (`0` denotes right-censoring).
+#[pyfunction]
+#[pyo3(signature = (time, event, event_of_interest = 1, alpha = 0.05, eval_times = None))]
+fn aalen_johansen<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    event_of_interest: usize,
+    alpha: f64,
+    eval_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_usize_vec(event)?;
+    let eh = match eval_times {
+        Some(et) => Some(Array1F64::extract(et)?),
+        None => None,
+    };
+    let es = match &eh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let (fit, cif_at): (AalenJohansenFit, Option<Vec<f64>>) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = AalenJohansen::fit(ts, &ev, event_of_interest, alpha)?;
+            let cif_at = es.map(|grid| grid.iter().map(|&t| fit.cif_at(t)).collect());
+            Ok((fit, cif_at))
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("target_cause", fit.target_cause)?;
+    out.set_item("timeline", vec_f64_to_pyarray1(py, fit.timeline))?;
+    out.set_item("cif", vec_f64_to_pyarray1(py, fit.cif))?;
+    out.set_item(
+        "overall_survival",
+        vec_f64_to_pyarray1(py, fit.overall_survival),
+    )?;
+    out.set_item("variance", vec_f64_to_pyarray1(py, fit.variance))?;
+    out.set_item("std_err", vec_f64_to_pyarray1(py, fit.std_error))?;
+    out.set_item("ci_lower", vec_f64_to_pyarray1(py, fit.ci_lower))?;
+    out.set_item("ci_upper", vec_f64_to_pyarray1(py, fit.ci_upper))?;
+    out.set_item("n_at_risk", vec_f64_to_pyarray1(py, fit.n_at_risk))?;
+    out.set_item(
+        "n_target_events",
+        vec_f64_to_pyarray1(py, fit.n_target_events),
+    )?;
+    out.set_item(
+        "n_competing_events",
+        vec_f64_to_pyarray1(py, fit.n_competing_events),
+    )?;
+    out.set_item("n_censored", vec_f64_to_pyarray1(py, fit.n_censored))?;
+    match cif_at {
+        Some(v) => out.set_item("cif_at", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("cif_at", py.None())?,
+    }
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    Ok(out)
+}
+
+/// Fit a Fine & Gray (1999) proportional subdistribution hazard competing-risks model.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    event_of_interest = 1,
+    alpha = 0.05,
+    penalizer = 0.0,
+    l1_ratio = 0.0,
+    max_iter = 100,
+    tol = 1e-9,
+    feature_names = None,
+    predict_x = None,
+    predict_times = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches FineGrayConfig + optional CIF prediction surface"
+)]
+fn fit_fine_gray<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    event_of_interest: usize,
+    alpha: f64,
+    penalizer: f64,
+    l1_ratio: f64,
+    max_iter: usize,
+    tol: f64,
+    feature_names: Option<Vec<String>>,
+    predict_x: Option<&Bound<'py, PyAny>>,
+    predict_times: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_usize_vec(event)?;
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let cfg = FineGrayConfig {
+        penalizer,
+        l1_ratio,
+        max_iter,
+        tol,
+        alpha,
+        col_names: feature_names,
+    };
+    let pxh = match predict_x {
+        Some(px) => Some(extract_design_2d(px)?),
+        None => None,
+    };
+    let pxref = match &pxh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let pth = match predict_times {
+        Some(pt) => Some(Array1F64::extract(pt)?),
+        None => None,
+    };
+    let pts = match &pth {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let (fit, pred_sh, pred_cif): (FineGrayFit, Option<Vec<f64>>, Option<so_linalg::Mat<f64>>) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fit = FineGrayModel::fit(xref, ts, &ev, event_of_interest, &cfg)?;
+            let (sh, cif) = if let Some(px) = pxref {
+                let sh = fit.predict_partial_subhazard(px)?;
+                let cif = match pts {
+                    Some(times) => Some(fit.predict_cif(px, times)?),
+                    None => None,
+                };
+                (Some(sh), cif)
+            } else {
+                (None, None)
+            };
+            Ok((fit, sh, cif))
+        })
+        .map_err(so_err_to_py)?;
+
+    let summary_md = fit.summary().to_markdown();
+    let out = PyDict::new(py);
+    out.set_item("target_cause", fit.target_cause)?;
+    out.set_item("coef", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item(
+        "subdist_hazard_ratios",
+        vec_f64_to_pyarray1(py, fit.subdistribution_hazard_ratios),
+    )?;
+    out.set_item("se", vec_f64_to_pyarray1(py, fit.std_errors))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("naive_vcov", mat_to_pyarray2(py, fit.naive_vcov.as_ref())?)?;
+    out.set_item("z_stats", vec_f64_to_pyarray1(py, fit.z_values))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("shr_conf_int", conf_ints_to_pylist(py, &fit.shr_conf_int)?)?;
+    out.set_item("log_likelihood", fit.log_partial_likelihood)?;
+    out.set_item("null_log_likelihood", fit.null_log_partial_likelihood)?;
+    out.set_item("lr_test", hypothesis_test_to_dict(py, fit.lr_test)?)?;
+    out.set_item("wald_test", hypothesis_test_to_dict(py, fit.wald_test)?)?;
+    out.set_item(
+        "baseline_times",
+        vec_f64_to_pyarray1(py, fit.baseline_times),
+    )?;
+    out.set_item(
+        "baseline_subhazard",
+        vec_f64_to_pyarray1(py, fit.baseline_subhazard),
+    )?;
+    out.set_item(
+        "centered_baseline_subhazard",
+        vec_f64_to_pyarray1(py, fit.centered_baseline_subhazard),
+    )?;
+    out.set_item("x_mean", vec_f64_to_pyarray1(py, fit.x_mean))?;
+    out.set_item("feature_names", fit.col_names)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_target_events", fit.n_target_events)?;
+    out.set_item("n_competing_events", fit.n_competing_events)?;
+    out.set_item("n_censored", fit.n_censored)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("summary", summary_md)?;
+    match pred_sh {
+        Some(v) => out.set_item("predicted_partial_subhazard", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("predicted_partial_subhazard", py.None())?,
+    }
+    match pred_cif {
+        Some(m) => out.set_item("predicted_cif", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("predicted_cif", py.None())?,
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Survival Evaluation Metrics
+// ============================================================================
+
+/// Compute Harrell's concordance index ($C$-index) in $O(n \log n)$ time.
+///
+/// Follows the `lifelines` survival-score convention: higher `risk_scores`
+/// indicate longer predicted survival (e.g. predicted median survival or $-\eta_i$).
+#[pyfunction]
+#[pyo3(signature = (time, event, risk_scores))]
+fn concordance_index(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    risk_scores: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let sh = Array1F64::extract(risk_scores)?;
+    let ss = sh.as_slice()?;
+    py.detach(|| so_survival::concordance_index(ts, &ev, ss))
+        .map_err(so_err_to_py)
+}
+
+/// Compute Harrell's concordance index together with exact concordant, discordant,
+/// tied-risk, and total comparable pair counts.
+#[pyfunction]
+#[pyo3(signature = (time, event, risk_scores))]
+fn concordance_index_details<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    risk_scores: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let sh = Array1F64::extract(risk_scores)?;
+    let ss = sh.as_slice()?;
+    let res: ConcordanceResult = py
+        .detach(|| so_survival::concordance_index_details(ts, &ev, ss))
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("c_index", res.c_index)?;
+    out.set_item("concordant", res.concordant)?;
+    out.set_item("discordant", res.discordant)?;
+    out.set_item("tied_risk", res.tied_risk)?;
+    out.set_item("comparable", res.comparable)?;
+    Ok(out)
+}
+
+/// Compute Uno et al. (2011) IPCW-weighted concordance index (higher `risk_scores` = higher risk).
+#[pyfunction]
+#[pyo3(signature = (train_time, train_event, test_time, test_event, risk_scores, tau = None))]
+fn uno_c_index(
+    py: Python<'_>,
+    train_time: &Bound<'_, PyAny>,
+    train_event: &Bound<'_, PyAny>,
+    test_time: &Bound<'_, PyAny>,
+    test_event: &Bound<'_, PyAny>,
+    risk_scores: &Bound<'_, PyAny>,
+    tau: Option<f64>,
+) -> PyResult<f64> {
+    let tr_th = Array1F64::extract(train_time)?;
+    let tr_ts = tr_th.as_slice()?;
+    let tr_ev = extract_bool_vec(train_event)?;
+    let te_th = Array1F64::extract(test_time)?;
+    let te_ts = te_th.as_slice()?;
+    let te_ev = extract_bool_vec(test_event)?;
+    let sh = Array1F64::extract(risk_scores)?;
+    let ss = sh.as_slice()?;
+    py.detach(|| so_survival::uno_c_index(tr_ts, &tr_ev, te_ts, &te_ev, ss, tau))
+        .map_err(so_err_to_py)
+}
+
+/// Compute Graf et al. (1999) IPCW Brier score at evaluation time `eval_time`.
+#[pyfunction]
+#[pyo3(signature = (train_time, train_event, test_time, test_event, surv_probs, eval_time))]
+fn ipcw_brier_score(
+    py: Python<'_>,
+    train_time: &Bound<'_, PyAny>,
+    train_event: &Bound<'_, PyAny>,
+    test_time: &Bound<'_, PyAny>,
+    test_event: &Bound<'_, PyAny>,
+    surv_probs: &Bound<'_, PyAny>,
+    eval_time: f64,
+) -> PyResult<f64> {
+    let tr_th = Array1F64::extract(train_time)?;
+    let tr_ts = tr_th.as_slice()?;
+    let tr_ev = extract_bool_vec(train_event)?;
+    let te_th = Array1F64::extract(test_time)?;
+    let te_ts = te_th.as_slice()?;
+    let te_ev = extract_bool_vec(test_event)?;
+    let ph = Array1F64::extract(surv_probs)?;
+    let ps = ph.as_slice()?;
+    py.detach(|| so_survival::ipcw_brier_score(tr_ts, &tr_ev, te_ts, &te_ev, ps, eval_time))
+        .map_err(so_err_to_py)
+}
+
+/// Compute Graf et al. (1999) trapezoidal Integrated Brier Score across strictly increasing `eval_times`.
+#[pyfunction]
+#[pyo3(signature = (train_time, train_event, test_time, test_event, surv_matrix, eval_times))]
+fn integrated_brier_score(
+    py: Python<'_>,
+    train_time: &Bound<'_, PyAny>,
+    train_event: &Bound<'_, PyAny>,
+    test_time: &Bound<'_, PyAny>,
+    test_event: &Bound<'_, PyAny>,
+    surv_matrix: &Bound<'_, PyAny>,
+    eval_times: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let tr_th = Array1F64::extract(train_time)?;
+    let tr_ts = tr_th.as_slice()?;
+    let tr_ev = extract_bool_vec(train_event)?;
+    let te_th = Array1F64::extract(test_time)?;
+    let te_ts = te_th.as_slice()?;
+    let te_ev = extract_bool_vec(test_event)?;
+    let sm = Array2F64::extract(surv_matrix)?;
+    let sm_ref = sm.as_mat_ref()?;
+    let eth = Array1F64::extract(eval_times)?;
+    let ets = eth.as_slice()?;
+    py.detach(|| so_survival::integrated_brier_score(tr_ts, &tr_ev, te_ts, &te_ev, sm_ref, ets))
+        .map_err(so_err_to_py)
+}
+
+/// Compute Hung–Chiang (2010) / Uno et al. (2007) IPCW cumulative/dynamic time-dependent ROC-AUC.
+#[pyfunction]
+#[pyo3(signature = (train_time, train_event, test_time, test_event, risk_scores, eval_time))]
+fn time_dependent_auc(
+    py: Python<'_>,
+    train_time: &Bound<'_, PyAny>,
+    train_event: &Bound<'_, PyAny>,
+    test_time: &Bound<'_, PyAny>,
+    test_event: &Bound<'_, PyAny>,
+    risk_scores: &Bound<'_, PyAny>,
+    eval_time: f64,
+) -> PyResult<f64> {
+    let tr_th = Array1F64::extract(train_time)?;
+    let tr_ts = tr_th.as_slice()?;
+    let tr_ev = extract_bool_vec(train_event)?;
+    let te_th = Array1F64::extract(test_time)?;
+    let te_ts = te_th.as_slice()?;
+    let te_ev = extract_bool_vec(test_event)?;
+    let sh = Array1F64::extract(risk_scores)?;
+    let ss = sh.as_slice()?;
+    py.detach(|| so_survival::time_dependent_auc(tr_ts, &tr_ev, te_ts, &te_ev, ss, eval_time))
+        .map_err(so_err_to_py)
+}
+
+// ============================================================================
+// Submodule registration
+// ============================================================================
+
+/// Register the `survival` submodule on `parent`.
+pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let sub = PyModule::new(py, "survival")?;
+    // Non-parametric estimators & K-sample tests
+    sub.add_function(wrap_pyfunction!(kaplan_meier, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(nelson_aalen, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fleming_harrington, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(logrank_test, &sub)?)?;
+    // Cox PH, formula, time-varying, and ZPH test
+    sub.add_function(wrap_pyfunction!(fit_cox_ph, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_cox_ph_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_cox_time_varying, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cox_zph_test, &sub)?)?;
+    // Parametric AFT & Royston–Parmar splines
+    sub.add_function(wrap_pyfunction!(fit_aft, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_royston_parmar, &sub)?)?;
+    // Competing risks
+    sub.add_function(wrap_pyfunction!(aalen_johansen, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fine_gray, &sub)?)?;
+    // Evaluation metrics
+    sub.add_function(wrap_pyfunction!(concordance_index, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(concordance_index_details, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(uno_c_index, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ipcw_brier_score, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(integrated_brier_score, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(time_dependent_auc, &sub)?)?;
+
+    parent.add_submodule(&sub)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("statoxide._core.survival", &sub)?;
+    Ok(())
+}

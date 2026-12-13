@@ -16,15 +16,20 @@ crate-type = ["cdylib", "rlib"]
 numpy.workspace = true
 pyo3.workspace = true
 rayon.workspace = true
+so-bayes.workspace = true
+so-causal.workspace = true
 so-core.workspace = true
 so-dist.workspace = true
 so-formula.workspace = true
+so-learners.workspace = true
 so-linalg.workspace = true
+so-multivar.workspace = true
 so-optim.workspace = true
 so-panel.workspace = true
 so-reg.workspace = true
 so-special.workspace = true
 so-stats.workspace = true
+so-survival.workspace = true
 so-tsa.workspace = true
 
 [features]
