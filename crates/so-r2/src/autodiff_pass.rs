@@ -162,6 +162,14 @@ impl AdPassCtx<'_> {
                     self.visit_expr(col);
                     self.visit_expr(value);
                 }
+                IrStmt::AssignMatCol1To0 { col, value, .. } => {
+                    self.visit_expr(col);
+                    self.visit_expr(value);
+                }
+                IrStmt::AssignMatRow1To0 { row, value, .. } => {
+                    self.visit_expr(row);
+                    self.visit_expr(value);
+                }
                 IrStmt::If {
                     cond,
                     then_body,
@@ -207,16 +215,45 @@ impl AdPassCtx<'_> {
             | IrExprKind::UnaryMath { arg: a, .. }
             | IrExprKind::Reduce { arg: a, .. }
             | IrExprKind::ZerosVec(a)
+            | IrExprKind::CumSum(a)
+            | IrExprKind::Rev(a)
+            | IrExprKind::Order { arg: a, .. }
+            | IrExprKind::Sort { arg: a, .. }
+            | IrExprKind::Which(a)
+            | IrExprKind::Scale { mat: a, .. }
             | IrExprKind::FieldAccess { target: a, .. } => self.visit_expr(a),
+            IrExprKind::Mad {
+                arg,
+                center,
+                constant,
+            } => {
+                self.visit_expr(arg);
+                if let Some(c) = center {
+                    self.visit_expr(c);
+                }
+                self.visit_expr(constant);
+            }
             IrExprKind::Binary { lhs, rhs, .. }
             | IrExprKind::BinaryMath { lhs, rhs, .. }
             | IrExprKind::Rep {
                 value: lhs,
                 times: rhs,
             }
+            | IrExprKind::SeqRange {
+                start: lhs,
+                end: rhs,
+            }
             | IrExprKind::IndexVec1To0 {
                 target: lhs,
                 index: rhs,
+            }
+            | IrExprKind::IndexVecByIdx1To0 {
+                target: lhs,
+                indices: rhs,
+            }
+            | IrExprKind::IndexVecByMask {
+                target: lhs,
+                mask: rhs,
             }
             | IrExprKind::IndexMatCol1To0 {
                 target: lhs,
@@ -225,6 +262,23 @@ impl AdPassCtx<'_> {
             | IrExprKind::IndexMatRow1To0 {
                 target: lhs,
                 row: rhs,
+            }
+            | IrExprKind::IndexMatRows1To0 {
+                target: lhs,
+                rows: rhs,
+            }
+            | IrExprKind::IndexMatRowsByMask {
+                target: lhs,
+                mask: rhs,
+            }
+            | IrExprKind::IndexMatCols1To0 {
+                target: lhs,
+                cols: rhs,
+            }
+            | IrExprKind::Sweep {
+                mat: lhs,
+                stats: rhs,
+                ..
             } => {
                 self.visit_expr(lhs);
                 self.visit_expr(rhs);
@@ -447,12 +501,184 @@ impl AdPassCtx<'_> {
     }
 }
 
+/// Return `true` if `expr` transitively depends on any variable in `active`.
+pub(crate) fn expr_is_active(expr: &IrExpr, active: &HashSet<String>) -> bool {
+    match &expr.kind {
+        IrExprKind::Var(name) => active.contains(name),
+        IrExprKind::Neg(a)
+        | IrExprKind::Not(a)
+        | IrExprKind::CastF64(a)
+        | IrExprKind::AsVecF64(a)
+        | IrExprKind::UnaryMath { arg: a, .. }
+        | IrExprKind::Reduce { arg: a, .. }
+        | IrExprKind::CumSum(a)
+        | IrExprKind::Rev(a)
+        | IrExprKind::Order { arg: a, .. }
+        | IrExprKind::Sort { arg: a, .. }
+        | IrExprKind::Which(a)
+        | IrExprKind::Scale { mat: a, .. }
+        | IrExprKind::FieldAccess { target: a, .. } => expr_is_active(a, active),
+        IrExprKind::Mad {
+            arg,
+            center,
+            constant,
+        } => {
+            expr_is_active(arg, active)
+                || center.as_deref().is_some_and(|c| expr_is_active(c, active))
+                || expr_is_active(constant, active)
+        }
+        IrExprKind::Binary { lhs, rhs, .. }
+        | IrExprKind::BinaryMath { lhs, rhs, .. }
+        | IrExprKind::Rep {
+            value: lhs,
+            times: rhs,
+        }
+        | IrExprKind::SeqRange {
+            start: lhs,
+            end: rhs,
+        }
+        | IrExprKind::Sweep {
+            mat: lhs,
+            stats: rhs,
+            ..
+        } => expr_is_active(lhs, active) || expr_is_active(rhs, active),
+        IrExprKind::IndexVec1To0 { target, .. }
+        | IrExprKind::IndexVecByIdx1To0 { target, .. }
+        | IrExprKind::IndexVecByMask { target, .. }
+        | IrExprKind::IndexMatElem1To0 { target, .. }
+        | IrExprKind::IndexMatCol1To0 { target, .. }
+        | IrExprKind::IndexMatRow1To0 { target, .. }
+        | IrExprKind::IndexMatRows1To0 { target, .. }
+        | IrExprKind::IndexMatRowsByMask { target, .. }
+        | IrExprKind::IndexMatCols1To0 { target, .. } => expr_is_active(target, active),
+        IrExprKind::IfElse { cond, yes, no } => {
+            expr_is_active(cond, active)
+                || expr_is_active(yes, active)
+                || expr_is_active(no, active)
+        }
+        IrExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_is_active(cond, active)
+                || expr_is_active(then_expr, active)
+                || expr_is_active(else_expr, active)
+        }
+        IrExprKind::VecConcat(items) | IrExprKind::UserCall { args: items, .. } => {
+            items.iter().any(|it| expr_is_active(it, active))
+        }
+        IrExprKind::Dist { family, x, .. } => {
+            let fam = match family {
+                DistFamily::Normal { mean, sd } => {
+                    expr_is_active(mean, active) || expr_is_active(sd, active)
+                }
+                _ => false,
+            };
+            expr_is_active(x, active) || fam
+        }
+        IrExprKind::LinAlg(la) => match la {
+            LinAlgOp::MatVecMul(a, b)
+            | LinAlgOp::CrossprodMatVec(a, b)
+            | LinAlgOp::Dot(a, b)
+            | LinAlgOp::MatMul(a, b) => expr_is_active(a, active) || expr_is_active(b, active),
+            LinAlgOp::L2Norm(a) => expr_is_active(a, active),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_assigned_vars(stmts: &[IrStmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            IrStmt::Let { name, .. } | IrStmt::Assign { name, .. } => {
+                out.insert(name.clone());
+            }
+            IrStmt::AssignVecElem1To0 { target, .. }
+            | IrStmt::AssignMatElem1To0 { target, .. }
+            | IrStmt::AssignMatCol1To0 { target, .. }
+            | IrStmt::AssignMatRow1To0 { target, .. } => {
+                out.insert(target.clone());
+            }
+            IrStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_assigned_vars(then_body, out);
+                collect_assigned_vars(else_body, out);
+            }
+            IrStmt::ForRange { body, .. } | IrStmt::While { body, .. } => {
+                collect_assigned_vars(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn propagate_active_stmts(stmts: &[IrStmt], active: &mut HashSet<String>) -> bool {
+    let mut changed = false;
+    for stmt in stmts {
+        match stmt {
+            IrStmt::Let { name, value, .. } | IrStmt::Assign { name, value } => {
+                if expr_is_active(value, active) && active.insert(name.clone()) {
+                    changed = true;
+                }
+            }
+            IrStmt::AssignVecElem1To0 { target, value, .. }
+            | IrStmt::AssignMatElem1To0 { target, value, .. }
+            | IrStmt::AssignMatCol1To0 { target, value, .. }
+            | IrStmt::AssignMatRow1To0 { target, value, .. } => {
+                if expr_is_active(value, active) && active.insert(target.clone()) {
+                    changed = true;
+                }
+            }
+            IrStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if expr_is_active(cond, active) {
+                    let mut touched = HashSet::new();
+                    collect_assigned_vars(then_body, &mut touched);
+                    collect_assigned_vars(else_body, &mut touched);
+                    for v in touched {
+                        if active.insert(v) {
+                            changed = true;
+                        }
+                    }
+                }
+                if propagate_active_stmts(then_body, active) {
+                    changed = true;
+                }
+                if propagate_active_stmts(else_body, active) {
+                    changed = true;
+                }
+            }
+            IrStmt::ForRange { body, .. } | IrStmt::While { body, .. } => {
+                changed |= propagate_active_stmts(body, active);
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Compute the exact fixed-point set of all local variables in `closure` that transitively
+/// depend on the optimization parameter (including across loop back-edges and indexed mutations).
+pub(crate) fn compute_active_vars(closure: &IrClosure) -> HashSet<String> {
+    let mut active = HashSet::new();
+    active.insert(closure.param_name.clone());
+    while propagate_active_stmts(&closure.body, &mut active) {}
+    active
+}
+
 /// Audit a closure body and return expression for reverse-mode (`GraphBuilder`) and
 /// forward-mode (`Dual`) differentiability.
 fn audit_closure(closure: &IrClosure) -> DiffAudit {
     let mut audit = DiffAudit::new();
-    let mut active: HashSet<String> = HashSet::new();
-    active.insert(closure.param_name.clone());
+    let mut active = compute_active_vars(closure);
 
     audit_stmts(&closure.body, &mut active, &mut audit);
     let _ = audit_expr(&closure.return_expr, &active, &mut audit);
@@ -496,6 +722,36 @@ fn audit_stmts(stmts: &[IrStmt], active: &mut HashSet<String>, audit: &mut DiffA
                     );
                 }
                 if audit_expr(value, active, audit) {
+                    active.insert(target.clone());
+                }
+            }
+            IrStmt::AssignMatCol1To0 { target, col, value } => {
+                if audit_expr(col, active, audit) {
+                    audit.block_both(
+                        col.span,
+                        "parameter-dependent matrix column index is not differentiable",
+                    );
+                }
+                if audit_expr(value, active, audit) {
+                    audit.block_both(
+                        value.span,
+                        "active matrix column mutation inside `optim()` is not supported in scalar AD lowering",
+                    );
+                    active.insert(target.clone());
+                }
+            }
+            IrStmt::AssignMatRow1To0 { target, row, value } => {
+                if audit_expr(row, active, audit) {
+                    audit.block_both(
+                        row.span,
+                        "parameter-dependent matrix row index is not differentiable",
+                    );
+                }
+                if audit_expr(value, active, audit) {
+                    audit.block_both(
+                        value.span,
+                        "active matrix row mutation inside `optim()` is not supported in scalar AD lowering",
+                    );
                     active.insert(target.clone());
                 }
             }
@@ -658,7 +914,11 @@ fn audit_expr(expr: &IrExpr, active: &HashSet<String>, audit: &mut DiffAudit) ->
                             format!("reduction `{op:?}` requires forward-mode `Dual` AD"),
                         );
                     }
-                    ReduceOp::Min | ReduceOp::Max => {
+                    ReduceOp::Min
+                    | ReduceOp::Max
+                    | ReduceOp::Median
+                    | ReduceOp::Any
+                    | ReduceOp::All => {
                         audit.block_both(
                             expr.span,
                             format!("non-smooth reduction `{op:?}` is not differentiable"),
@@ -777,6 +1037,111 @@ fn audit_expr(expr: &IrExpr, active: &HashSet<String>, audit: &mut DiffAudit) ->
                 );
             }
             ta
+        }
+        IrExprKind::IndexVecByIdx1To0 { target, indices } => {
+            let ta = audit_expr(target, active, audit);
+            if audit_expr(indices, active, audit) {
+                audit.block_both(
+                    indices.span,
+                    "parameter-dependent index vector is not differentiable",
+                );
+            }
+            ta
+        }
+        IrExprKind::IndexVecByMask { target, mask } => {
+            let ta = audit_expr(target, active, audit);
+            if audit_expr(mask, active, audit) {
+                audit.block_both(
+                    mask.span,
+                    "parameter-dependent boolean mask indexing is not differentiable",
+                );
+            }
+            ta
+        }
+        IrExprKind::IndexMatRows1To0 { target, rows } => {
+            let ta = audit_expr(target, active, audit);
+            if audit_expr(rows, active, audit) {
+                audit.block_both(
+                    rows.span,
+                    "parameter-dependent row subsetting is not differentiable",
+                );
+            }
+            ta
+        }
+        IrExprKind::IndexMatRowsByMask { target, mask } => {
+            let ta = audit_expr(target, active, audit);
+            if audit_expr(mask, active, audit) {
+                audit.block_both(
+                    mask.span,
+                    "parameter-dependent boolean matrix subsetting is not differentiable",
+                );
+            }
+            ta
+        }
+        IrExprKind::IndexMatCols1To0 { target, cols } => {
+            let ta = audit_expr(target, active, audit);
+            if audit_expr(cols, active, audit) {
+                audit.block_both(
+                    cols.span,
+                    "parameter-dependent column subsetting is not differentiable",
+                );
+            }
+            ta
+        }
+        IrExprKind::SeqRange { start, end } => {
+            if audit_expr(start, active, audit) || audit_expr(end, active, audit) {
+                audit.block_both(
+                    expr.span,
+                    "parameter-dependent sequence bounds are not differentiable",
+                );
+            }
+            false
+        }
+        IrExprKind::CumSum(a) | IrExprKind::Rev(a) => audit_expr(a, active, audit),
+        IrExprKind::Mad {
+            arg,
+            center,
+            constant,
+        } => {
+            let act = audit_expr(arg, active, audit)
+                || center
+                    .as_deref()
+                    .is_some_and(|c| audit_expr(c, active, audit))
+                || audit_expr(constant, active, audit);
+            if act {
+                audit.block_both(expr.span, "`mad` is non-smooth and not differentiable");
+            }
+            act
+        }
+        IrExprKind::Order { arg, .. } | IrExprKind::Sort { arg, .. } | IrExprKind::Which(arg) => {
+            let act = audit_expr(arg, active, audit);
+            if act {
+                audit.block_both(
+                    expr.span,
+                    "sorting/ordering/which on active parameters is not differentiable",
+                );
+            }
+            act
+        }
+        IrExprKind::Sweep { mat, stats, .. } => {
+            let act = audit_expr(mat, active, audit) || audit_expr(stats, active, audit);
+            if act {
+                audit.block_both(
+                    expr.span,
+                    "matrix `sweep` on active parameters is not supported in scalar AD lowering",
+                );
+            }
+            act
+        }
+        IrExprKind::Scale { mat, .. } => {
+            let act = audit_expr(mat, active, audit);
+            if act {
+                audit.block_both(
+                    expr.span,
+                    "matrix `scale` on active parameters is not supported in scalar AD lowering",
+                );
+            }
+            act
         }
         IrExprKind::VecConcat(items) => items.iter().any(|it| audit_expr(it, active, audit)),
         IrExprKind::Rep { value, times } => {

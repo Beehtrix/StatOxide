@@ -255,6 +255,24 @@ pub enum IrStmt {
         /// Element value expression.
         value: IrExpr,
     },
+    /// Checked 1-based matrix column slice assignment (`X[, j] <- vec`).
+    AssignMatCol1To0 {
+        /// Matrix local variable name.
+        target: String,
+        /// 1-based column index expression.
+        col: IrExpr,
+        /// Column vector expression.
+        value: IrExpr,
+    },
+    /// Checked 1-based matrix row slice assignment (`X[i, ] <- vec`).
+    AssignMatRow1To0 {
+        /// Matrix local variable name.
+        target: String,
+        /// 1-based row index expression.
+        row: IrExpr,
+        /// Row vector expression.
+        value: IrExpr,
+    },
     /// Conditional statement.
     If {
         /// Boolean scalar condition.
@@ -268,10 +286,12 @@ pub enum IrStmt {
     ForRange {
         /// Loop variable Rust name.
         var: String,
-        /// Inclusive 1-based start expression.
+        /// Inclusive 1-based lower bound expression.
         start: IrExpr,
-        /// Inclusive 1-based end expression.
+        /// Inclusive 1-based upper bound expression.
         end: IrExpr,
+        /// Iterate in reverse (`(start..=end).rev()`) when `true`.
+        descending: bool,
         /// Loop body statements.
         body: Vec<IrStmt>,
     },
@@ -455,6 +475,12 @@ pub enum ReduceOp {
     Prod,
     /// `log(sum(exp(x)))` -> `so_special::logsumexp`.
     LogSumExp,
+    /// `median(x)`.
+    Median,
+    /// `any(x)` on boolean vector.
+    Any,
+    /// `all(x)` on boolean vector.
+    All,
 }
 
 /// Distribution evaluation kind normalized from R's `d`/`p`/`q` prefix and named flags.
@@ -809,6 +835,97 @@ pub enum IrExprKind {
         /// 1-based row index.
         row: Box<IrExpr>,
     },
+    /// Checked 1-based integer-vector gather `x[idx_vec]`.
+    IndexVecByIdx1To0 {
+        /// Target vector.
+        target: Box<IrExpr>,
+        /// 1-based `VecI64` index vector.
+        indices: Box<IrExpr>,
+    },
+    /// Boolean-mask vector filter `x[mask]`.
+    IndexVecByMask {
+        /// Target vector.
+        target: Box<IrExpr>,
+        /// Boolean mask vector.
+        mask: Box<IrExpr>,
+    },
+    /// Checked 1-based row subset `X[row_idx, ]`.
+    IndexMatRows1To0 {
+        /// Target matrix.
+        target: Box<IrExpr>,
+        /// 1-based `VecI64` row indices.
+        rows: Box<IrExpr>,
+    },
+    /// Boolean-mask row subset `X[mask, ]`.
+    IndexMatRowsByMask {
+        /// Target matrix.
+        target: Box<IrExpr>,
+        /// Boolean row mask.
+        mask: Box<IrExpr>,
+    },
+    /// Checked 1-based column subset `X[, col_idx]`.
+    IndexMatCols1To0 {
+        /// Target matrix.
+        target: Box<IrExpr>,
+        /// 1-based `VecI64` column indices.
+        cols: Box<IrExpr>,
+    },
+    /// Integer sequence `start:end` in value position (ascending or descending).
+    SeqRange {
+        /// Starting 1-based bound.
+        start: Box<IrExpr>,
+        /// Ending 1-based bound.
+        end: Box<IrExpr>,
+    },
+    /// Cumulative sum `cumsum(x)`.
+    CumSum(Box<IrExpr>),
+    /// Reversed vector `rev(x)`.
+    Rev(Box<IrExpr>),
+    /// Median absolute deviation `mad(x, center = ..., constant = ...)`.
+    Mad {
+        /// Input vector.
+        arg: Box<IrExpr>,
+        /// Optional explicit center (defaults to `median(arg)`).
+        center: Option<Box<IrExpr>>,
+        /// Consistency scaling constant (R default `1.4826`).
+        constant: Box<IrExpr>,
+    },
+    /// 1-based sorting permutation `order(x, decreasing = ...)`.
+    Order {
+        /// Input vector.
+        arg: Box<IrExpr>,
+        /// Sort descending when `true`.
+        decreasing: bool,
+    },
+    /// Sorted vector `sort(x, decreasing = ...)`.
+    Sort {
+        /// Input vector.
+        arg: Box<IrExpr>,
+        /// Sort descending when `true`.
+        decreasing: bool,
+    },
+    /// 1-based indices where boolean vector is `true` (`which(cond)`).
+    Which(Box<IrExpr>),
+    /// Matrix margin sweep `sweep(X, margin, stats, FUN)`.
+    Sweep {
+        /// Target matrix.
+        mat: Box<IrExpr>,
+        /// `1` for row-wise sweep, `2` for column-wise sweep.
+        margin: i64,
+        /// Vector of summary statistics.
+        stats: Box<IrExpr>,
+        /// Elementwise binary operator (`Add`, `Sub`, `Mul`, `Div`).
+        op: IrBinOp,
+    },
+    /// Column centering and/or standardization `scale(X, center = ..., scale = ...)`.
+    Scale {
+        /// Target matrix.
+        mat: Box<IrExpr>,
+        /// Subtract column means when `true`.
+        center: bool,
+        /// Divide by column sample SD when `true`.
+        scale: bool,
+    },
     /// Struct construction for a named R `list(...)` return.
     StructInit {
         /// Synthesized struct name.
@@ -970,8 +1087,9 @@ fn expr_uses_ident_as_vector(expr: &RExpr, name: &str) -> bool {
                 _ => None,
             };
             if let Some(
-                "sum" | "mean" | "var" | "sd" | "length" | "crossprod" | "tcrossprod" | "outer"
-                | "seq_along",
+                "sum" | "mean" | "var" | "sd" | "median" | "mad" | "length" | "crossprod"
+                | "tcrossprod" | "outer" | "seq_along" | "cumsum" | "rev" | "sort" | "order"
+                | "which" | "any" | "all",
             ) = fn_name
             {
                 for arg in args {
@@ -1568,6 +1686,24 @@ impl<'a> Lowerer<'a> {
                                     });
                                 }
                             }
+                            (IrType::MatF64, [RIndexArg::Empty(_), RIndexArg::Expr(c_e)]) => {
+                                if let Some(c_ir) = self.lower_expr(c_e, scope) {
+                                    out.push(IrStmt::AssignMatCol1To0 {
+                                        target: rust_arr,
+                                        col: c_ir,
+                                        value: val_ir,
+                                    });
+                                }
+                            }
+                            (IrType::MatF64, [RIndexArg::Expr(r_e), RIndexArg::Empty(_)]) => {
+                                if let Some(r_ir) = self.lower_expr(r_e, scope) {
+                                    out.push(IrStmt::AssignMatRow1To0 {
+                                        target: rust_arr,
+                                        row: r_ir,
+                                        value: val_ir,
+                                    });
+                                }
+                            }
                             _ => {
                                 self.emit_err(
                                     DiagnosticCode::E005,
@@ -1600,11 +1736,15 @@ impl<'a> Lowerer<'a> {
                 let Some(cond_ir) = self.lower_expr(cond, scope) else {
                     return;
                 };
+                let saved_then = scope.vars.clone();
                 let mut then_stmts = Vec::new();
                 self.lower_stmt_or_block(then_branch, scope, &mut then_stmts);
+                scope.vars = saved_then;
                 let mut else_stmts = Vec::new();
                 if let Some(eb) = else_branch {
+                    let saved_else = scope.vars.clone();
                     self.lower_stmt_or_block(eb, scope, &mut else_stmts);
+                    scope.vars = saved_else;
                 }
                 out.push(IrStmt::If {
                     cond: cond_ir,
@@ -1618,24 +1758,23 @@ impl<'a> Lowerer<'a> {
                 body,
                 span,
             } => {
-                let Some((start_ir, end_ir)) = self.lower_for_range(iter, scope, *span) else {
+                let Some((start_ir, end_ir, descending)) = self.lower_for_range(iter, scope, *span)
+                else {
                     return;
                 };
                 let rust_var = to_rust_ident(var);
-                let prev = scope
+                let saved_vars = scope.vars.clone();
+                scope
                     .vars
                     .insert(var.clone(), (rust_var.clone(), IrType::ScalarI64));
                 let mut body_stmts = Vec::new();
                 self.lower_stmt_or_block(body, scope, &mut body_stmts);
-                if let Some(old) = prev {
-                    scope.vars.insert(var.clone(), old);
-                } else {
-                    scope.vars.shift_remove(var);
-                }
+                scope.vars = saved_vars;
                 out.push(IrStmt::ForRange {
                     var: rust_var,
                     start: start_ir,
                     end: end_ir,
+                    descending,
                     body: body_stmts,
                 });
             }
@@ -1643,8 +1782,10 @@ impl<'a> Lowerer<'a> {
                 let Some(cond_ir) = self.lower_expr(cond, scope) else {
                     return;
                 };
+                let saved_vars = scope.vars.clone();
                 let mut body_stmts = Vec::new();
                 self.lower_stmt_or_block(body, scope, &mut body_stmts);
+                scope.vars = saved_vars;
                 out.push(IrStmt::While {
                     cond: cond_ir,
                     body: body_stmts,
@@ -1685,7 +1826,7 @@ impl<'a> Lowerer<'a> {
         iter: &RExpr,
         scope: &mut FnScope,
         span: Span,
-    ) -> Option<(IrExpr, IrExpr)> {
+    ) -> Option<(IrExpr, IrExpr, bool)> {
         match unwrap_group(iter) {
             RExpr::Binary {
                 op: RBinOp::Seq,
@@ -1695,9 +1836,24 @@ impl<'a> Lowerer<'a> {
             } => {
                 let start = self.lower_expr(lhs, scope)?;
                 let end = self.lower_expr(rhs, scope)?;
-                // Emit W002 when `1:n` has a dynamic upper bound (in R, `1:0` produces `c(1, 0)`!).
                 let start_is_one = matches!(start.kind, IrExprKind::Int(1))
                     || matches!(start.kind, IrExprKind::Float(v) if (v - 1.0).abs() == 0.0);
+                let end_is_one = matches!(end.kind, IrExprKind::Int(1))
+                    || matches!(end.kind, IrExprKind::Float(v) if (v - 1.0).abs() == 0.0);
+                let start_const = eval_const_f64(lhs);
+                let end_const = eval_const_f64(rhs);
+
+                // Descending constant range `5:1` or dynamic countdown `n:1`
+                if let (Some(sv), Some(ev)) = (start_const, end_const)
+                    && sv > ev
+                {
+                    return Some((end, start, true));
+                }
+                if !start_is_one && start_const.is_none() && end_is_one {
+                    return Some((end, start, true));
+                }
+
+                // Emit W002 when `1:n` has a dynamic upper bound (in R, `1:0` produces `c(1, 0)`!).
                 let end_is_dynamic = !matches!(end.kind, IrExprKind::Int(_) | IrExprKind::Float(_));
                 if start_is_one && end_is_dynamic {
                     self.emit_warn(
@@ -1707,7 +1863,7 @@ impl<'a> Lowerer<'a> {
                         Some("prefer `seq_len(n)` in R for explicit empty-safe iteration".to_owned()),
                     );
                 }
-                Some((start, end))
+                Some((start, end, false))
             }
             RExpr::Call { callee, args, .. } => {
                 let name = extract_builtin_name(callee);
@@ -1720,7 +1876,7 @@ impl<'a> Lowerer<'a> {
                             ty: IrType::ScalarI64,
                             span,
                         };
-                        Some((start, end))
+                        Some((start, end, false))
                     }
                     Some("seq_along") => {
                         let target_ast = positional_arg(args, 0)?;
@@ -1735,14 +1891,21 @@ impl<'a> Lowerer<'a> {
                             ty: IrType::ScalarI64,
                             span,
                         };
-                        Some((start, end))
+                        Some((start, end, false))
+                    }
+                    Some("rev") => {
+                        let inner = positional_arg(args, 0)?;
+                        let (s, e, desc) = self.lower_for_range(inner, scope, span)?;
+                        Some((s, e, !desc))
                     }
                     _ => {
                         self.emit_err(
                             DiagnosticCode::E005,
                             iter.span(),
                             "unsupported `for` loop iterable",
-                            Some("use `seq_len(n)`, `seq_along(x)`, or `a:b`".to_owned()),
+                            Some(
+                                "use `seq_len(n)`, `seq_along(x)`, `rev(...)`, or `a:b`".to_owned(),
+                            ),
                         );
                         None
                     }
@@ -1753,7 +1916,7 @@ impl<'a> Lowerer<'a> {
                     DiagnosticCode::E005,
                     iter.span(),
                     "unsupported `for` loop iterable",
-                    Some("use `seq_len(n)`, `seq_along(x)`, or `a:b`".to_owned()),
+                    Some("use `seq_len(n)`, `seq_along(x)`, `rev(...)`, or `a:b`".to_owned()),
                 );
                 None
             }
@@ -2099,13 +2262,16 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         if matches!(op, RBinOp::Seq) {
-            self.emit_err(
-                DiagnosticCode::E005,
+            let s_ir = self.lower_expr(lhs, scope)?;
+            let e_ir = self.lower_expr(rhs, scope)?;
+            return Some(IrExpr {
+                kind: IrExprKind::SeqRange {
+                    start: Box::new(s_ir),
+                    end: Box::new(e_ir),
+                },
+                ty: IrType::VecI64,
                 span,
-                "range operator `:` is supported inside `for (i in a:b)` loops",
-                Some("use `for (i in seq_len(n))` or explicit vector construction".to_owned()),
-            );
-            return None;
+            });
         }
 
         let l_ir = self.lower_expr(lhs, scope)?;
@@ -2148,19 +2314,36 @@ impl<'a> Lowerer<'a> {
         } else {
             match (&l_ir.ty, &r_ir.ty) {
                 (IrType::MatF64, IrType::MatF64)
-                | (IrType::MatF64, IrType::ScalarF64 | IrType::ScalarI64)
-                | (IrType::ScalarF64 | IrType::ScalarI64, IrType::MatF64) => IrType::MatF64,
-                (IrType::VecF64, IrType::VecF64)
-                | (IrType::VecF64, IrType::ScalarF64 | IrType::ScalarI64)
-                | (IrType::ScalarF64 | IrType::ScalarI64, IrType::VecF64) => IrType::VecF64,
+                | (
+                    IrType::MatF64,
+                    IrType::ScalarF64 | IrType::ScalarI64 | IrType::VecF64 | IrType::VecI64,
+                )
+                | (
+                    IrType::ScalarF64 | IrType::ScalarI64 | IrType::VecF64 | IrType::VecI64,
+                    IrType::MatF64,
+                ) => IrType::MatF64,
+                (
+                    IrType::VecF64 | IrType::VecI64 | IrType::VecBool,
+                    IrType::VecF64
+                    | IrType::VecI64
+                    | IrType::VecBool
+                    | IrType::ScalarF64
+                    | IrType::ScalarI64
+                    | IrType::ScalarBool,
+                )
+                | (
+                    IrType::ScalarF64 | IrType::ScalarI64 | IrType::ScalarBool,
+                    IrType::VecF64 | IrType::VecI64 | IrType::VecBool,
+                ) => IrType::VecF64,
                 (IrType::ScalarI64, IrType::ScalarI64)
                     if matches!(ir_op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul) =>
                 {
                     IrType::ScalarI64
                 }
-                (IrType::ScalarF64 | IrType::ScalarI64, IrType::ScalarF64 | IrType::ScalarI64) => {
-                    IrType::ScalarF64
-                }
+                (
+                    IrType::ScalarF64 | IrType::ScalarI64 | IrType::ScalarBool,
+                    IrType::ScalarF64 | IrType::ScalarI64 | IrType::ScalarBool,
+                ) => IrType::ScalarF64,
                 _ => {
                     self.emit_err(
                         DiagnosticCode::E003,
@@ -2195,37 +2378,53 @@ impl<'a> Lowerer<'a> {
         scope: &mut FnScope,
     ) -> Option<IrExpr> {
         let t_ir = self.lower_expr(target, scope)?;
-        match (&t_ir.ty, indices) {
-            (IrType::VecF64, [RIndexArg::Expr(idx)]) => {
+        // Strip optional trailing `drop = FALSE` / `drop = TRUE` named argument in R indexing.
+        let eff_indices: &[RIndexArg] = if let Some(RIndexArg::Expr(RExpr::Assign {
+            target: drop_lhs,
+            ..
+        })) = indices.last()
+            && matches!(drop_lhs.as_ref(), RExpr::Ident(n, _) if n == "drop")
+        {
+            &indices[..indices.len() - 1]
+        } else {
+            indices
+        };
+
+        match (&t_ir.ty, eff_indices) {
+            (IrType::VecF64 | IrType::VecI64 | IrType::VecBool, [RIndexArg::Expr(idx)]) => {
                 let idx_ir = self.lower_expr(idx, scope)?;
+                let target_ty = t_ir.ty.clone();
+                if idx_ir.ty == IrType::VecI64 {
+                    return Some(IrExpr {
+                        kind: IrExprKind::IndexVecByIdx1To0 {
+                            target: Box::new(t_ir),
+                            indices: Box::new(idx_ir),
+                        },
+                        ty: target_ty,
+                        span,
+                    });
+                }
+                if idx_ir.ty == IrType::VecBool {
+                    return Some(IrExpr {
+                        kind: IrExprKind::IndexVecByMask {
+                            target: Box::new(t_ir),
+                            mask: Box::new(idx_ir),
+                        },
+                        ty: target_ty,
+                        span,
+                    });
+                }
+                let elem_ty = match target_ty {
+                    IrType::VecF64 => IrType::ScalarF64,
+                    IrType::VecI64 => IrType::ScalarI64,
+                    _ => IrType::ScalarBool,
+                };
                 Some(IrExpr {
                     kind: IrExprKind::IndexVec1To0 {
                         target: Box::new(t_ir),
                         index: Box::new(idx_ir),
                     },
-                    ty: IrType::ScalarF64,
-                    span,
-                })
-            }
-            (IrType::VecI64, [RIndexArg::Expr(idx)]) => {
-                let idx_ir = self.lower_expr(idx, scope)?;
-                Some(IrExpr {
-                    kind: IrExprKind::IndexVec1To0 {
-                        target: Box::new(t_ir),
-                        index: Box::new(idx_ir),
-                    },
-                    ty: IrType::ScalarI64,
-                    span,
-                })
-            }
-            (IrType::VecBool, [RIndexArg::Expr(idx)]) => {
-                let idx_ir = self.lower_expr(idx, scope)?;
-                Some(IrExpr {
-                    kind: IrExprKind::IndexVec1To0 {
-                        target: Box::new(t_ir),
-                        index: Box::new(idx_ir),
-                    },
-                    ty: IrType::ScalarBool,
+                    ty: elem_ty,
                     span,
                 })
             }
@@ -2244,6 +2443,16 @@ impl<'a> Lowerer<'a> {
             }
             (IrType::MatF64, [RIndexArg::Empty(_), RIndexArg::Expr(c)]) => {
                 let c_ir = self.lower_expr(c, scope)?;
+                if c_ir.ty == IrType::VecI64 {
+                    return Some(IrExpr {
+                        kind: IrExprKind::IndexMatCols1To0 {
+                            target: Box::new(t_ir),
+                            cols: Box::new(c_ir),
+                        },
+                        ty: IrType::MatF64,
+                        span,
+                    });
+                }
                 Some(IrExpr {
                     kind: IrExprKind::IndexMatCol1To0 {
                         target: Box::new(t_ir),
@@ -2255,6 +2464,26 @@ impl<'a> Lowerer<'a> {
             }
             (IrType::MatF64, [RIndexArg::Expr(r), RIndexArg::Empty(_)]) => {
                 let r_ir = self.lower_expr(r, scope)?;
+                if r_ir.ty == IrType::VecI64 {
+                    return Some(IrExpr {
+                        kind: IrExprKind::IndexMatRows1To0 {
+                            target: Box::new(t_ir),
+                            rows: Box::new(r_ir),
+                        },
+                        ty: IrType::MatF64,
+                        span,
+                    });
+                }
+                if r_ir.ty == IrType::VecBool {
+                    return Some(IrExpr {
+                        kind: IrExprKind::IndexMatRowsByMask {
+                            target: Box::new(t_ir),
+                            mask: Box::new(r_ir),
+                        },
+                        ty: IrType::MatF64,
+                        span,
+                    });
+                }
                 Some(IrExpr {
                     kind: IrExprKind::IndexMatRow1To0 {
                         target: Box::new(t_ir),
@@ -2269,7 +2498,10 @@ impl<'a> Lowerer<'a> {
                     DiagnosticCode::E005,
                     span,
                     format!("unsupported indexing pattern on type `{:?}`", t_ir.ty),
-                    Some("use `x[i]`, `X[i, j]`, `X[, j]`, or `X[i, ]`".to_owned()),
+                    Some(
+                        "use `x[i]`, `x[a:b]`, `x[mask]`, `X[i, j]`, `X[, j]`, or `X[i, ]`"
+                            .to_owned(),
+                    ),
                 );
                 None
             }
@@ -3400,10 +3632,10 @@ impl<'a> Lowerer<'a> {
         };
         if let Some(op) = unary_op {
             let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
-            let ty = if arg.ty == IrType::VecF64 {
-                IrType::VecF64
-            } else {
-                IrType::ScalarF64
+            let ty = match arg.ty {
+                IrType::MatF64 => IrType::MatF64,
+                IrType::VecF64 | IrType::VecI64 => IrType::VecF64,
+                _ => IrType::ScalarF64,
             };
             return Some(Some(IrExpr {
                 kind: IrExprKind::UnaryMath {
@@ -3450,6 +3682,9 @@ impl<'a> Lowerer<'a> {
             "min" => Some(ReduceOp::Min),
             "max" => Some(ReduceOp::Max),
             "prod" => Some(ReduceOp::Prod),
+            "median" => Some(ReduceOp::Median),
+            "any" => Some(ReduceOp::Any),
+            "all" => Some(ReduceOp::All),
             _ => None,
         };
         if let Some(op) = reduce_op {
@@ -3473,17 +3708,177 @@ impl<'a> Lowerer<'a> {
                 }));
             }
             let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+            let ty = if matches!(op, ReduceOp::Any | ReduceOp::All) {
+                IrType::ScalarBool
+            } else {
+                IrType::ScalarF64
+            };
             return Some(Some(IrExpr {
                 kind: IrExprKind::Reduce {
                     op,
                     arg: Box::new(arg),
                 },
-                ty: IrType::ScalarF64,
+                ty,
                 span,
             }));
         }
 
         match fn_name {
+            "mad" => {
+                let arg = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+                let center = match find_arg(args, "center", 1) {
+                    Some(c_ast) => Some(Box::new(self.lower_expr(c_ast, scope)?)),
+                    None => None,
+                };
+                let constant = match find_arg(args, "constant", 2) {
+                    Some(k_ast) => self.lower_expr(k_ast, scope)?,
+                    None => IrExpr {
+                        kind: IrExprKind::Float(1.4826),
+                        ty: IrType::ScalarF64,
+                        span,
+                    },
+                };
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Mad {
+                        arg: Box::new(arg),
+                        center,
+                        constant: Box::new(constant),
+                    },
+                    ty: IrType::ScalarF64,
+                    span,
+                }))
+            }
+            "cumsum" => {
+                let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                Some(Some(IrExpr {
+                    kind: IrExprKind::CumSum(Box::new(arg)),
+                    ty: IrType::VecF64,
+                    span,
+                }))
+            }
+            "rev" => {
+                let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                let ty = arg.ty.clone();
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Rev(Box::new(arg)),
+                    ty,
+                    span,
+                }))
+            }
+            "order" => {
+                let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                let decreasing = find_named_arg(args, "decreasing")
+                    .is_some_and(|e| matches!(unwrap_group(e), RExpr::Bool(true, _)));
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Order {
+                        arg: Box::new(arg),
+                        decreasing,
+                    },
+                    ty: IrType::VecI64,
+                    span,
+                }))
+            }
+            "sort" => {
+                let arg = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+                let decreasing = find_named_arg(args, "decreasing")
+                    .is_some_and(|e| matches!(unwrap_group(e), RExpr::Bool(true, _)));
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Sort {
+                        arg: Box::new(arg),
+                        decreasing,
+                    },
+                    ty: IrType::VecF64,
+                    span,
+                }))
+            }
+            "which" => {
+                let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Which(Box::new(arg)),
+                    ty: IrType::VecI64,
+                    span,
+                }))
+            }
+            "seq_len" => {
+                let end = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                let start = IrExpr {
+                    kind: IrExprKind::Int(1),
+                    ty: IrType::ScalarI64,
+                    span,
+                };
+                Some(Some(IrExpr {
+                    kind: IrExprKind::SeqRange {
+                        start: Box::new(start),
+                        end: Box::new(end),
+                    },
+                    ty: IrType::VecI64,
+                    span,
+                }))
+            }
+            "seq_along" => {
+                let target = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                let end = IrExpr {
+                    kind: IrExprKind::LinAlg(LinAlgOp::Length(Box::new(target))),
+                    ty: IrType::ScalarI64,
+                    span,
+                };
+                let start = IrExpr {
+                    kind: IrExprKind::Int(1),
+                    ty: IrType::ScalarI64,
+                    span,
+                };
+                Some(Some(IrExpr {
+                    kind: IrExprKind::SeqRange {
+                        start: Box::new(start),
+                        end: Box::new(end),
+                    },
+                    ty: IrType::VecI64,
+                    span,
+                }))
+            }
+            "sweep" => {
+                let mat = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+                let margin_ast = find_arg(args, "MARGIN", 1)?;
+                let margin = eval_const_f64(margin_ast)
+                    .map(|v| v.round() as i64)
+                    .unwrap_or(2);
+                let stats = self.lower_expr(find_arg(args, "STATS", 2)?, scope)?;
+                let op = match find_arg(args, "FUN", 3).map(unwrap_group) {
+                    Some(RExpr::Str(s, _)) => match s.as_str() {
+                        "+" => IrBinOp::Add,
+                        "*" => IrBinOp::Mul,
+                        "/" => IrBinOp::Div,
+                        _ => IrBinOp::Sub,
+                    },
+                    _ => IrBinOp::Sub,
+                };
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Sweep {
+                        mat: Box::new(mat),
+                        margin,
+                        stats: Box::new(stats),
+                        op,
+                    },
+                    ty: IrType::MatF64,
+                    span,
+                }))
+            }
+            "scale" => {
+                let mat = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+                let center = find_arg(args, "center", 1)
+                    .is_none_or(|e| !matches!(unwrap_group(e), RExpr::Bool(false, _)));
+                let scale = find_arg(args, "scale", 2)
+                    .is_none_or(|e| !matches!(unwrap_group(e), RExpr::Bool(false, _)));
+                Some(Some(IrExpr {
+                    kind: IrExprKind::Scale {
+                        mat: Box::new(mat),
+                        center,
+                        scale,
+                    },
+                    ty: IrType::MatF64,
+                    span,
+                }))
+            }
             "c" => {
                 let mut items = Vec::with_capacity(args.len());
                 for arg in args {
@@ -3547,7 +3942,7 @@ impl<'a> Lowerer<'a> {
                 let x = self.lower_expr(positional_arg(args, 0)?, scope)?;
                 match x.ty {
                     IrType::VecF64 => Some(Some(x)),
-                    IrType::MatF64 => Some(Some(IrExpr {
+                    IrType::MatF64 | IrType::VecI64 | IrType::VecBool => Some(Some(IrExpr {
                         kind: IrExprKind::AsVecF64(Box::new(x)),
                         ty: IrType::VecF64,
                         span,

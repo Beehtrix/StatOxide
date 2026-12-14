@@ -18,9 +18,9 @@
     reason = "integration test harness exercises generated artifacts against workspace kernel crates"
 )]
 
-use std::collections::HashMap;
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,124 +28,10 @@ use so_r2::{AutodiffMode, CodegenConfig, TracerConfig, compile_r_to_rust, trace_
 
 static HARNESS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Reference every kernel dev-dependency + `serde` so Cargo is guaranteed to build
-/// their `.rlib`s into `target/debug/deps` and record exact paths in our `.d` file.
-#[inline(never)]
-fn ensure_kernel_crates_linked() {
-    let _ = std::any::type_name::<so_core::SoError>();
-    let _ = std::any::type_name::<so_linalg::Mat<f64>>();
-    let _ = std::any::type_name::<so_special::NeumaierSum>();
-    let _ = std::any::type_name::<so_dist::StudentT>();
-    let _ = std::any::type_name::<so_autodiff::GraphBuilder>();
-    let _ = std::any::type_name::<so_optim::LbfgsConfig>();
-    let _ = std::any::type_name::<serde::de::value::Error>();
-}
-
-/// Locate exact `.rlib` paths and all `dependency` search directories across both
-/// classic (`target/<profile>/deps`) and per-unit (`target/<profile>/build/<pkg>/<hash>/out`)
-/// Cargo layouts.
-fn discover_kernel_rlibs() -> (Vec<PathBuf>, HashMap<String, PathBuf>) {
-    ensure_kernel_crates_linked();
-    let exe = std::env::current_exe().expect("current test executable path");
-
-    // Walk upward to find the `<target>/<profile>` directory (parent of `deps` or `build`).
-    let mut profile_dir = exe.parent().expect("exe parent").to_path_buf();
-    for anc in exe.ancestors() {
-        let name = anc.file_name().and_then(|s| s.to_str());
-        if matches!(name, Some("deps" | "build"))
-            && let Some(p) = anc.parent()
-        {
-            profile_dir = p.to_path_buf();
-            break;
-        }
-    }
-
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    let deps_dir = profile_dir.join("deps");
-    if deps_dir.is_dir() {
-        search_dirs.push(deps_dir);
-    }
-    let build_dir = profile_dir.join("build");
-    if build_dir.is_dir()
-        && let Ok(pkgs) = fs::read_dir(&build_dir)
-    {
-        for pkg in pkgs.flatten() {
-            let pkg_path = pkg.path();
-            if !pkg_path.is_dir() {
-                continue;
-            }
-            if let Ok(hashes) = fs::read_dir(&pkg_path) {
-                for h in hashes.flatten() {
-                    let out_dir = h.path().join("out");
-                    if out_dir.is_dir() {
-                        search_dirs.push(out_dir);
-                    }
-                }
-            }
-        }
-    }
-
-    let needed = [
-        "so_core",
-        "so_linalg",
-        "so_special",
-        "so_dist",
-        "so_autodiff",
-        "so_optim",
-        "serde",
-    ];
-    let mut candidates: HashMap<String, Vec<(std::time::SystemTime, PathBuf)>> = HashMap::new();
-
-    for dir in &search_dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("rlib") {
-                continue;
-            }
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                for &krate in &needed {
-                    let prefix = format!("lib{krate}-");
-                    if fname.starts_with(&prefix) {
-                        let mtime = entry
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        candidates
-                            .entry(krate.to_owned())
-                            .or_default()
-                            .push((mtime, p.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut found: HashMap<String, PathBuf> = HashMap::new();
-    for (krate, mut list) in candidates {
-        list.sort_by_key(|(t, _)| *t);
-        if let Some((_, newest)) = list.pop() {
-            found.insert(krate, newest);
-        }
-    }
-
-    for &krate in &needed {
-        assert!(
-            found.contains_key(krate),
-            "could not locate compiled rlib for `{krate}` under {}",
-            profile_dir.display()
-        );
-    }
-
-    (search_dirs, found)
-}
-
 /// Compile `combined_rs` via `rustc --edition 2024 --test -D warnings` and execute it,
 /// asserting zero compiler warnings and all tests passing!
 fn compile_and_run_generated_rust(test_id: &str, combined_rs: &str) {
-    let (search_dirs, rlibs) = discover_kernel_rlibs();
+    let (search_dirs, rlibs) = common::discover_kernel_rlibs();
     let seq = HARNESS_COUNTER.fetch_add(1, Ordering::Relaxed);
     let work_dir =
         std::env::temp_dir().join(format!("so_r2_e2e_{test_id}_{}_{seq}", std::process::id()));

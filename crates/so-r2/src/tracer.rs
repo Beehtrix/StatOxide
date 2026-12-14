@@ -497,6 +497,9 @@ fn build_r_harness(
 .__so_r2_state__$calls <- list()
 
 .__so_r2_wrap__ <- function(.__so_r2_fn_name__, .__so_r2_orig_fn__, .__so_r2_st__) {{
+  force(.__so_r2_fn_name__)
+  force(.__so_r2_orig_fn__)
+  force(.__so_r2_st__)
   .__so_r2_fmls__ <- formals(.__so_r2_orig_fn__)
   .__so_r2_fnames__ <- names(.__so_r2_fmls__)
   .__so_r2_wrapper__ <- function() {{

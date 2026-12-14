@@ -349,3 +349,71 @@ clean_ridge <- function(X, y, lambda) {
     assert!(!artifact.oracle_test_source.contains(".expect("));
     assert!(!artifact.oracle_test_source.contains("panic!("));
 }
+
+#[test]
+fn compiler_hardening_covers_loop_scoping_svd_outer_mad_scale_and_recurrent_ad() {
+    let src = r#"
+hardened_idioms <- function(X, y) {
+  n <- nrow(X)
+  Z <- scale(X, center = TRUE, scale = TRUE)
+  sv <- svd(Z)
+  out_mat <- outer(sv$d, sv$d)
+  m_scale <- mad(y)
+  rc <- rev(cumsum(rev(y)))
+  # Verify loop-scoped variables do not leak into subsequent outer re-bindings
+  for (k in seq_len(2L)) {
+    tmp <- y + k
+  }
+  tmp <- y * 2.0
+  # Recurrent active loop inside optim() -> ReverseGraph AD
+  obj <- function(theta) {
+    h <- numeric(n)
+    h[1] <- exp(theta[1])
+    for (t in 2:n) {
+      h[t] <- exp(theta[1]) + plogis(theta[2]) * h[t - 1]
+    }
+    sum(h)
+  }
+  fit <- optim(c(0.0, 0.0), obj, method = "BFGS", hessian = TRUE)
+  list(
+    d = sv$d,
+    m = m_scale,
+    rc = rc,
+    tmp = tmp,
+    tr = sum(diag(out_mat)),
+    par = fit$par
+  )
+}
+"#;
+    let mut ov = TypeOverrides::default();
+    ov.insert_spec("X=mat_f64").expect("X");
+    ov.insert_spec("y=vec_f64").expect("y");
+    let cfg = CodegenConfig {
+        module_name: "hardened_idioms".to_owned(),
+        ad_mode: AutodiffMode::Auto,
+        require_ad: true,
+        overrides: ov,
+        ..CodegenConfig::default()
+    };
+    let artifact = compile_r_to_rust(
+        src,
+        "hardened_idioms.R",
+        &TraceArtifact::empty("hardened_idioms.R", "offline"),
+        &cfg,
+    )
+    .expect("compile hardened_idioms");
+
+    assert_eq!(artifact.ad_strategy_used, Some(AutodiffMode::ReverseGraph));
+    assert!(artifact.rust_source.contains("SvdSolver::factor_thin"));
+    assert!(
+        artifact
+            .rust_source
+            .contains("so_linalg::outer_product(so_linalg::col_ref_from_slice(")
+    );
+    assert!(artifact.rust_source.contains("so_r2_scale("));
+    assert!(artifact.rust_source.contains("so_r2_mad("));
+    assert!(artifact.rust_source.contains("let tmp ="));
+    assert!(!artifact.rust_source.contains(".unwrap("));
+    assert!(!artifact.rust_source.contains(".expect("));
+    assert!(!artifact.rust_source.contains("panic!("));
+}
