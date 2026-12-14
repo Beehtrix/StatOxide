@@ -1,11 +1,11 @@
 # Crate Specification: `so-r2` (Pure-Rust R-to-Rust Contributor Compiler)
 
 > [!NOTE]
-> **Planned / Active Design (`0.5.0` Track — Not Yet Shipped):** This specification defines the architecture, 5-stage compiler pipeline, Typed Statistical IR, automatic `so-autodiff` lowering pass, CLI contract, and dogfood verification gates for `crates/so-r2`.
+> **Implemented &amp; Verified (`0.4.0`, Ready for crates.io — `cargo install so-r2`):** `crates/so-r2` is implemented as StatOxide's 19th workspace crate (`surface` tier, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ dependencies) and passes **21/21** tests, including a **10-estimator mature-R 3-way triangulation suite** against live R (`stats`, `MASS`, `survival`) and native StatOxide domain crates. The optional standalone proc-macro helper (`so-r2-macros` / `r_kernel!`) remains a planned future companion.
 
 - **Tier:** `surface` (Rank 2, independent sibling of `statoxide` and `so-py`)
-- **Status:** Planned / Active Design (`0.5.0` track)
-- **Planned Source Root:** `crates/so-r2/src/lib.rs` (library) &bull; `crates/so-r2/src/main.rs` (`so-r2` CLI binary)
+- **Status:** Implemented &amp; Verified (`0.4.0`, ready for crates.io)
+- **Source Root:** `crates/so-r2/src/lib.rs` (library) &bull; `crates/so-r2/src/main.rs` (`so-r2` CLI binary)
 - **Distribution:** `publish = true` on crates.io (`cargo install so-r2`), dual `MIT OR Apache-2.0`
 - **Related Design:** [ADR-002](../../decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Architecture Overview](../../architecture/overview.md) &bull; [Verification & Oracles](../../architecture/verification-and-oracles.md)
 
@@ -30,13 +30,12 @@
 
 ### Workspace Policy & Governance Boundary
 
-When implemented, `crates/so-r2` will be registered in [tools/policy.toml](../../../../tools/policy.toml) under these strict invariants:
+`crates/so-r2` is registered in [tools/policy.toml](../../../../tools/policy.toml) under these strict invariants:
 
 - **Tier:** `surface` (`so-r2 = "surface"`).
 - **Independent Sibling:** `independent_siblings = ["statoxide", "so-py", "so-r2"]` — neither `statoxide` nor `so-py` may depend on `so-r2`, nor may `so-r2` depend on them.
-- **Safety & Build Rules:** `#![forbid(unsafe_code)]` enforced in `[unsafe_audit] forbid_crates`; `"so-r2"` added to `[architecture] no_build_rs`; `crates/so-r2/src/lib.rs` added to `[strict_lint_ratchet] crates` (with CLI stdout/stderr formatting isolated strictly to `src/main.rs`).
-- **Allowed Workspace Dependencies:** `so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula` (kernel crates only; no `faer` or `libm` direct dependencies, no `pyo3`/`numpy`).
-- **Allowed External Dependencies:** Pure-Rust permissive-license crates passing [deny.toml](../../../../deny.toml) (`thiserror`, `serde`, `serde_json`, `indexmap`, plus `clap` gated behind default feature `cli`).
+- **Safety &amp; Build Rules:** `#![forbid(unsafe_code)]` enforced in `[unsafe_audit] forbid_crates`; `"so-r2"` enforced in `[architecture] no_build_rs`; `crates/so-r2/src/lib.rs` enforced in `[strict_lint_ratchet] crates` (with CLI stdout/stderr reporting isolated strictly to `src/main.rs`).
+- **Lean Runtime Dependencies:** Production dependencies are strictly `so-core` plus pure-Rust permissive-license crates passing [deny.toml](../../../../deny.toml) (`indexmap`, `serde`, `serde_json`, `thiserror`) with a zero-dependency hand-parsed CLI in `src/main.rs` (no `faer`, `libm`, `pyo3`, `numpy`, or `libR`). Kernel and domain crates (`so-autodiff`, `so-dist`, `so-linalg`, `so-optim`, `so-special`, `so-reg`, `so-survival`, `so-multivar`, `so-tsa`) appear strictly as `[dev-dependencies]` for compiling and triangulating generated Rust artifacts in integration tests.
 
 ---
 
@@ -126,8 +125,8 @@ When `OptimOp` has `gr = NULL` (the standard R pattern `optim(par, nll, method =
 
 1. **Objective Purity & Differentiability Audit:** Walks the IR body of `fn(par, ...)` (and any static helper functions called by `fn`), verifying that all operations depending on `par` have exact derivatives in [so-autodiff](../kernel/so-autodiff.md) (`+`, `-`, `*`, `/`, unary `-`, `square`, `sqrt`, `pow`, `exp`, `ln`, `ln_1p`, `sin`/`cos`/`tanh`, `abs`, `softplus`, `expit`, `logit`, `lgamma`, `digamma`, `norm_cdf`, `log_ndtr`, `log_norm_sf`, `sum`, `logsumexp`, `dot`, linear combinations, and SPD Cholesky `sym_cholesky_logdet` / `cholesky_logdet_and_quad`).
 2. **Automatic Mode Selection (`--ad-mode=auto`):**
-   - **Forward-Mode `Dual` (`--ad-mode=forward`, default for $p \le 16$ or loop-rich scalar objectives):** Synthesizes an internal `fn <obj>_dual(par: &[Dual], ...) -> SoResult<Dual>` and wraps it with `so_autodiff::forward_grad` inside a `so_optim::DiffObjective` impl. Exact to machine precision ($\approx 10^{-15}$) with minimal generated code size.
-   - **Compiled Static Reverse-Mode Graph (`--ad-mode=reverse`, default for $p > 16$ vector/matrix MLEs with data-independent control flow):** Synthesizes a graph builder lowering the objective into `so_autodiff::GraphBuilder`, calls `compile()` once before optimization, allocates a single `EvalWorkspace`, and evaluates zero-allocation `eval_value_and_grad` inside `so_optim::minimize_lbfgs_b` / `minimize_lbfgs` / `minimize_bfgs`.
+   - **Compiled Static Reverse-Mode Graph (`ReverseGraph`, `--ad-mode=reverse`):** Synthesizes a graph builder lowering the objective into `so_autodiff::GraphBuilder`, including **recurrent scalar/vector state loops** (such as GARCH(1,1) conditional variance recursion $\sigma_t^2 = \omega + \alpha r_{t-1}^2 + \beta \sigma_{t-1}^2$ and AR(1) innovations), calls `compile()` once before optimization, allocates a single `EvalWorkspace`, and evaluates zero-allocation `eval_value_and_grad` inside `so_optim::minimize_lbfgs_b` / `minimize_lbfgs` / `minimize_bfgs`.
+   - **Forward-Mode `Dual` (`ForwardDual`, `--ad-mode=forward`):** Automatically selected for piecewise-smooth objectives containing parameter-dependent `if`/`else` branches (such as Huber M-estimation), synthesizing `so_autodiff::Dual` (`forward_grad`) exact to machine precision ($\approx 10^{-15}$) inside `so_optim::DiffObjective`.
    - **Graceful Fallback (`--ad-mode=fd` or non-differentiable objective):** Wraps `so_optim::ScalarObjective` with `so_optim::FiniteDiffObjective` and emits `W001` unless `--require-ad` is active.
 3. **Maximization & Bounds Normalization:** Handles R's `control = list(fnscale = -1)` by negating both value and analytical gradient cleanly, and translates `lower`/`upper` (including `-Inf`/`Inf`) directly into `so_optim::Bounds`.
 
@@ -284,44 +283,53 @@ pub fn compile_r_to_rust(
 
 | Subcommand | Arguments | Behavior |
 | :--- | :--- | :--- |
-| `so-r2 trace` | `<estimator.R> --example <example.R> --out <trace.json> [--fn <name>] [--timeout-secs 30]` | Runs sandboxed `Rscript --vanilla` tracer; writes versioned JSON `TraceArtifact`. |
-| `so-r2 translate` | `<estimator.R> --trace <trace.json> --out <estimator.rs> [--test-out <oracle_test.rs>] [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--override name=type] [--rtol 1e-10]` | Runs Stages 2–5 completely offline; emits formatted Rust module + golden parity test + diagnostics summary. |
-| `so-r2 absorb` | `<estimator.R> --example <example.R> --target-crate <so-reg\|so-panel\|...> --module <name> [--dry-run]` | End-to-end contributor workflow: traces, translates, places `<name>.rs` and `<name>_oracle_test.rs` into the target crate layout for human review, and prints exact `cargo test -p <crate>` & `make check` verification steps. Never auto-commits. |
-| `so-r2 verify` | `<estimator.rs> --trace <trace.json> [--r-script <estimator.R>] [--rtol 1e-10] [--atol 1e-12]` | Compiles and executes the generated oracle parity test against `TraceArtifact` (and optional live `Rscript` randomized differential inputs). |
+| `so-r2 trace` | `<estimator.R> --example <example.R> [-o\|--out <trace.json>] [--fn <name>] [--timeout-secs <n>] [--rscript <path>]` | Runs sandboxed `Rscript --vanilla` tracer; writes versioned JSON `TraceArtifact` (or prints JSON to stdout). |
+| `so-r2 translate` | `<estimator.R> [--trace <trace.json> \| --example <example.R>] [-o\|--out <out.rs>] [--test-out <test.rs>] [--module-name <name>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--rustfmt] [--rtol <f64>] [--atol <f64>]` | Runs Stages 2–5 offline from `trace.json` (or inline via `--example`); emits formatted Rust module + optional golden parity test + diagnostics summary. |
+| `so-r2 absorb` | `<estimator.R> --example <example.R> (--into <target.rs> \| --target-crate <crate> --module <name>) [--test-into <test.rs>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--dry-run]` | End-to-end contributor workflow: traces, translates, formats with `rustfmt`, writes module and parity test for human review, and prints exact `cargo test -p <crate>` &amp; `make check` steps. Never auto-commits. |
+| `so-r2 verify` | `<estimator.R> [--example <example.R> \| --trace <trace.json>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--rtol <f64>] [--atol <f64>]` | Traces or loads `TraceArtifact`, runs Stages 2–5, audits generated code for `#![forbid(unsafe_code)]` and zero `unwrap()`/`expect()`/`panic!`, and prints the verification summary. |
 
-### 4.3 Optional Prototype Proc-Macro Helper (`so-r2-macros` / `r_kernel!`)
+### 4.3 Optional Prototype Proc-Macro Helper (`so-r2-macros` / `r_kernel!` — Planned)
 
-- **Purpose:** For standalone user experiments or rapid prototyping outside the `StatOxide` core crates, an optional companion proc-macro helper (`r_kernel!(file = "estimator.R", trace = "estimator.trace.json")`) may invoke the exact same pure-Rust Stage 2–5 `so_r2` compiler core at macro-expansion time (completely offline, zero `Rscript` invocation during `cargo build`).
+- **Purpose:** For standalone user experiments or rapid prototyping outside the `StatOxide` core crates, an optional future companion proc-macro helper (`r_kernel!(file = "estimator.R", trace = "estimator.trace.json")`) may invoke the exact same pure-Rust Stage 2–5 `so_r2` compiler core at macro-expansion time (completely offline, zero `Rscript` invocation during `cargo build`).
 - **Strict Boundary:** `r_kernel!` is strictly forbidden inside StatOxide's `kernel`, `domain`, `statoxide`, and `so-py` crates. Production estimators in StatOxide always absorb plain, human-reviewed `.rs` source files via `so-r2 absorb`.
 
 ---
 
-## 5. Verification & End-to-End Dogfood Plan
+## 5. Verified Test & 10-Estimator Mature-R 3-Way Triangulation Suite (`21/21`)
 
-### 5.1 Compiler Unit & Diagnostic Test Suite
-- **Lexer/Parser Tests:** Full operator precedence (right-associative `^`, `%*%`, `~`, `$`, slicing), nested functions, comment preservation, and span-accurate syntax diagnostics.
-- **Type Resolver & IR Tests:** Multi-call trace unification, scalar vs. length-1 vector disambiguation, named `list(...)` struct synthesis, `--override` precedence, 1-to-0 checked indexing, and exhaustive rejection tests for `E001`–`E006` (`eval`, `parse`, NSE, `<<-`, external CRAN calls, ragged recycling).
-- **Autodiff Pass Tests:** Verify forward-mode `Dual` and reverse-mode `CompiledGraph` gradients generated from R `optim()` objectives match 4-point central finite differences to $\le 10^{-10}$, including `fnscale = -1` maximization and active box bounds in `L-BFGS-B`.
-- **Codegen Hygiene Tests:** Verify every generated module compiles cleanly under `#![forbid(unsafe_code)]` and StatOxide's full `clippy -D warnings` lint ratchet (`unwrap_used`, `expect_used`, `panic`, `print_stdout`, `unreachable_pub`).
+`crates/so-r2` passes **21/21** Rust tests across three test suites:
 
-### 5.2 End-to-End Dogfood Verification (2 Real Academic R Estimators)
+### 5.1 Compiler Unit, Diagnostic &amp; Hardening Suite (`crates/so-r2/tests/compiler_units.rs` — 6 Tests)
+- **Lexer/Parser:** Exact R operator precedence (right-associative `^`, `%*%`, `~`, `$`, nested brackets/slicing), comment preservation, and span-accurate diagnostics.
+- **Type Resolver &amp; IR:** Scalar vs. length-1 vector disambiguation, `--override` precedence, pattern-matched `softplus`/`logsumexp`/`crossprod`/`trace` fusion, loop scoping, SVD/`outer`/MAD scaling, recurrent-loop AD detection, and `W002` reverse-range warnings.
+- **Diagnostics &amp; Hygiene:** Exhaustive rejection of dynamic R (`eval`, `parse`, NSE, `<<-`), external CRAN calls, untraced parameters, and non-differentiable objectives under `--require-ad`; strict hygiene audit verifying `#![forbid(unsafe_code)]` and zero `unwrap()`/`expect()`/`panic!`.
 
-Before `so-r2` is marked ready for `0.5.0`, it must translate, auto-differentiate, and verify **two non-trivial academic R estimators end-to-end** with zero hand-edits to the input R scripts:
+### 5.2 Live-R Dogfood End-to-End Suite (`crates/so-r2/tests/dogfood_e2e.rs` — 4 Tests)
+- Live `Rscript --vanilla` tracing, Stages 2–5 compilation, `rustc --edition 2024 --test -D warnings` compilation against workspace kernel rlibs, and execution across:
+  1. Ridge regression (`< 1e-10` exact parity),
+  2. Logistic MLE via unannotated `optim(..., gr = NULL)` &rarr; **`ReverseGraph`** (`GraphBuilder`) AD (`< 1e-7` parity),
+  3. Piecewise-smooth Huber MLE via unannotated `optim(..., gr = NULL)` &rarr; **`ForwardDual`** (`Dual`) AD, and
+  4. Full CLI binary smoke test covering `trace`, `translate`, `absorb`, and `verify`.
 
-1. **Dogfood Estimator 1 — Nonlinear MLE with Unannotated `optim(..., gr = NULL)`** *(e.g., Heteroskedastic Probit / Weibull AFT or NB2 Profile MLE)*:
-   - Input: Natural base-R script using `X %*% beta`, `pnorm(..., log.p = TRUE)` or `lgamma`, and `optim(par, nll, method = "BFGS")` with zero manual gradient and zero type annotations.
-   - Required Outcomes:
-     - `so-r2 trace` captures parameter/matrix shapes and 17-digit golden outputs cleanly.
-     - Stage 4 automatically lowers `nll` to analytical gradients in both `Dual` and `CompiledGraph` modes (0 finite-difference fallbacks).
-     - Emitted `.rs` passes `cargo clippy -- -D warnings` and matches live R parameter estimates & log-likelihood to $\le 10^{-8}$ (and Hessian/SEs to $\le 10^{-6}$), while demonstrating measurable wall-clock speedup over R's finite-difference `optim()`.
-2. **Dogfood Estimator 2 — Matrix & Robust-Covariance Econometric Estimator** *(e.g., Iteratively Reweighted Huber-White / Two-Stage GLS or Ridge-CV + Clustered Sandwich Estimator)*:
-   - Input: Natural base-R script using `crossprod`, `solve`, `chol`, `qr.solve`, `for` loops, 1-based matrix slicing, and a named `list(coef = ..., vcov = ..., residuals = ..., converged = ...)` return value.
-   - Required Outcomes:
-     - Hybrid inference cleanly disambiguates scalar tuning parameters from vectors/matrices and synthesizes a typed `Serialize`/`Deserialize` result struct.
-     - Emitted `.rs` passes `cargo clippy -- -D warnings` with zero `unwrap()`/`unsafe` and matches live R coefficients, residuals, and robust covariance matrix to $\le 10^{-11}$.
+### 5.3 10-Estimator Mature-R 3-Way Triangulation Suite (`crates/so-r2/tests/ecosystem_triangulation.rs` — 11 Tests)
+Every triangulation runs on the exact same dataset comparing **(1) Live Mature R Ground Truth** (`stats`, `MASS`, `survival`, live R QML) vs. **(2) `so-r2` Compiled Rust** (zero annotations, compiled under `rustc --edition 2024 --test -D warnings` with strict hygiene checks) vs. **(3) Existing StatOxide Domain Crates**:
 
-### 5.3 Workspace Policy Gates
-Once implemented in `crates/so-r2`, `make check` (`fmt`, `lint`, `deny`, `policy`) and `make test-rust` must pass with 0 violations across the entire workspace.
+| # | Estimator | Live R Ground Truth | `so-r2` AD / Lowering | Native Domain Crate | Verified Bound (`so-r2` vs. R) |
+| :-: | :--- | :--- | :--- | :--- | ---: |
+| 1 | OLS + HC3 Sandwich SE | `stats::lm` + exact HC3 | QR / contractions | `so-reg::OlsModel` | `< 1e-11` |
+| 2 | Weighted Least Squares | `stats::lm(..., weights = w)` | Weighted QR | `so-reg::WlsModel` | `< 1e-11` |
+| 3 | Poisson GLM (IRLS) | `stats::glm(poisson)` | Iterative IRLS | `so-reg::GlmModel` | `< 1e-10` |
+| 4 | Binomial Logistic GLM | `stats::glm(binomial)` | IRLS (`softplus`) &amp; **`ReverseGraph` AD** | `so-reg::GlmModel` | `< 1e-12` |
+| 5 | Huber Robust M-Estimator | `MASS::rlm(psi.huber)` | IRLS &amp; **`ForwardDual` AD** | `so-reg::RlmModel` | `< 1e-11` (IRLS) / `< 1e-8` (AD) |
+| 6 | Cox PH Partial Likelihood (Breslow) | `survival::coxph(breslow)` | Unannotated `optim` &rarr; **`ReverseGraph` AD** | `so-survival::CoxPhModel` | `< 1e-12` |
+| 7 | Weibull AFT Survival MLE | `survival::survreg(weibull)` | Unannotated `optim` &rarr; **`ReverseGraph` AD** | `so-survival::AftModel` | `< 1e-10` |
+| 8 | PCA via Thin SVD | `stats::prcomp(..., scale. = TRUE)` | `SvdSolver::factor_thin` | `so-multivar::Pca` | `< 1e-11` |
+| 9 | Linear Discriminant Analysis | `MASS::lda` | `logsumexp` + covariance | `so-multivar::LdaModel` | `< 1e-11` |
+| 10a | GARCH(1,1)-Normal QML | Live R analytical-grad QML | Recurrent-loop **`ReverseGraph` AD** | `so-tsa::GarchModel` | `< 1e-7` |
+| 10b | AR(2) Yule–Walker &amp; AR(1) MLE | `stats::ar.yw` &amp; `stats::arima(ML)` | Levinson–Durbin &amp; **`ReverseGraph` AD** | `so-tsa::{yule_walker, ArimaModel}` | `< 1e-11` (YW) / `< 1e-6` (AR(1)) |
+
+### 5.4 Workspace Policy Gates
+`crates/so-r2` passes `python3 tools/check_policy.py` (**5/5**), `cargo clippy --workspace --lib --no-deps -- -D warnings`, `cargo fmt --all -- --check`, `cargo deny check`, and `cargo test --workspace --exclude so-py` with zero violations.
 
 ---
 

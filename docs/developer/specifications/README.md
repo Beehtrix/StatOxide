@@ -19,7 +19,7 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 ## Specification Registry by Tier
 
 > [!NOTE]
-> **All 18 Workspace Crates Shipped (`0.4.0`):** All **7 Tier 1 Kernel (`kernel/`)** specifications and all **9 Tier 2 Modeling Domain (`domain/`)** specifications are authored, implemented, and verified across **597 live external oracle tests (0 failed, 0 xfailed, 0 skipped)** and **277 Rust tests**. Surface exposure contracts for the **2 Tier 3 Surface** crates (`statoxide` and `so-py`) are documented directly inside each kernel/domain crate specification alongside [Architecture Overview](../architecture/overview.md).
+> **19 Workspace Crates + Companion R Surface:** All **7 Tier 1 Kernel (`kernel/`)** and **9 Tier 2 Modeling Domain (`domain/`)** crates plus `statoxide` and `so-py` are **Shipped (`0.4.0`)** on crates.io &amp; PyPI. In Tier 3 (`surface/`), **`so-r2`** (`crates/so-r2/`, **21/21** tests incl. **10** mature-R 3-way triangulations) is **Implemented &amp; Verified (`0.4.0`, ready for crates.io)**, and companion repository **`EthanNOV56/r-statoxide`** (**14/14** domains, **545/545** `testthat` tests, `R CMD check` `0/0/0`) is **Implemented &amp; Verified** (launching via R-universe &amp; GitHub Releases; `R-multiverse` and future `so-capi` planned). Across the ecosystem, verification totals **300 Rust tests**, **26 Python unit/Arrow/surface tests**, **597 live Python/R oracles (`0` xfail)**, and **545 R `testthat` tests**.
 
 ### Tier 1 — Kernel (`kernel/`, 7 Crates)
 
@@ -47,14 +47,14 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 | `so-multivar` | [domain/so-multivar.md](domain/so-multivar.md) | W5 | **Shipped (`0.4.0`)** |
 | `so-bayes` | [domain/so-bayes.md](domain/so-bayes.md) | W5 | **Shipped (`0.4.0`)** |
 
-### Tier 3 — Surfaces (`surface/`, 2 Shipped Crates + 2 Planned `0.5.0` Designs)
+### Tier 3 — Surfaces (`surface/`, 3 Workspace Crates + Companion R Package)
 
 | Crate / Package | Surface Specification / Contract Reference | Release / Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | Feature gates & **753**-symbol `prelude` defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.4.0`)** |
-| `so-py` | **535** unique Python exports across **14** zero-copy submodules (`abi3-py311`), Arrow PyCapsule interop, sklearn callback bridge & `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.4.0`)** |
-| `r-statoxide` | [surface/r-statoxide.md](surface/r-statoxide.md) — Separate companion R package (`EthanNOV56/r-statoxide`, `savvy` + `{nanoarrow}`, zero-copy column-major matrices & NA validation, `so-formula` single truth, S3/`{broom}` + 14-module `so$` namespace, Polars-style R-universe/R-multiverse/prebuilt static archives) | `0.5.0` track | **Planned / Active Design** |
-| `so-r2` | [surface/so-r2.md](surface/so-r2.md) — Tier-3 independent sibling crate (`crates/so-r2`, `#![forbid(unsafe_code)]`, zero C/C++ build deps): pure-Rust R-to-Rust contributor compiler with zero-annotation `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` gradient lowering, and R-oracle parity test generation | `0.5.0` track | **Planned / Active Design** |
+| `statoxide` | Feature gates &amp; **753**-symbol `prelude` defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.4.0`, crates.io)** |
+| `so-py` | **535** unique Python exports across **14** zero-copy submodules (`abi3-py311`), Arrow PyCapsule interop, sklearn callback bridge &amp; `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 | **Shipped (`0.4.0`, PyPI)** |
+| `so-r2` | [surface/so-r2.md](surface/so-r2.md) — Tier-3 independent sibling crate (`crates/so-r2`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ build deps): pure-Rust R-to-Rust contributor compiler with zero-annotation `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual` incl. recurrent loops), and R-oracle parity test generation (**21/21** tests incl. **10** mature-R 3-way triangulations) | ADR-002 (`0.4.0`) | **Implemented &amp; Verified (ready for crates.io)** |
+| `r-statoxide` | [surface/r-statoxide.md](surface/r-statoxide.md) — Separate companion R package (`EthanNOV56/r-statoxide`, `savvy` + `{nanoarrow}`, zero-copy column-major matrices &amp; NA validation, `so-formula` single truth, S3/`{broom}` + **14/14**-module `so$` namespace, **545/545** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 | **Implemented &amp; Verified (launching via R-universe &amp; GitHub Releases; R-multiverse planned)** |
 
 ---
 

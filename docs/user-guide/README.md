@@ -1,9 +1,11 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide (`0.4.0`) User Guide**. StatOxide serves two peer audiences from a single pure-Rust numerical stack:
+Welcome to the **StatOxide (`0.4.0`) User Guide**. StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**753** curated `prelude` symbols across granular Cargo feature flags).
-- **Python practitioners** consuming the ultra-thin `abi3-py311` facade (`import statoxide as so`; **535** unique exported symbols across **14** submodules + `statoxide.bayes_dsl.Model` / `so.bayes_dsl`) with zero-copy NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**753** curated `prelude` symbols across granular Cargo feature flags; shipped on crates.io).
+- **Python practitioners** consuming the ultra-thin `abi3-py311` facade (`import statoxide as so`; **535** unique exported symbols across **14** submodules + `statoxide.bayes_dsl.Model` / `so.bayes_dsl`; shipped on PyPI) with zero-copy NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **14/14** domains verified across **545/545** `testthat` tests and `R CMD check` `0/0/0`, launching via R-universe &amp; GitHub Releases) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the 14-module `so$` namespace.
+- **Statistical contributors** running **`so-r2`** (`cargo install so-r2`, ready for crates.io) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
 
 ---
 
@@ -66,6 +68,27 @@ Optional extras in `py-statoxide/pyproject.toml` (for DataFrame interop and live
 
 All **14** native submodules are re-exported on `import statoxide as so`:
 `special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
+
+### R ([`r-statoxide`](https://github.com/EthanNOV56/r-statoxide))
+
+Install prebuilt binaries from StatOxide's R-universe channel (no local Rust toolchain required; set `Sys.setenv(LIBSTATOXIDE_BUILD = "true")` for an explicit Cargo source build):
+
+```r
+install.packages(
+  "statoxide",
+  repos = c("https://ethannov56.r-universe.dev", "https://cloud.r-project.org")
+)
+```
+
+`r-statoxide` exposes all **14** domains via both idiomatic top-level `so_*()` functions returning typed S3 objects (`summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `logLik`, `nobs`, `so_tidy`, `so_glance`) and the locked 14-module `so$<module>$<fn>()` namespace (`so$special` through `so$bayes`).
+
+### `so-r2` Contributor Compiler
+
+Install the pure-Rust R-to-Rust compiler CLI (`#![forbid(unsafe_code)]`, zero C/C++ dependencies, never links `libR`; ready for crates.io):
+
+```bash
+cargo install so-r2
+```
 
 ---
 
@@ -628,11 +651,72 @@ cmp = so.bayes.compare_models({"full": idata, "alt": idata_alt}, method="stackin
 
 ---
 
-## 6. Determinism, Thread Budgets & Error Handling
+## 6. R (`r-statoxide`) & `so-r2` Quickstarts
 
-- **Deterministic reproducibility:** Every stochastic routine (bootstrap, permutation, RF/GRF/GBDT, DoubleML cross-fitting, refuters, GMM-EM, NUTS/HMC/Slice/MH/SMC/ADVI/Pathfinder) takes an explicit `seed: u64` (Rust `SoRng` / Python `seed=...`) and produces deterministic outputs independent of Rayon thread count.
-- **Thread budgeting:** Set `RAYON_NUM_THREADS=4` to cap parallel worker threads on shared or memory-constrained hosts.
-- **Typed errors (no silent corruption):** Rust functions return `SoResult<T>` (`SoError` variants for invalid inputs, non-finite values, singular matrices, non-convergence, or non-identifiable models); Python raises `statoxide.StatOxideError` with the full Rust diagnostic message.
+### 6.1 Native R Workflows (`r-statoxide`)
+
+Because R matrices and `faer` matrices share column-major memory layout, dense numeric matrices and `data.frame` / `tibble` / `data.table` / `{nanoarrow}` inputs pass directly into Rust without copying or transposing, while `so-formula` guarantees identical design matrices across Rust, Python, and R:
+
+```r
+library(statoxide)
+
+set.seed(42)
+n <- 250L
+x1 <- rnorm(n); x2 <- rnorm(n)
+firm <- rep(seq_len(25L), each = 10L)
+year <- rep(seq_len(10L), times = 25L)
+d <- 0.5 * x1 - 0.3 * x2 + rnorm(n)
+y <- 1.0 + 2.0 * d + 0.4 * firm + 0.2 * year + x1 + rnorm(n, sd = 0.5)
+df <- data.frame(y = y, d = d, x1 = x1, x2 = x2, firm = firm, year = year)
+
+# Formula OLS (HC3) & 2-way HDFE Panel OLS with base S3 generics
+ols <- so_ols(y ~ d + x1 + x2, data = df, vcov = "HC3")
+fe  <- so_feols(y ~ d + x1 | firm + year, data = df, vcov = "Cluster", cluster = "firm")
+summary(ols); coef(fe); confint(fe)
+
+# Zero-copy column-major matrix escape hatch + 14-module `so$` namespace
+X <- cbind(x1, x2)
+dml <- so_dml_plr(y, d, X, ml_l = "gbdt", ml_m = "gbdt", n_folds = 5L, seed = 42L)
+pca <- so$multivar$pca(X, n_components = 2L)
+
+# Native Rust Bayesian PPL (`so_bayes_model`) + Rayon-parallel NUTS + PSIS-LOO
+m <- so_bayes_model()$
+  normal("mu", 0, 10)$
+  half_normal("sigma", 5)$
+  observe_normal("y", "mu", "sigma", rnorm(80L, mean = 3.0, sd = 1.2))
+idata <- so_sample_nuts(m, n_chains = 4L, n_warmup = 500L, n_draws = 500L, compute_log_lik = TRUE, seed = 42L)
+summary(idata); so_psis_loo(idata)
+```
+
+See the [r-statoxide Surface Specification](../developer/specifications/surface/r-statoxide.md) and [`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) for `{nanoarrow}` stream ingestion, explicit `NA` sentinel mapping (`missing = "omit" | "raise" | "propagate"`), and complete 14-domain documentation.
+
+### 6.2 Translating R Estimators with `so-r2`
+
+`so-r2` converts unmodified numerical R scripts paired with a runnable example into panic-free StatOxide Rust (`SoResult<T>`, zero `unwrap()` / `unsafe`), automatically lowering unannotated `optim(..., gr = NULL)` calls into analytical `so-autodiff` (`ReverseGraph` or `ForwardDual`) gradients and generating standalone offline R-oracle parity tests:
+
+```bash
+# 1. Capture runtime types, dimensions & 17-digit golden outputs via sandboxed Rscript
+so-r2 trace estimator.R --example example.R -o trace.json
+
+# 2. Translate completely offline from trace.json (auto ReverseGraph / ForwardDual AD)
+so-r2 translate estimator.R --trace trace.json \
+  -o estimator.rs --test-out estimator_oracle_test.rs \
+  --ad-mode auto --require-ad --rustfmt
+
+# 3. Contributor absorb workflow or end-to-end hygiene verification
+so-r2 absorb estimator.R --example example.R --target-crate so-reg --module my_estimator
+so-r2 verify estimator.R --example example.R --ad-mode auto --require-ad
+```
+
+See the [so-r2 Compiler Specification](../developer/specifications/surface/so-r2.md) for the complete R &rarr; StatOxide primitive lowering table, `--override name=type` flags, and diagnostics (`E001`–`E006`, `W001`–`W002`).
+
+---
+
+## 7. Determinism, Thread Budgets & Error Handling
+
+- **Deterministic reproducibility:** Every stochastic routine (bootstrap, permutation, RF/GRF/GBDT, DoubleML cross-fitting, refuters, GMM-EM, NUTS/HMC/Slice/MH/SMC/ADVI/Pathfinder) takes an explicit `seed: u64` (Rust `SoRng` / Python `seed=...` / R `seed = 42L`) and produces deterministic outputs independent of Rayon thread count.
+- **Thread budgeting:** Set `RAYON_NUM_THREADS=4` (or `options(statoxide.threads = 4L)` in R) to cap parallel worker threads on shared or memory-constrained hosts.
+- **Typed errors (no silent corruption):** Rust functions return `SoResult<T>` (`SoError` variants for invalid inputs, non-finite values, singular matrices, non-convergence, or non-identifiable models); Python raises `statoxide.StatOxideError` and R raises descriptive `savvy` errors with the full Rust diagnostic message.
 
 ---
 
@@ -641,5 +725,6 @@ cmp = so.bayes.compare_models({"full": idata, "alt": idata_alt}, method="stackin
 - [Project Overview, Capability Matrix & Benchmarks](../../README.md)
 - [Documentation Hub](../README.md)
 - [Architecture Overview](../developer/architecture/overview.md)
+- [ADR-002: Native R Surface & `so-r2` Compiler](../developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md)
 - [Crate Specifications](../developer/specifications/README.md)
 - [Algorithm Design Notes](../developer/algorithms/README.md)

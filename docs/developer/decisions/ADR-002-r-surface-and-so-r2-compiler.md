@@ -1,11 +1,14 @@
 # ADR-002: Native R Surface (`r-statoxide`) & Pure-Rust R-to-Rust Contributor Compiler (`so-r2`)
 
 > [!NOTE]
-> **Active Design (`0.5.0` Track — Not Yet Shipped):** StatOxide `0.4.0` ships all **18** workspace crates across `kernel` (7), `domain` (9), and `surface` (`statoxide` and `so-py`). Both initiatives defined in this ADR—the companion R package repository `EthanNOV56/r-statoxide` and the Tier-3 contributor compiler crate `crates/so-r2`—are **Planned / Active Design for the `0.5.0` track** and are not yet shipped.
+> **Implemented &amp; Verified Core Deliverables (`0.4.0` Core + `so-r2` + `r-statoxide` `14/14`):** StatOxide `0.4.0` ships **17 core crates** on crates.io plus the **`statoxide`** `abi3-py311` Python package on PyPI (5 wheels + sdist). Both primary deliverables of this ADR are now **implemented and verified**:
+> - **`crates/so-r2` (`0.4.0`, ready for crates.io — `cargo install so-r2`):** 19th workspace crate (`surface` tier, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps), passing **21/21** tests including a **10-estimator mature-R 3-way triangulation suite** against live R (`stats`, `MASS`, `survival`).
+> - **`EthanNOV56/r-statoxide` (`14/14` domains):** Companion R package (`savvy` + `{nanoarrow}`), passing **545/545** `testthat` tests and `R CMD check` (`0/0/0`), launching via `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static libraries.
+> - **Planned Next Steps:** `R-multiverse` community staging, progressive C99 ABI crate (`so-capi` / `statoxide.h`), optional standalone `so-r2-macros` helper, and optional CRAN submission remain planned.
 
-- **Status:** Accepted *(Active Design — `0.5.0` track)*
+- **Status:** Accepted &amp; Implemented *(Core deliverables verified; `R-multiverse` &amp; `so-capi` planned)*
 - **Date:** 2026-12-14
-- **Release Target:** `0.5.0`
+- **Release Target:** `0.4.0` ecosystem launch (`so-r2` + `r-statoxide`); `R-multiverse` &amp; `so-capi` planned post-launch
 - **License:** `MIT OR Apache-2.0` (see [LICENSE-MIT](../../../LICENSE-MIT) and [LICENSE-APACHE](../../../LICENSE-APACHE))
 - **Specifications:** [r-statoxide Surface Specification](../specifications/surface/r-statoxide.md) &bull; [so-r2 Compiler Specification](../specifications/surface/so-r2.md)
 
@@ -31,7 +34,7 @@ StatOxide extends the three-tier topology of [Architecture Overview](../architec
 1. **Single Pure-Rust Statistical Core Pillar:** All numerical linear algebra (`so-linalg` over `faer`), audited special functions (`so-special` over `libm`), distributions (`so-dist`), optimization (`so-optim`), automatic differentiation (`so-autodiff`), formula compilation (`so-formula`), and all 9 modeling domains live exclusively in the 16 pure-Rust `kernel` and `domain` crates. Zero statistical algorithms are ever duplicated inside language surfaces.
 2. **Shared Statistical Computation IR:** `so-formula`, `so-autodiff`, `so-dist`, and `so-optim` progressively serve as a language-neutral Statistical Computation IR shared by handwritten Rust estimators, the Bayesian PPL (`so-bayes`), and the `so-r2` R-to-Rust compiler back-end.
 3. **Zero-Copy Columnar & Matrix Interchange Across Languages:** Tabular interchange standardizes on the **Arrow C Data Interface** (`__arrow_c_array__` / `__arrow_c_stream__` in `so-py`; `{nanoarrow}` in `r-statoxide`), paired with direct zero-copy native array borrowing (`faer::MatRef` matches R's native column-major matrix memory layout without copying or transposing).
-4. **Progressive C-ABI Horizon (Reserved, Post-`0.5.0`):** A future Tier-3 surface crate (`so-capi`, exposing a versioned C99 header `statoxide.h` + Arrow C Data Interface ABI) is reserved for post-`0.5.0` adoption so Julia (`ccall`), C/C++, WebAssembly (`wasm32`), and DuckDB/database extensions can bind directly to the same Rust core without duplicating FFI logic.
+4. **Progressive C-ABI Horizon (Planned):** A future Tier-3 surface crate (`so-capi`, exposing a versioned C99 header `statoxide.h` + Arrow C Data Interface ABI) is reserved as a planned next step so Julia (`ccall`), C/C++, WebAssembly (`wasm32`), and DuckDB/database extensions can bind directly to the same Rust core without duplicating FFI logic.
 
 ```mermaid
 flowchart TD
@@ -46,9 +49,9 @@ flowchart TD
     subgraph Surfaces["Tier 3: Independent Sibling Surfaces & External Bindings"]
         Rust["statoxide (Rust Umbrella — Shipped 0.4.0)"]
         Py["so-py (PyO3 abi3-py311 + Arrow PyCapsule — Shipped 0.4.0)"]
-        R2["so-r2 (Pure-Rust R-to-Rust Compiler — Planned 0.5.0)"]
-        Rpkg["r-statoxide (Separate Repo: savvy + nanoarrow — Planned 0.5.0)"]
-        Capi["so-capi (statoxide.h C-ABI for Julia/WASM/DuckDB — Reserved Post-0.5.0)"]
+        R2["so-r2 (Pure-Rust R-to-Rust Compiler — Verified 0.4.0, Ready for crates.io)"]
+        Rpkg["r-statoxide (Separate Repo: savvy + nanoarrow — Verified 14/14, Launching via R-universe)"]
+        Capi["so-capi (statoxide.h C-ABI for Julia/WASM/DuckDB — Planned)"]
     end
 
     Dom --> Rust
@@ -64,14 +67,14 @@ flowchart TD
 
 ## Decision
 
-StatOxide adopts five locked architectural decisions for the `0.5.0` cycle:
+StatOxide adopts five locked architectural decisions:
 
 ### 1. Polars-Style Dual-Repository Topology
 
-- **Main Workspace (`https://github.com/EthanNOV56/StatOxide`):** Continues to host the 18 existing Rust/Python crates plus the new Tier-3 `surface` crate `crates/so-r2` (19 workspace crates once implemented).
+- **Main Workspace (`https://github.com/EthanNOV56/StatOxide`):** Hosts the **19** Rust/Python workspace crates: 7 `kernel`, 9 `domain`, and 3 independent `surface` crates (`statoxide`, `so-py`, and `crates/so-r2`).
 - **Companion R Package Repository (`https://github.com/EthanNOV56/r-statoxide`):** Hosts the R package with `DESCRIPTION` at the repository root, matching standard R tooling (`pak`, `remotes`, R-universe, R-multiverse) without introducing R `configure` scripts, generated `man/*.Rd` files, or binary release tags into the main Rust workspace.
-- **Dependency & Local Co-Development Contract:**
-  - `r-statoxide`'s `src/rust/Cargo.toml` declares versioned crates.io dependencies on `so-*` crates matching the target StatOxide release series.
+- **Dependency &amp; Local Co-Development Contract:**
+  - `r-statoxide`'s `src/rust/Cargo.toml` declares versioned crates.io dependencies on `so-*` crates matching the target StatOxide release series (`0.4.0`).
   - Contributors developing `StatOxide` and `r-statoxide` side-by-side wire local sibling checkouts (e.g., `../StatOxide/crates/so-core`, etc.) through uncommitted Cargo `[patch.crates-io]` overrides in local `.cargo/config.toml`—never committing absolute filesystem paths or git-URL dependencies.
 
 ### 2. `r-statoxide` FFI, Zero-Copy Memory, NA Validation & Dual-Layer R API
@@ -91,16 +94,16 @@ Full interface details are specified in [r-statoxide Surface Specification](../s
 
 ### 3. Polars-Style Prebuilt R Binary Distribution
 
-- **Distribution Channels:** `r-statoxide` distributes primarily through:
-  1. **`https://ethannov56.r-universe.dev`** (continuous and release binary repository for Linux, macOS, and Windows),
-  2. **`https://community.r-multiverse.org`** (community-curated release registry), and
-  3. **GitHub Releases prebuilt static Rust libraries** (`libstatoxide_r.a`).
+- **Distribution Channels:** `r-statoxide` distributes through:
+  1. **`https://ethannov56.r-universe.dev`** (launching: continuous and release binary repository for Linux, macOS, and Windows),
+  2. **GitHub Releases prebuilt static Rust libraries** (`libstatoxide_r.a`, launching), and
+  3. **`https://community.r-multiverse.org`** (planned: community-curated release registry).
 - **Prebuilt Cross-Compilation Matrix:** Automated GitHub Actions release builds publish static archives for:
   - Linux: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
   - macOS: `x86_64-apple-darwin`, `aarch64-apple-darwin`
   - Windows: `x86_64-pc-windows-gnu` (**MinGW-Rtools ABI**, matching Rtools on Windows; never MSVC).
 - **Checksummed Download & Source Fallback:** Release SHA-256 digests are tracked in `tools/lib-sums.tsv`. During `R CMD INSTALL`, `configure` / `configure.win` automatically downloads and SHA-256-verifies the matching static archive whenever `NOT_CRAN=true` or `MY_UNIVERSE` is set, and falls back deterministically to local `cargo build --release` when `LIBSTATOXIDE_BUILD=true` or no prebuilt target matches.
-- **CRAN Deferred Intentionally:** CRAN submission is deferred as an optional post-`0.5.0` milestone so StatOxide avoids MSRV downgrades, 5 MB vendored source-tarball restrictions, and offline-only build constraints during active feature development.
+- **CRAN Deferred Intentionally:** CRAN submission is deferred as an optional future milestone so StatOxide avoids MSRV downgrades, 5 MB vendored source-tarball restrictions, and offline-only build constraints during active feature development.
 
 ### 4. `so-r2`: Pure-Rust R-to-Rust Contributor Compiler & Verification Suite
 
@@ -115,7 +118,7 @@ Full compiler stages and primitive lowering rules are specified in [so-r2 Compil
 ### 5. Mechanical Governance & Honesty Continuity
 
 - Neither `r-statoxide` nor `so-r2` weakens any existing invariant in [tools/policy.toml](../../../tools/policy.toml), [tools/check_policy.py](../../../tools/check_policy.py), or [deny.toml](../../../deny.toml).
-- Documentation, release notes, and status matrices distinguish shipped `0.4.0` capabilities from `0.5.0` planned/in-progress work until each verification gate passes end-to-end.
+- Documentation, release notes, and status matrices distinguish shipped releases (`0.4.0` core on crates.io &amp; PyPI), implemented &amp; verified components (`so-r2` ready for crates.io; `r-statoxide` `14/14` launching via R-universe &amp; GitHub Releases), and planned next steps (`R-multiverse`, `so-capi`, optional CRAN).
 
 ---
 
@@ -128,7 +131,7 @@ Full compiler stages and primitive lowering rules are specified in [so-r2 Compil
 | **Using the full R `{arrow}` package instead of `{nanoarrow}`** | R's `{arrow}` package carries a heavy C++ `libarrow` build and runtime footprint. `{nanoarrow}` is a lightweight pure-C implementation of the exact Arrow C Data Interface (`ArrowSchema`/`ArrowArray`/`ArrowArrayStream`) with minimal install overhead. |
 | **Delegating R formulas to `stats::model.matrix`** | Splits formula semantics between R and Rust/Python, forfeits `fixest`-style multi-part HDFE/IV formulas, and breaks zero-leakage `FormulaEncoding` serialization and out-of-sample `predict()` parity. `so-formula` remains the single formula truth across all surfaces. |
 | **Targeting `x86_64-pc-windows-msvc` for Windows R binaries** | R on Windows is built with MinGW-w64 (Rtools). Linking MSVC static libraries into an Rtools GCC shared library causes CRT/ABI incompatibilities. `x86_64-pc-windows-gnu` matches Rtools natively. |
-| **Targeting CRAN immediately in `0.5.0`** | CRAN's 5 MB source tarball ceiling, older Rust MSRV constraints, and restrictions on downloading prebuilt binaries during install would distort core Rust architecture prematurely. R-universe + R-multiverse provide zero-friction binary installation immediately; CRAN remains a clean post-`0.5.0` option. |
+| **Targeting CRAN at initial launch** | CRAN's 5 MB source tarball ceiling, older Rust MSRV constraints, and restrictions on downloading prebuilt binaries during install would distort core Rust architecture prematurely. R-universe and GitHub Releases (with R-multiverse planned next) provide zero-friction binary installation immediately; CRAN remains a clean optional future milestone. |
 | **Linking `libR` inside `so-r2` to evaluate R in-process** | Violates StatOxide's zero-C-build-dep rule, requires local R development headers to compile `so-r2`, breaks `cargo install so-r2` portability, and introduces unsafe FFI into a pure-Rust compiler crate. Isolating `Rscript` as an optional subprocess keeps `so-r2` `#![forbid(unsafe_code)]` with zero C dependencies. |
 | **Mandatory manual R type annotations or LLM-only translation for `so-r2`** | Manual type annotations add friction on unmodified academic replication scripts; LLM-only translation is non-deterministic and lacks formal guarantees for 1-to-0 indexing, `so-autodiff` lowering, and oracle provenance. Zero-annotation `Rscript` tracing captures both types and golden oracles deterministically in one pass. |
 | **Embedding R proc-macros directly inside `kernel`/`domain` crates** | Hides generated numerical code from review, complicates `clippy`/policy audits, and couples production crates to compiler internals. Absorbing human-reviewed `.rs` source files preserves StatOxide's readability, auditability, and compile-time hygiene. |
@@ -156,31 +159,31 @@ Full compiler stages and primitive lowering rules are specified in [so-r2 Compil
 
 ## Policy & Governance Invariants
 
-When `crates/so-r2` is added to the `StatOxide` workspace, [tools/policy.toml](../../../tools/policy.toml) will be extended monotonically (never weakened) with:
+`crates/so-r2` is registered in [tools/policy.toml](../../../tools/policy.toml) monotonically (with zero weakened rules):
 
 - `[architecture.tiers]`: `so-r2 = "surface"`
 - `[architecture] independent_siblings`: `["statoxide", "so-py", "so-r2"]`
-- `[architecture] no_build_rs`: append `"so-r2"`
-- `[unsafe_audit] forbid_crates`: append `"crates/so-r2/src/lib.rs"`
-- `[strict_lint_ratchet] crates`: append `"crates/so-r2/src/lib.rs"`
+- `[architecture] no_build_rs`: includes `"so-r2"`
+- `[unsafe_audit] forbid_crates`: includes `"crates/so-r2/src/lib.rs"`
+- `[strict_lint_ratchet] crates`: includes `"crates/so-r2/src/lib.rs"`
 - `[architecture.heavy_deps]`: unchanged (`libm` stays isolated in `so-special`, `faer` in `so-linalg`, `pyo3`/`numpy` in `so-py`).
 
 In the companion repository `EthanNOV56/r-statoxide`:
 - License remains dual `MIT OR Apache-2.0`.
 - Any `unsafe` required solely by `{nanoarrow}` C Data Interface pointer import is isolated to a single audited `src/rust/src/arrow_bridge.rs` file with `// SAFETY:` comments, matching `crates/so-py/src/arrow_bridge.rs`.
-- CI gates `R CMD check`, `savvy-cli` codegen sync, SHA-256 `tools/lib-sums.tsv` verification, and live `testthat` parity tests against CRAN reference packages.
+- CI gates `R CMD check` (`0/0/0`), `savvy-cli` codegen sync, SHA-256 `tools/lib-sums.tsv` verification, and live `testthat` parity tests (`545/545` passing).
 
 ---
 
-## Phased Execution Plan (`0.5.0` Track)
+## Phased Execution Status
 
 | Phase | Scope | Key Deliverables & Gates | Status |
 | :---: | :--- | :--- | :---: |
-| **Phase 0** | **Design & Specifications** | ADR-002 accepted; caller-first specifications for `r-statoxide` and `so-r2` indexed in `docs/developer/`; `python3 tools/check_policy.py` passes 5/5. | **Active** |
-| **Phase 1** | **`so-r2` Compiler Core (`crates/so-r2`)** | Workspace & `tools/policy.toml` registration; 5-stage compiler (`tracer`, `parser`, `ir`, `autodiff_pass`, `codegen`); CLI (`trace`, `translate`, `absorb`, `verify`); dogfood translation & live-R parity verification of 2 real academic R estimators. | Planned |
-| **Phase 2** | **`r-statoxide` Foundation (`EthanNOV56/r-statoxide`)** | Repository bootstrap (`DESCRIPTION`, `savvy`, `{nanoarrow}`, `na_bridge`, `configure`/`configure.win`); zero-copy numeric/matrix/data.frame/Arrow ingestion; `so-formula` binding; Layer-1 S3 hierarchy (`so_fit`, `summary`, `coef`, `vcov`, `confint`, `predict`, `{broom}`) + core kernel/regression/panel bindings; `R CMD check` & `testthat` parity gates. | Planned |
-| **Phase 3** | **Full 14-Module R Namespace & Binary Distribution** | Complete `so$<module>$<fn>()` 14-module namespace parity with `so-py`; 5-target GitHub Actions static-library cross-compilation (including `x86_64-pc-windows-gnu` MinGW-Rtools) + `tools/lib-sums.tsv`; live `ethannov56.r-universe.dev` & `community.r-multiverse.org` onboarding. | Planned |
-| **Phase 4** | **`0.5.0` Stabilization & Post-`0.5.0` Horizon** | End-to-end Rust/Python/R cross-surface parity & benchmark verification; user guides for R and `so-r2`; post-`0.5.0` evaluation of `so-capi` (`statoxide.h`) and optional CRAN submission. | Planned |
+| **Phase 0** | **Design &amp; Specifications** | ADR-002 accepted; caller-first specifications for `r-statoxide` and `so-r2` indexed in `docs/developer/`; `python3 tools/check_policy.py` passes 5/5. | **Done** |
+| **Phase 1** | **`so-r2` Compiler Core (`crates/so-r2`)** | Workspace &amp; `tools/policy.toml` registration; 5-stage compiler (`tracer`, `lexer`/`parser`, `ir`, `autodiff_pass` with `ReverseGraph` + `ForwardDual` incl. recurrent loops, `codegen`); CLI (`trace`, `translate`, `absorb`, `verify`); **21/21** passing tests incl. **10-estimator mature-R 3-way triangulation** against `stats`/`MASS`/`survival`. | **Implemented &amp; Verified (`0.4.0`, ready for crates.io)** |
+| **Phase 2** | **`r-statoxide` Foundation (`EthanNOV56/r-statoxide`)** | Repository bootstrap (`DESCRIPTION`, `savvy`, `{nanoarrow}`, `na_bridge`, `configure`/`configure.win`); zero-copy numeric/matrix/data.frame/Arrow ingestion; `so-formula` binding; Layer-1 S3 hierarchy (`so_fit`, `summary`, `coef`, `vcov`, `confint`, `predict`, `so_tidy`/`so_glance`) + core kernel/regression/panel bindings; `R CMD check` `0/0/0`. | **Implemented &amp; Verified** |
+| **Phase 3** | **Full 14-Module R Namespace &amp; Binary Distribution** | Complete **14/14** domain coverage &amp; `so$<module>$<fn>()` namespace (**545/545** `testthat` tests, `R CMD check` `0/0/0`); GitHub Actions prebuilt static-library workflow (`tools/lib-sums.tsv`) &amp; `https://ethannov56.r-universe.dev` launch. | **Implemented &amp; Verified (Launching via R-universe &amp; GitHub Releases)** |
+| **Phase 4** | **R-multiverse, `so-capi` &amp; Post-Launch Horizon** | `https://community.r-multiverse.org` submission for `r-statoxide`; progressive C99 ABI crate (`so-capi` / `statoxide.h` for Julia/WASM/DuckDB); optional standalone `so-r2-macros` helper; optional CRAN evaluation. | **Planned** |
 
 ---
 

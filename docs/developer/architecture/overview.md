@@ -1,8 +1,8 @@
 # StatOxide Architecture Overview
 
-StatOxide (`0.4.0`) is a first-principles statistical computing ecosystem built in **Rust as a first-class library**, paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with its Rust extension crate in `crates/so-py/` and Python packaging in `py-statoxide/`). All **18 crates** across the three-tier topology are shipped in `0.4.0`.
+StatOxide (`0.4.0`) is a first-principles statistical computing ecosystem built in **Rust as a first-class library** (`statoxide`), paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with its Rust extension crate in `crates/so-py/` and Python packaging in `py-statoxide/`), a pure-Rust **R-to-Rust contributor compiler** (`so-r2` in `crates/so-r2/`), and a Polars-style companion native **R package repository** ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide), built on `savvy` + `{nanoarrow}`).
 
-This document defines the three-tier 18-crate topology, the zero-copy columnar data and Python interop model, the single-engine numerical and automatic differentiation architecture, and the unified API & surface synchronization contract.
+This document defines the three-tier **19-crate** workspace topology (plus the companion `r-statoxide` repository), the zero-copy columnar data and cross-language interop model, the single-engine numerical and automatic differentiation architecture, and the unified API &amp; surface synchronization contract.
 
 ---
 
@@ -12,17 +12,23 @@ StatOxide enforces a strict acyclic **three-tier** hierarchy:
 
 ```text
 Kernel (kernel)  ──▶  Modeling Domains (domain)  ──▶  Surfaces (surface)
+   7 crates                   9 crates                  3 workspace crates + companion r-statoxide
 ```
 
 - **Kernel (`kernel`, 7 crates):** Reusable mathematical, numerical, probabilistic, optimization, autodiff, formula, and zero-copy view primitives. Kernel crates never depend on modeling domains or language surfaces.
 - **Modeling Domains (`domain`, 9 crates):** Cohesive statistical, econometric, time-series, survival, multivariate, nuisance-learning, causal-inference, and Bayesian PPL domains. Domain crates depend on `kernel` and only explicitly whitelisted peer `domain` edges declared in [tools/policy.toml](../../../tools/policy.toml).
-- **Surfaces (`surface`, 2 crates):** Public distribution interfaces—`statoxide` (pure-Rust umbrella crate with granular Cargo features) and `so-py` (`crates/so-py/` + `py-statoxide/`, thin zero-copy PyO3 `abi3-py311` facade). Both are **independent sibling surfaces** binding directly to `kernel` and `domain` crates (neither depends on the other), and neither contains statistical math of its own.
+- **Surfaces (`surface`, 3 workspace crates + companion R repo):**
+  - `statoxide` — Pure-Rust umbrella crate with granular Cargo features (**shipped `0.4.0`** on crates.io).
+  - `so-py` (`crates/so-py/` + `py-statoxide/`) — Thin zero-copy PyO3 `abi3-py311` Python facade (**shipped `0.4.0`** on PyPI).
+  - `so-r2` (`crates/so-r2/`) — Pure-Rust `#![forbid(unsafe_code)]`, `no_build_rs`, zero-C-dep R-to-Rust contributor compiler with automatic `so-autodiff` gradient lowering (**implemented &amp; verified `0.4.0`**, ready for crates.io).
+  - [`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) — External companion R package repository (`savvy` + `{nanoarrow}`, **14/14** domains implemented &amp; verified, launching via R-universe &amp; GitHub Releases; `R-multiverse` and future `so-capi` remain planned).
+  - Workspace surfaces are **independent sibling surfaces** (`independent_siblings = ["statoxide", "so-py", "so-r2"]`) binding directly to `kernel` (and `domain`) crates rather than routing through one another, and language facades contain zero statistical math of their own.
 
 ---
 
-## 2. 18-Crate Dependency DAG
+## 2. 19-Crate Dependency DAG (+ Companion `r-statoxide`)
 
-The diagram below shows the shipped 18-crate architecture across all three tiers (delivered across Waves 0–5 and shipped in `0.4.0`).
+The diagram below shows the **19-crate** workspace architecture across all three tiers alongside the external companion R repository `EthanNOV56/r-statoxide`.
 
 ```mermaid
 flowchart TD
@@ -97,9 +103,11 @@ flowchart TD
         stats --> bayes
     end
 
-    subgraph S["Tier 3: Surfaces (surface — independent siblings)"]
+    subgraph S["Tier 3: Surfaces (surface — independent siblings + companion R repo)"]
         rust_facade["statoxide: Pure-Rust Umbrella Crate"]
         py_facade["so-py: Thin PyO3 abi3-py311 + Arrow/NumPy Facade"]
+        r2_compiler["so-r2: Pure-Rust R-to-Rust Compiler + AD Lowering"]
+        r_facade["r-statoxide (Companion Repo): savvy + nanoarrow R Package"]
 
         stats --> rust_facade
         reg --> rust_facade
@@ -120,14 +128,27 @@ flowchart TD
         learners --> py_facade
         causal --> py_facade
         bayes --> py_facade
+
+        core --> r2_compiler
+        r2_compiler -. "Absorb Reviewed .rs + R Oracle Tests" .-> D
+
+        stats --> r_facade
+        reg --> r_facade
+        panel --> r_facade
+        tsa --> r_facade
+        survival --> r_facade
+        multivar --> r_facade
+        learners --> r_facade
+        causal --> r_facade
+        bayes --> r_facade
     end
 ```
 
-> **Sibling & Isolation Guarantees (enforced by [tools/policy.toml](../../../tools/policy.toml)):** `statoxide` and `so-py` are enforced as `independent_siblings`—`so-py` binds directly to `kernel` and `domain` crates rather than routing through `statoxide`. `so-core` has zero workspace dependencies and no `build.rs`. Heavy dependencies are strictly isolated: `libm` → `so-special`, `faer` → `so-linalg`, and `pyo3`/`numpy` → `so-py`.
+> **Sibling &amp; Isolation Guarantees (enforced by [tools/policy.toml](../../../tools/policy.toml)):** `statoxide`, `so-py`, and `so-r2` are enforced as `independent_siblings`—none may depend on another. `so-core` and `so-special` have zero workspace dependencies, and all 7 kernel crates plus `so-r2` forbid `build.rs`. `#![forbid(unsafe_code)]` is enforced on 18 of 19 workspace crates (sole allowlisted FFI file: `crates/so-py/src/arrow_bridge.rs`). Heavy dependencies are strictly isolated: `libm` → `so-special`, `faer` → `so-linalg`, and `pyo3`/`numpy` → `so-py`.
 
-### Crate Responsibility Matrix (Shipped in `0.4.0`)
+### Crate Responsibility Matrix (19 Workspace Crates + Companion R Repo)
 
-| Tier | Crate | Primary Responsibilities | Shipped Wave |
+| Tier | Crate / Repo | Primary Responsibilities | Wave / Status |
 | :--- | :--- | :--- | :---: |
 | `kernel` | `so-core` | `SoError`/`SoResult`, zero-copy `ColumnView`/`TableView` & `Weights`, `MissingPolicy`, deterministic stream-splittable `SoRng`, unified inference/covariance/summary contracts | W1 |
 | `kernel` | `so-special` | Audited pure-Rust `libm`-backed special functions (gamma/beta/polygamma/erf/Bessel/Lambert $W$/Wright $\omega$/zeta/non-central tail CDFs & inverses, Gauss–Kronrod quadrature, Bluestein FFT); zero `statrs` | W1 |
@@ -145,8 +166,10 @@ flowchart TD
 | `domain` | `so-survival` | Kaplan–Meier (Greenwood/log-log CI, Brookmeyer–Crowley median, RMST), Nelson–Aalen, Fleming–Harrington, weighted/stratified Log-Rank & Trend test, Cox PH (Breslow/Efron/Exact ties, strata, time-varying Andersen–Gill, penalized Cox, Lin–Wei SEs, Schoenfeld/martingale residuals, `cox_zph_test`), Parametric AFT (6 families) & Royston–Parmar splines, Aalen–Johansen CIF & Fine–Gray competing risks, Fenwick Harrell/Uno $C$-index, IPCW Brier/IBS & time-dependent AUC | W5 |
 | `domain` | `so-multivar` | PCA/RandomizedPCA/PPCA/SparsePCA, FastICA, NIPALS PLS, EFA (ML/PAF/MinRes + rotations), regularized CCA, `lavaan`-syntax Structural Equation Modeling (RAM analytic gradients, Satorra–Bentler robust SEs, MIs), Hotelling $T^2$/MANOVA/Box's $M$/Mardia/HZ, LDA/QDA, parallel GMM-EM, Ledoit–Wolf/OAS/Graphical Lasso, Elliptical/Archimedean/Vine Copulas, Extreme Value Theory (GEV/GPD/return levels/MRL/Hill/Pickands) | W5 |
 | `domain` | `so-bayes` | Pure-Rust first-class PPL DSL (`ModelBuilder` &rarr; 3-tape `CompiledBayesModel`), Bijectors, Rayon-parallel dynamic multinomial NUTS/HMC/Slice/MH/SMC, Mean-Field & Full-Rank ADVI, multi-path Pathfinder, exact-HVP Laplace, rank-normalized $\hat{R}$, Bulk/Tail ESS, MCSE, HDI/ETI, BFMI, PSIS-LOO, WAIC, Stacking, Bayes Factors & Posterior Predictive Checks (PPC) | W5 |
-| `surface` | `statoxide` | Pure-Rust first-class umbrella crate re-exporting all 16 kernel/domain crates & **753** curated `prelude` symbols behind granular Cargo features (`kernel`, `domain`, `full`, and 15 per-crate flags) | W1–W5 |
-| `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) exposing **535** unique symbols across **14** submodules + `statoxide.bayes_dsl.Model` (`so.bayes_dsl`), zero-copy NumPy buffer & Arrow PyCapsule interop, GIL-free Rust execution, and optional Python `NuisanceLearner` callback adapter | W1–W5 |
+| `surface` | `statoxide` | Pure-Rust first-class umbrella crate re-exporting all 16 kernel/domain crates &amp; **753** curated `prelude` symbols behind granular Cargo features (`kernel`, `domain`, `full`, and 15 per-crate flags) | W1–W5 (**Shipped `0.4.0`**) |
+| `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) exposing **535** unique symbols across **14** submodules + `statoxide.bayes_dsl.Model` (`so.bayes_dsl`), zero-copy NumPy buffer &amp; Arrow PyCapsule interop, GIL-free Rust execution, and optional Python `NuisanceLearner` callback adapter | W1–W5 (**Shipped `0.4.0`**) |
+| `surface` | `so-r2` | Independent pure-Rust R-to-Rust contributor compiler (`crates/so-r2/`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps): sandboxed `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual` incl. recurrent loops) lowering, panic-free Rust codegen &amp; R-oracle parity tests | ADR-002 (**Implemented &amp; Verified `0.4.0`**, ready for crates.io) |
+| `surface` *(external)* | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`): zero-copy column-major R matrix borrowing (`faer::MatRef`), explicit R `NA` sentinel validation, `so-formula` single truth, S3/`{broom}` generics, and complete **14/14**-domain `so$` namespace | ADR-002 (**Implemented &amp; Verified `14/14`**; launching via R-universe &amp; GitHub Releases) |
 
 Dependency boundaries and forbidden crates are checked automatically by [tools/check_policy.py](../../../tools/check_policy.py) against [tools/policy.toml](../../../tools/policy.toml), while license and advisory rules are gated by [deny.toml](../../../deny.toml).
 
@@ -168,7 +191,13 @@ All statistical estimators consume borrowed columnar or matrix views:
 `so-py` targets **`abi3-py311`** for broad wheel compatibility across Python 3.11+ without per-minor-version rebuilds:
 1. **NumPy Buffer Protocol**: Contiguous 1D/2D `float64`/`int64`/`bool` NumPy arrays are borrowed zero-copy into Rust views; non-contiguous slices or non-`f64` numeric dtypes perform a single explicit conversion at the boundary.
 2. **Arrow PyCapsule Interface (`__arrow_c_array__` / `__arrow_c_stream__`)**: Any Arrow-compatible Python table or series—**Polars, PyArrow, or Arrow-backed Pandas**—transfers column buffers and null bitmaps directly across the C Data Interface with zero copies and **zero Python-side PyArrow runtime dependency**.
-3. **GIL Release & Rayon Parallelism**: Immediately after borrowing immutable pointers/slices from Python buffers, `so-py` releases the Python GIL so Rust numerical kernels and Rayon worker pools run with full multi-core concurrency.
+3. **GIL Release &amp; Rayon Parallelism**: Immediately after borrowing immutable pointers/slices from Python buffers, `so-py` releases the Python GIL so Rust numerical kernels and Rayon worker pools run with full multi-core concurrency.
+
+### R Zero-Copy Interop (`EthanNOV56/r-statoxide`)
+The companion R package uses **`savvy`** + pure-C **`{nanoarrow}`** (see [r-statoxide Specification](../specifications/surface/r-statoxide.md)):
+1. **Native Column-Major Matrix Parity**: R numeric vectors (`REALSXP`) borrow directly as `&[f64]` and column-major R matrices map directly into `so_linalg::mat_ref_col_major` (`faer::MatRef<'_, f64>`) with zero copy and zero transpose.
+2. **`{nanoarrow}` C Data Interface**: `data.frame`, `tibble`, `data.table`, and `{nanoarrow}` arrays/streams ingest into `so_core::TableView` with zero dependency on C++ `{arrow}`, isolating `unsafe` strictly to a single audited `arrow_bridge.rs`.
+3. **Explicit R `NA` Sentinel Hygiene**: R sentinels (`NA_real_`, `NA_integer_` = `i32::MIN`, `NA_logical_` = `i32::MIN`, `NA_character_`) are explicitly checked and mapped into `so_core::MissingPolicy` before any numerical kernel runs.
 
 ---
 
@@ -220,18 +249,21 @@ Where linear tabular specs are unnatural, StatOxide provides first-class domain 
 - **Probabilistic Programming DSL (`so-bayes`)**: Declarative random-variable graph compiled onto `so-autodiff` with automatic support bijectors, prior/posterior predictive sampling, and ArviZ-grade trace diagnostics.
 
 ### Surface Synchronization Contract
-All five vertical delivery waves (**Waves 1–5**, shipped in `0.4.0`) enforce strict surface parity:
+StatOxide enforces strict multi-surface parity across Rust, Python, and R:
 1. Every kernel and domain crate ships with a first-class Rust API, rustdoc, unit tests, and offline integration/oracle tests.
-2. `statoxide` exposes all 16 kernel and domain crates cleanly behind granular Cargo feature flags alongside **753** curated `prelude` symbols.
-3. `so-py` exposes **535** unique Python symbols across **14** submodules plus `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) over zero-copy NumPy/Arrow inputs, verified by AST-checked `.pyi` stubs (`py.typed`), **597 live oracle tests (0 xfail)**, and **5** `--release` benchmark scripts.
-4. Zero statistical algorithms are implemented exclusively in `so-py`.
+2. `statoxide` exposes all 16 kernel and domain crates cleanly behind granular Cargo feature flags alongside **753** curated `prelude` symbols (**shipped `0.4.0`**).
+3. `so-py` exposes **535** unique Python symbols across **14** submodules plus `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) over zero-copy NumPy/Arrow inputs, verified by AST-checked `.pyi` stubs (`py.typed`), **597 live oracle tests (`0` xfail)**, and **5** `--release` benchmark scripts (**shipped `0.4.0`**).
+4. `so-r2` (`crates/so-r2/`) translates unmodified R estimators into panic-free StatOxide Rust with automatic `so-autodiff` lowering and standalone R-oracle parity tests (**21/21** tests incl. **10** mature-R 3-way triangulations; **implemented &amp; verified `0.4.0`**, ready for crates.io).
+5. [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) exposes all **14/14** domains via S3/`{broom}` generics and the locked `so$` namespace over zero-copy column-major matrices, `so-formula`, and `{nanoarrow}`, verified by **545/545** `testthat` tests and `R CMD check` `0/0/0` (launching via R-universe &amp; GitHub Releases; `R-multiverse` and future `so-capi` planned).
+6. Zero statistical algorithms are implemented exclusively in `so-py` or `r-statoxide`.
 
 ---
 
 ## Related Documentation
 
 - [ADR-001: First-Principles Statistical Workspace](../decisions/ADR-001-first-principles-statistical-workspace.md)
+- [ADR-002: Native R Surface (`r-statoxide`) &amp; Pure-Rust R-to-Rust Compiler (`so-r2`)](../decisions/ADR-002-r-surface-and-so-r2-compiler.md)
 - [Verification & Oracle Parity Framework](verification-and-oracles.md)
-- [Crate Specifications](../specifications/README.md)
+- [Crate Specifications](../specifications/README.md) &bull; [so-r2 Spec](../specifications/surface/so-r2.md) &bull; [r-statoxide Spec](../specifications/surface/r-statoxide.md)
 - [Algorithm Design Notes](../algorithms/README.md)
 - [Developer Documentation](../README.md)

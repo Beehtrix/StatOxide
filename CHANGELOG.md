@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **[ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md) & Surface Specifications (`r-statoxide`, `so-r2`)**: Adopted the Polars-style dual-repository R surface architecture (`https://github.com/EthanNOV56/r-statoxide`), pure-Rust R-to-Rust contributor compiler (`crates/so-r2`), and reserved progressive C99 ABI horizon (`so-capi`, planned), backed by caller-first specifications in `docs/developer/specifications/surface/so-r2.md` and `docs/developer/specifications/surface/r-statoxide.md`.
+- **`so-r2` (`crates/so-r2/`, `surface` tier — 19th workspace crate, `0.4.0` ready for crates.io via `cargo install so-r2`)**: Pure-Rust R-to-Rust contributor compiler and golden oracle verification suite with `#![forbid(unsafe_code)]`, `no_build_rs`, and zero C/C++ build dependencies (never linking `libR`).
+  - **5-Stage Pipeline:** Zero-annotation sandboxed `Rscript --vanilla` runtime tracer (`so_r2::tracer`, 17-digit IEEE-754 `TraceArtifact`), pure-Rust span-tracked R lexer & Pratt/recursive-descent parser (`lexer`, `parser`), hybrid runtime-trace + static-AST type resolver & Typed Statistical IR (`ir`, checking 1-based → 0-based indexing, synthesizing typed result structs, lowering primitives onto `so-linalg`/`so-special`/`so-dist`/`so-optim`, and emitting span-located `SoR2Diagnostic` errors), automatic differentiation pass (`autodiff_pass`), and idiomatic zero-`unwrap()` / `SoResult<T>` Rust + offline golden parity test codegen (`codegen`).
+  - **Automatic `so-autodiff` Gradient Synthesis for `optim(..., gr = NULL)`:** Automatically audits objective purity and lowers unannotated R optimization objectives to compiled static reverse-mode `so_autodiff::GraphBuilder` (`ReverseGraph`, including recurrent time-series loops such as GARCH(1,1) QML) or forward-mode `so_autodiff::Dual` (`ForwardDual`, for piecewise-smooth objectives such as Huber M-estimation), wired directly into `so-optim`.
+  - **CLI Binary (`so-r2`):** Supports `trace`, `translate`, `absorb`, and `verify` subcommands with `--override`, `--ad-mode auto|forward|reverse|fd`, `--require-ad`, `--rtol`, `--atol`, and `--dry-run`.
+  - **21/21 Verified Tests & 10-Estimator Mature-R 3-Way Triangulation Suite:** 6 compiler unit/diagnostic/hardening tests, 4 live-R end-to-end dogfood tests, and 11 integration tests executing a 10-estimator 3-way triangulation against live R (`stats::lm`, `stats::glm`, `MASS::rlm`, `survival::coxph`, `survival::survreg`, `stats::prcomp`, `MASS::lda`, `stats::ar.yw`, `stats::arima`, and live R GARCH(1,1) QML) alongside `so-r2` compiled Rust (`rustc --edition 2024 --test -D warnings`) and native StatOxide domain crates (`so-reg`, `so-survival`, `so-multivar`, `so-tsa`), raising the workspace Rust suite to **300 tests**.
+- **Companion Native R Surface (`https://github.com/EthanNOV56/r-statoxide`, 14/14 domains implemented & verified)**: Separate R package repository built on `savvy` + `{nanoarrow}` (zero-copy column-major R matrix borrowing into `faer::MatRef`, explicit R `NA` sentinel validation, `so-formula` single-truth parsing, S3/`{broom}` generics, and the full 14-module `so$<module>$<fn>()` namespace), passing **545/545** `testthat` tests and `R CMD check` (`0` errors / `0` warnings / `0` notes), launching via `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static libraries (`R-multiverse` and `so-capi` remain planned next steps).
+
+### Changed
+- **Workspace Policy & Living Documentation (19 Crates):** Monotonically extended `tools/policy.toml` to register `so-r2` in Tier 3 (`surface`), `independent_siblings = ["statoxide", "so-py", "so-r2"]`, `no_build_rs`, `forbid_crates`, and `strict_lint_ratchet`; synced `README.md`, `AGENTS.md`, `crates/so-r2/README.md`, and `docs/**` for the 19-crate workspace and companion `r-statoxide` ecosystem.
+
 ## [0.4.0] - 2026-12-13
 
 ### Changed

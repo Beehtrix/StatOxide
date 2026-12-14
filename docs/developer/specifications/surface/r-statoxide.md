@@ -1,12 +1,12 @@
 # Surface Specification: `r-statoxide` (Native R Package)
 
 > [!NOTE]
-> **Planned / Active Design (`0.5.0` Track — Not Yet Shipped):** This specification defines the architecture, FFI memory contract, API surface, binary distribution pipeline, and verification gates for the companion public R package repository `https://github.com/EthanNOV56/r-statoxide`.
+> **Implemented &amp; Verified (`14/14` Domains — Launching via R-universe &amp; GitHub Releases):** The companion R package repository [`https://github.com/EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) implements all **14/14** StatOxide domains over `savvy` + `{nanoarrow}`, passing **545/545** `testthat` tests and `R CMD check` (`0` errors / `0` warnings / `0` notes). It is launching via `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static archives; `https://community.r-multiverse.org` staging and optional CRAN submission remain planned next steps.
 
 - **Tier:** `surface` (External Companion R Package Repository)
-- **Status:** Planned / Active Design (`0.5.0` track)
+- **Status:** Implemented &amp; Verified (`14/14` domains; launching via R-universe &amp; GitHub Releases; `R-multiverse` planned)
 - **Repository:** `https://github.com/EthanNOV56/r-statoxide` (R package name: `statoxide`)
-- **Distribution:** `https://ethannov56.r-universe.dev` &bull; `https://community.r-multiverse.org` &bull; GitHub Releases Prebuilt Static Archives
+- **Distribution:** `https://ethannov56.r-universe.dev` &amp; GitHub Releases Prebuilt Static Archives *(launching)* &bull; `https://community.r-multiverse.org` *(planned)*
 - **Related Design:** [ADR-002](../../decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Architecture Overview](../../architecture/overview.md) &bull; [Verification & Oracles](../../architecture/verification-and-oracles.md)
 
 ---
@@ -26,10 +26,10 @@
 - **Zero Statistical Algorithms in R or FFI Glue:** All estimation, optimization, linear algebra, variance-covariance computation, and inference live strictly in the Rust `so-*` crates.
 - **No Built-In DataFrame Engine:** Operates directly on base R `data.frame`, `{tibble}`, `{data.table}`, and `{nanoarrow}` streams.
 - **No C++ `{arrow}` Package Dependency:** Arrow interoperability uses lightweight pure-C `{nanoarrow}` exclusively.
-- **No Immediate CRAN Constraints:** CRAN submission is deferred post-`0.5.0` (no MSRV downgrades, no 5 MB vendored source-tarball compromises).
+- **No Immediate CRAN Constraints:** CRAN submission is deferred as an optional future milestone (no MSRV downgrades, no 5 MB vendored source-tarball compromises).
 
 ### Dual-Repo Dependency & Co-Development Contract
-- **Published Releases:** `src/rust/Cargo.toml` inside `r-statoxide` depends on versioned crates.io `so-*` crates (e.g., `so-core = "0.5"`, `so-reg = "0.5"`, etc.) matching the target StatOxide release.
+- **Published Releases:** `src/rust/Cargo.toml` inside `r-statoxide` depends on versioned crates.io `so-*` crates (matching the `0.4.0` core release series on crates.io).
 - **Local Sibling Co-Development:** When iterating across `StatOxide` and `r-statoxide` locally, developers place both checkouts as sibling directories (`../StatOxide` and `../r-statoxide`) and point `src/rust/.cargo/config.toml` (git-ignored) at relative `[patch.crates-io]` paths (`../StatOxide/crates/so-core`, etc.). Relative local overrides are never committed to tracked release manifests.
 
 ---
@@ -221,11 +221,11 @@ Every tagged release compiles and uploads `libstatoxide_r.a` (packaged as `libst
 
 ```tsv
 version	target	filename	sha256	url
-0.5.0	x86_64-unknown-linux-gnu	libstatoxide_r-0.5.0-x86_64-unknown-linux-gnu.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.5.0/libstatoxide_r-0.5.0-x86_64-unknown-linux-gnu.tar.xz
-0.5.0	aarch64-unknown-linux-gnu	libstatoxide_r-0.5.0-aarch64-unknown-linux-gnu.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.5.0/libstatoxide_r-0.5.0-aarch64-unknown-linux-gnu.tar.xz
-0.5.0	x86_64-apple-darwin	libstatoxide_r-0.5.0-x86_64-apple-darwin.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.5.0/libstatoxide_r-0.5.0-x86_64-apple-darwin.tar.xz
-0.5.0	aarch64-apple-darwin	libstatoxide_r-0.5.0-aarch64-apple-darwin.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.5.0/libstatoxide_r-0.5.0-aarch64-apple-darwin.tar.xz
-0.5.0	x86_64-pc-windows-gnu	libstatoxide_r-0.5.0-x86_64-pc-windows-gnu.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.5.0/libstatoxide_r-0.5.0-x86_64-pc-windows-gnu.tar.xz
+0.4.0	x86_64-unknown-linux-gnu	libstatoxide_r-0.4.0-x86_64-unknown-linux-gnu.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.4.0/libstatoxide_r-0.4.0-x86_64-unknown-linux-gnu.tar.xz
+0.4.0	aarch64-unknown-linux-gnu	libstatoxide_r-0.4.0-aarch64-unknown-linux-gnu.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.4.0/libstatoxide_r-0.4.0-aarch64-unknown-linux-gnu.tar.xz
+0.4.0	x86_64-apple-darwin	libstatoxide_r-0.4.0-x86_64-apple-darwin.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.4.0/libstatoxide_r-0.4.0-x86_64-apple-darwin.tar.xz
+0.4.0	aarch64-apple-darwin	libstatoxide_r-0.4.0-aarch64-apple-darwin.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.4.0/libstatoxide_r-0.4.0-aarch64-apple-darwin.tar.xz
+0.4.0	x86_64-pc-windows-gnu	libstatoxide_r-0.4.0-x86_64-pc-windows-gnu.tar.xz	<64-hex-sha256>	https://github.com/EthanNOV56/r-statoxide/releases/download/v0.4.0/libstatoxide_r-0.4.0-x86_64-pc-windows-gnu.tar.xz
 ```
 
 #### `configure` / `configure.win` Resolution Order
@@ -234,9 +234,9 @@ version	target	filename	sha256	url
 3. **Prebuilt Binary Auto-Download (`NOT_CRAN=true` or non-empty `MY_UNIVERSE`):** Detect host `(os, arch)` → locate exact row in `tools/lib-sums.tsv` → download via `curl` / R `download.file` → compute SHA-256 and assert exact equality (aborting immediately on mismatch!) → unpack `libstatoxide_r.a` into `src/rust/target/release/` → generate `src/Makevars` / `src/Makevars.win`.
 4. **Local Cargo Fallback:** If neither `NOT_CRAN=true` nor `MY_UNIVERSE` is set—or if the host architecture has no prebuilt entry—invoke local `cargo` (verifying `rustc >= 1.97`), otherwise fail cleanly with an actionable message pointing users to `install.packages("statoxide", repos = "https://ethannov56.r-universe.dev")`.
 
-### 5.3 R-universe & R-multiverse Distribution
+### 5.3 R-universe (Launching) &amp; R-multiverse (Planned) Distribution
 
-- **R-universe (`https://ethannov56.r-universe.dev`):** Managed via a `packages.json` entry referencing `https://github.com/EthanNOV56/r-statoxide`:
+- **R-universe (`https://ethannov56.r-universe.dev`, launching):** Managed via a `packages.json` entry referencing `https://github.com/EthanNOV56/r-statoxide`:
   ```json
   [
     {
@@ -246,14 +246,14 @@ version	target	filename	sha256	url
   ]
   ```
   R-universe automatically sets `MY_UNIVERSE`, builds Linux/macOS/Windows binary packages using the verified prebuilt static libraries, and renders pkgdown documentation.
-- **R-multiverse (`https://community.r-multiverse.org`):** Registered against tagged GitHub Releases (`v0.5.0+`). Complies with R-multiverse staging checks (OSI `MIT OR Apache-2.0` license, clean `R CMD check`, deterministic `testthat` suite, no unverified downloads when `NOT_CRAN` is unset).
-- **CRAN Status:** Explicitly deferred as an optional post-`0.5.0` milestone.
+- **R-multiverse (`https://community.r-multiverse.org`, planned):** Planned onboarding against tagged GitHub Releases once R-universe and GitHub Releases binaries are live. Designed for R-multiverse staging checks (OSI `MIT OR Apache-2.0` license, clean `R CMD check` `0/0/0`, deterministic `testthat` suite, no unverified downloads when `NOT_CRAN` is unset).
+- **CRAN Status:** Explicitly deferred as an optional post-launch milestone.
 
 ---
 
-## 6. Verification & Live R Oracle Gates
+## 6. Verification & Live R Oracle Gates (`545/545` `testthat`, `R CMD check` `0/0/0`)
 
-Every release and pull request in `EthanNOV56/r-statoxide` must clear five verification gates:
+`EthanNOV56/r-statoxide` implements all **14/14** domains and passes **545/545** `testthat` tests plus clean `R CMD check` (`0` errors, `0` warnings, `0` notes) across five verification gates:
 
 | Gate | Command / Mechanism | Acceptance Criteria |
 | :--- | :--- | :--- |

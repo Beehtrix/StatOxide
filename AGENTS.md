@@ -8,7 +8,7 @@ This document defines the non-negotiable engineering standards, architectural in
 
 ## 1. Project Identity & Zero-Legacy Policy
 
-- **Identity:** StatOxide is a first-principles statistical computing ecosystem built in **Rust as a first-class library**, paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with Rust extension crate in `crates/so-py/` and Python packaging/tests in `py-statoxide/`).
+- **Identity:** StatOxide is a first-principles statistical computing ecosystem built in **Rust as a first-class library** (`statoxide`), paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with Rust extension crate in `crates/so-py/` and Python packaging/tests in `py-statoxide/`), a pure-Rust **R-to-Rust contributor compiler** (`so-r2` in `crates/so-r2/`), and a Polars-style companion native **R package repository** (`EthanNOV56/r-statoxide`, built on `savvy` + `{nanoarrow}`).
 - **Reboot baseline:** Version `0.4.0` is the clean-slate rewrite public release baseline (superseding pre-reboot `0.3.0`, archived on `archive/v0.3.0-legacy` / `archive/v0.3-pre-reboot`, and legacy `v0.2`, archived on `archive/v0.2-final`).
 - **License:** Dual-licensed under `MIT OR Apache-2.0` (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
 - **Permanent zero-legacy rule:** Never introduce compatibility shims, deprecated wrappers, or parallel legacy paths. **Replace, don't append.**
@@ -18,7 +18,7 @@ This document defines the non-negotiable engineering standards, architectural in
 ## 2. Human-in-the-Loop & Honesty Discipline
 
 1. **Design before code:** Non-trivial API, crate, or algorithmic work starts with an ADR ([docs/developer/decisions/](docs/developer/decisions/README.md)), a crate specification ([docs/developer/specifications/](docs/developer/specifications/README.md)), or an algorithm design note ([docs/developer/algorithms/](docs/developer/algorithms/README.md)).
-2. **Strict honesty:** Never claim an unbuilt crate, unverified oracle parity, or unexecuted check as complete. Distinguish **Wave 0 active bootstrap** from **Waves 1–5 planned work** in every report, doc, and commit.
+2. **Strict honesty:** Never claim an unbuilt crate, unverified oracle parity, unshipped registry listing, or unexecuted check as complete. Distinguish **shipped `0.4.0` releases** (17 crates.io crates + PyPI `0.4.0`), **implemented & verified components** (`so-r2` ready for crates.io; companion `r-statoxide` 14/14 launching via R-universe & GitHub Releases), and **planned future work** (e.g., `R-multiverse`, `so-capi`) in every report, doc, and commit.
 3. **OSS-clean red line:** Never commit absolute local home-directory paths, personal email addresses, credentials, machine-specific artifacts, or temporary scratch files.
 4. **Link integrity red line:** Every relative markdown link in `README.md`, `AGENTS.md`, and `docs/**` must resolve to an existing tracked file. Use inline code formatting for planned future paths.
 
@@ -26,21 +26,23 @@ This document defines the non-negotiable engineering standards, architectural in
 
 ## 3. Three-Tier Architecture (`kernel` → `domain` → `surface`)
 
-StatOxide uses an 18-crate acyclic three-tier statistical computing topology (see [Architecture Overview](docs/developer/architecture/overview.md) and [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md)):
+StatOxide uses a **19-crate** acyclic three-tier statistical computing workspace topology (see [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), and [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md)), paired with the external companion R package repository `EthanNOV56/r-statoxide`:
 
 | Tier | Crates | Dependency Rule |
 | :--- | :--- | :--- |
-| **Kernel (`kernel`)** | `so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula` | May depend only on lower `kernel` crates; **never** on `domain` or `surface`. |
-| **Modeling Domains (`domain`)** | `so-stats`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes` | Depend on `kernel` and strictly whitelisted peer `domain` edges declared in [tools/policy.toml](tools/policy.toml). **Never** on `surface`. |
-| **Surfaces (`surface`)** | `statoxide` (pure-Rust umbrella crate), `so-py` (PyO3 `abi3-py311` facade: `crates/so-py/` + `py-statoxide/`) | Independent sibling surfaces: both depend directly on `kernel` and `domain`, never on each other (`independent_siblings`). Zero duplicated math. |
+| **Kernel (`kernel`, 7)** | `so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula` | May depend only on lower `kernel` crates; **never** on `domain` or `surface`. |
+| **Modeling Domains (`domain`, 9)** | `so-stats`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes` | Depend on `kernel` and strictly whitelisted peer `domain` edges declared in [tools/policy.toml](tools/policy.toml). **Never** on `surface`. |
+| **Surfaces (`surface`, 3)** | `statoxide` (pure-Rust umbrella crate), `so-py` (PyO3 `abi3-py311` facade: `crates/so-py/` + `py-statoxide/`), `so-r2` (pure-Rust R-to-Rust contributor compiler: `crates/so-r2/`) | Independent sibling surfaces (`independent_siblings = ["statoxide", "so-py", "so-r2"]`): depend directly on `kernel` (and `domain` for `statoxide`/`so-py`), never on each other. Zero duplicated math. |
 
 ### Structural Invariants
 
 - **Clean root kernel (`so-core`):** `so-core` has zero workspace dependencies and no `build.rs` (enforced by [tools/policy.toml](tools/policy.toml)).
-- **Independent sibling surfaces:** `so-py` binds directly to `kernel` and `domain` crates rather than depending on `statoxide`, keeping the Rust umbrella and Python extension decoupled.
-- **No toy built-in DataFrame:** Operate on zero-copy columnar/table views (`ColumnView`, `TableView`) in `so-core` and exchange data at the Python boundary via zero-copy NumPy buffers and Arrow PyCapsule (`__arrow_c_array__` / `__arrow_c_stream__`).
-- **Thin Python facade:** `so-py` (`crates/so-py/` + `py-statoxide/`) must contain **zero statistical algorithms**—only zero-copy marshaling, GIL release around Rust compute, optional Python `NuisanceLearner` callback bridging, and typed result wrappers.
-- **Vertical wave synchronization:** Each wave (W1–W5) delivers Rust first-class API + `statoxide` feature re-export + `so-py` binding + mature-ecosystem oracle verification + benchmarks as one closed vertical slice.
+- **Independent sibling surfaces:** `statoxide`, `so-py`, and `so-r2` are mutually independent siblings (`tools/policy.toml`); `so-py` binds directly to `kernel` and `domain` crates rather than depending on `statoxide`, and `so-r2` never depends on `statoxide` or `so-py`.
+- **Pure-Rust `so-r2` compiler invariants:** `crates/so-r2` enforces `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ build dependencies (never linking `libR`; `Rscript` is strictly an optional runtime subprocess), and the full workspace lint ratchet. Production `kernel`/`domain` crates absorb human-reviewed `.rs` output and never depend on `so-r2`.
+- **Polars-style companion R repository (`EthanNOV56/r-statoxide`):** Lives in a separate repository with `DESCRIPTION` at root, binds directly to published `so-*` crates via `savvy` + `{nanoarrow}` (zero duplicated statistical math, single-truth `so-formula`), and isolates any Arrow C Data Interface `unsafe` to a single audited `arrow_bridge.rs` file.
+- **No toy built-in DataFrame:** Operate on zero-copy columnar/table views (`ColumnView`, `TableView`) in `so-core` and exchange data at language boundaries via zero-copy NumPy buffers, Arrow PyCapsule (`__arrow_c_array__` / `__arrow_c_stream__` in `so-py`), and `{nanoarrow}` / column-major `faer::MatRef` (in `r-statoxide`).
+- **Thin language facades:** `so-py` and `r-statoxide` must contain **zero statistical algorithms**—only zero-copy marshaling, explicit missing-value/NA validation, thread/GIL safety around Rust compute, optional Python `NuisanceLearner` callback bridging, and typed result wrappers.
+- **Vertical wave synchronization:** Each wave/release delivers Rust first-class API + `statoxide` feature re-export + language surface bindings + mature-ecosystem oracle verification + benchmarks as one closed vertical slice.
 
 ---
 
@@ -51,7 +53,7 @@ Dependency boundaries are mechanically enforced by [tools/policy.toml](tools/pol
 - **Single authoritative linalg core:** `faer` (dense & sparse) is isolated exclusively inside `so-linalg`. Forbidden: `ndarray↔faer` copy loops, system BLAS/LAPACK (`blas-src`, `lapack-src`, `openblas-src`), `nalgebra`.
 - **Pure-Rust special functions:** `libm` is isolated inside `so-special`. Forbidden: `statrs`.
 - **Pure-Rust nuisance learners:** `so-learners` is 100% pure Rust. Forbidden: C/C++ ML FFI bindings (e.g., LightGBM/XGBoost/GRF C++ wrappers).
-- **FFI isolation:** `pyo3`, `numpy`, and Arrow C Data Interface bindings live exclusively inside `so-py`, never in `kernel`, `domain`, or `statoxide`.
+- **FFI isolation:** `pyo3`, `numpy`, and Arrow C Data Interface bindings live exclusively inside `so-py`, never in `kernel`, `domain`, `statoxide`, or `so-r2`. `so-r2` has zero C/C++ build dependencies and never links `libR`.
 - **Licenses & advisories:** All crates must pass `cargo deny check` under `MIT OR Apache-2.0`-compatible licensing rules in [deny.toml](deny.toml).
 
 ---
@@ -106,7 +108,7 @@ When executing multi-crate or cross-cutting waves with subagents:
 | [README.md](README.md) | Users & Contributors | Honest project overview, capability matrix by wave status, quickstart |
 | [CHANGELOG.md](CHANGELOG.md) | Users & Maintainers | Chronological record of shipped changes per version |
 | `AGENTS.md` (this file) | Engineers & AI Agents | Engineering red lines, delegation rules, build budgets, verification commands |
-| [docs/user-guide/](docs/user-guide/README.md) | End Users | Rust & Python usage guides (authored strictly for shipped features) |
+| [docs/user-guide/](docs/user-guide/README.md) | End Users | Rust, Python, R (`r-statoxide`), and `so-r2` usage guides (authored strictly for implemented features) |
 | [docs/developer/](docs/developer/README.md) | Contributors | Architecture, oracle verification, ADRs, crate specs, algorithm derivations |
 
 ---
