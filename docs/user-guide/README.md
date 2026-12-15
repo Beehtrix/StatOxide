@@ -2,9 +2,9 @@
 
 Welcome to the **StatOxide (`0.4.0`) User Guide**. StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**753** curated `prelude` symbols across granular Cargo feature flags; shipped on crates.io).
-- **Python practitioners** consuming the ultra-thin `abi3-py311` facade (`import statoxide as so`; **535** unique exported symbols across **14** submodules + `statoxide.bayes_dsl.Model` / `so.bayes_dsl`; shipped on PyPI) with zero-copy NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
-- **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **14/14** domains verified across **545/545** `testthat` tests and `R CMD check` `0/0/0`, launching via R-universe &amp; GitHub Releases) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the 14-module `so$` namespace.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**753** curated `prelude` symbols in `0.4.0` on crates.io, plus the implemented &amp; verified unreleased `infer` kernel module).
+- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **14** submodules + `statoxide.bayes_dsl.Model` shipped on PyPI in `0.4.0`, plus the implemented &amp; verified unreleased **`so.infer`** submodule) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **14/14** `0.4.0` domains + implemented &amp; verified unreleased **`so$infer`** = **15/15** locked domains verified via `R CMD check` `0/0/0`) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the locked `so$` namespace.
 - **Statistical contributors** running **`so-r2`** (`cargo install so-r2`, ready for crates.io) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
 
 ---
@@ -36,8 +36,8 @@ Available Cargo features in `crates/statoxide/Cargo.toml`:
 
 | Feature Group | Feature Flags | Re-exported Modules |
 | :--- | :--- | :--- |
-| **Umbrella** | `full` *(default)*, `kernel`, `domain` | All 16 kernel & domain crates + **753** curated `statoxide::prelude::*` symbols |
-| **Kernel** | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula` | `statoxide::{core, special, linalg, autodiff, optim, dist, formula}` |
+| **Umbrella** | `full` *(default)*, `kernel`, `domain` | All kernel &amp; domain crates + curated `statoxide::prelude::*` symbols |
+| **Kernel** | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` *(unreleased)* | `statoxide::{core, special, linalg, autodiff, optim, dist, formula, infer}` |
 | **Domains** | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` | `statoxide::{stats, reg, panel, tsa, learners, causal, survival, multivar, bayes}` |
 
 ### Python (`statoxide`)
@@ -66,8 +66,8 @@ Optional extras in `py-statoxide/pyproject.toml` (for DataFrame interop and live
 - `--extra causal-oracles` (`doubleml`, `econml`, `dowhy`)
 - `--extra bayes-oracles` (`pymc`, `arviz`)
 
-All **14** native submodules are re-exported on `import statoxide as so`:
-`special`, `dist`, `linalg`, `formula`, `optim`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
+All **14** `0.4.0` native submodules — plus the implemented &amp; verified unreleased **`infer`** submodule (15 total in the working tree) — are re-exported on `import statoxide as so`:
+`special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
 
 ### R ([`r-statoxide`](https://github.com/EthanNOV56/r-statoxide))
 
@@ -147,9 +147,9 @@ fit_pa = so.reg.fit_ols_formula("y ~ x + g", pa_tbl, vcov_kind="hc3")
 
 ---
 
-## 4. Kernel Recipes (`special`, `dist`, `linalg`, `formula`, `optim`)
+## 4. Kernel Recipes (`special`, `dist`, `linalg`, `formula`, `optim`, `infer`)
 
-All five numerical kernel submodules are directly accessible in both Rust (`statoxide::{special, dist, linalg, formula, optim}`) and Python (`so.{special, dist, linalg, formula, optim}`).
+All six exposed numerical kernel submodules are directly accessible across Rust (`statoxide::{special, dist, linalg, formula, optim, infer}`), Python (`so.{special, dist, linalg, formula, optim, infer}`), and R (`so${special, dist, linalg, formula, optim, infer}`). (`infer` is implemented and verified in the working tree and pending the next release.)
 
 ### 4.1 Special Functions, Quadrature & Bluestein FFT (`special`)
 
@@ -306,6 +306,73 @@ y_en = 2.0 * X_en[:, 0] - 1.5 * X_en[:, 1] + rng.normal(scale=0.5, size=100)
 lam_max = so.optim.compute_lambda_max(X_en, y_en, alpha=0.5)
 path = so.optim.solve_elastic_net_path(X_en, y_en, lambdas=np.geomspace(lam_max, lam_max * 0.01, 20), alpha=0.5)
 ```
+
+### 4.6 Composable First-Order Inference (`infer`, Implemented &amp; Verified, Unreleased)
+
+`so-infer` propagates per-unit first-order signed influence contributions across shared, subsetted, or partially overlapping samples linked by unique integer unit IDs. Fit each leaf estimator once, combine scalars algebraically (`+`, `-`, `*`, `/`, including constants), and switch between raw heteroskedasticity-robust (`hc0`) and uncorrected one-way cluster-robust (`cr0`) variance designs **without refitting** or computing full joint parameter covariance matrices.
+
+**Rust (`statoxide::infer`):**
+```rust
+use statoxide::infer::{InferenceRequest, InferenceVcov, Sample};
+use statoxide::reg::OlsModel;
+use statoxide::stats::mean_estimate;
+
+let sample = Sample::new(&unit_ids, Some(&cluster_ids))?;
+let rows = sample.rows();
+let a = OlsModel::estimate_formula(&rows, &table.as_view(), "y7 ~ t", "t")?;
+let b = OlsModel::estimate_formula(&rows, &table.as_view(), "y30 ~ t", "t")?;
+let ctrl_rows = rows.filter(&is_control)?;
+let m = mean_estimate(&ctrl_rows, &late_control)?;
+
+let lift = b.try_sub(&a)?.try_div(&m)?;
+let hc0 = lift.infer(&InferenceRequest::new(InferenceVcov::Hc0))?;
+let cr0 = lift.infer(&InferenceRequest::new(InferenceVcov::Cr0))?;
+let audit = lift.explain(&InferenceRequest::new(InferenceVcov::Cr0))?;
+```
+
+**Python (`statoxide.infer`):**
+```python
+import statoxide as so
+
+# df may be a Polars DataFrame, PyArrow Table, Pandas DataFrame, or dict[str, array]
+s = so.infer.sample(df, unit="id", cluster="site")
+a = s.ols("y7 ~ t", term="t")
+b = s.ols("y30 ~ t", term="t")
+m = s.mean("late", where="control")
+
+lift = (b - a) / m
+hc0 = lift.infer(vcov="hc0")             # raw HC0 normal inference (no refit)
+cr0 = lift.infer(vcov="cr0")             # uncorrected one-way CR0 (no refit)
+audit = lift.explain(vcov="cr0")         # support, leaves, denominator checks, diagnostics
+
+# External producer escape hatch (already-scaled signed unit contributions):
+custom = s.from_contributions(value=r_hat, signed=signed_contrib, label="custom_ratio")
+```
+
+**R (`so$infer` &amp; `so_infer_*()`):**
+```r
+library(statoxide)
+
+s <- so$infer$sample(df, unit = "id", cluster = "site")
+a <- so$infer$ols(s, y7 ~ t, term = "t")
+b <- so$infer$ols(s, y30 ~ t, term = "t")
+m <- so$infer$mean(s, "late", where = "control")
+
+lift <- (b - a) / m
+hc0 <- so$infer$infer(lift, vcov = "hc0")
+cr0 <- so$infer$infer(lift, vcov = "cr0")
+audit <- so$infer$explain(lift, vcov = "cr0")
+```
+
+> [!IMPORTANT]
+> **Scope, Statistical Assumptions &amp; Limitations (`so-infer` first slice):**
+> 1. **Inference contract:** Explicit `vcov` is always required (`"hc0"` or `"cr0"` only). Outputs are **pointwise two-sided first-order asymptotic normal** intervals and tests with **zero finite-sample corrections** (no `HC1`–`HC4`, no `CR1`/`CR2`/Satterthwaite $t$, no `G/(G-1)` cluster adjustment, no HAC, no simultaneous/post-selection coverage, and no automatic causal identification claim).
+> 2. **Built-in producers:** First-slice native producers are full-rank OLS (`ols` / `ols_xy`; raw numeric formula subset without `.`, interactions, transforms, FE, IV, or categorical predictors) and sample means (`mean` / `mean_values`), plus `from_contributions` for custom external producers.
+> 3. **Missingness &amp; strict boundary checks:** `so-infer` enforces strict `MissingPolicy::Raise` on selected rows of referenced columns (applied *after* full table shape, unit ID order, and non-missing logical `where` validation, matching explicit `filter`). NumPy `MaskedArray`, ragged R named lists, and boolean-as-numeric coercions are explicitly rejected.
+> 4. **Typed non-regular outcomes &amp; numerical diagnostics:** Exact cancellation returns `status = "degenerate"` (`std_error = 0.0`, absent CI/statistic/p-value as `None`/`NULL`); random denominators whose $(1-\alpha)$ normal CI crosses zero return `status = "unstable_denominator"`; single-cluster arms fail `cr0` with `InsufficientObservations` while keeping `hc0` available. Always read `statistic`, `p_value`, `log_p_value`, `half_width`, `ci_resolution_loss`, `p_value_underflow`, and `diagnostics` verbatim (do not recompute $z$ from the rounded `f64` point estimate when two-part center diagnostics are present).
+> 5. **Indexing &amp; memory model:** Array `ols_xy(..., term_index)` is **0-based** in Rust/Python and **1-based** in R. Extracted `Estimate` handles own purely Rust state and survive dropping source tables and `Sample` handles. Dense `float64` NumPy arrays on `mean_values`/`ols_xy` borrow without copying; tabular Arrow/dict paths perform chunk-wise `f64` copies during ingestion and per-column collection on row selection.
+
+See [ADR-003](../developer/decisions/ADR-003-composable-inference.md), [so-infer Specification](../developer/specifications/kernel/so-infer.md), and [Influence Functions Derivation](../developer/algorithms/kernel/influence-functions.md) for mathematical details.
 
 ---
 
@@ -726,5 +793,6 @@ See the [so-r2 Compiler Specification](../developer/specifications/surface/so-r2
 - [Documentation Hub](../README.md)
 - [Architecture Overview](../developer/architecture/overview.md)
 - [ADR-002: Native R Surface & `so-r2` Compiler](../developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md)
+- [ADR-003: Composable First-Order Inference (`so-infer`)](../developer/decisions/ADR-003-composable-inference.md)
 - [Crate Specifications](../developer/specifications/README.md)
 - [Algorithm Design Notes](../developer/algorithms/README.md)

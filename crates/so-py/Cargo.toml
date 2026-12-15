@@ -22,6 +22,7 @@ so-causal.workspace = true
 so-core.workspace = true
 so-dist.workspace = true
 so-formula.workspace = true
+so-infer.workspace = true
 so-learners.workspace = true
 so-linalg.workspace = true
 so-multivar.workspace = true

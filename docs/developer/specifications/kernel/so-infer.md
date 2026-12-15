@@ -1,0 +1,100 @@
+# Proposed contract for so-infer
+
+[First task](../../architecture/autoinference-start.md) · [ADR-003](../../decisions/ADR-003-composable-inference.md) · [Delivery plan](../../architecture/autoinference-plan.md) · [Equations and exact fixtures](../../algorithms/kernel/influence-functions.md)
+
+**Design status.** This is the proposed first implementation. All names and examples below describe future behavior. The acceptance tests define the semantics across languages.
+
+## 1. Scope and non-goals
+
+One root sample, one row per unit, optional one-way cluster labels, explicit subsets, unweighted means and full-column-rank OLS coefficients. Scalar arithmetic covers finite constants, unary negation, addition, subtraction, multiplication and division. Inference is pointwise, first order, two-sided and asymptotically normal. GLMs require a later implementation decision.
+
+Exclude survey weights, repeated rows per unit, independent or partially linked *roots*, time dependence, multi-way clustering, small-sample corrections, resampling, implicit imputation and post-selection inference. HC0 and one-way CR0 operate on the same contributions. All other variance requests must fail explicitly.
+
+### The first user program
+
+```python
+# Proposed Python. The caller supplies y30, y7, late, t, id, site and control.
+s = so.infer.sample(df, unit="id", cluster="site")
+a = s.ols("y7 ~ t", term="t")
+b = s.ols("y30 ~ t", term="t")
+m = s.mean("late", where="control")
+lift = (b - a) / m
+
+out = lift.infer(vcov="cr0", alpha=0.05)
+audit = lift.explain(vcov="cr0")
+```
+
+Here `control` is a Boolean column and `late` is a numeric column. No expression parser is required. The [eight-unit fixture](../../algorithms/kernel/influence-functions.md) gives `out.estimate = 0.5` and `out.std_error = sqrt(13/128)`. With `vcov="hc0"` the expected SE is `sqrt(1/8)`. Require an explicit variance choice so a cluster design cannot be silently ignored. Both requests reuse the same estimate without refitting.
+
+## 2. Public Rust contract
+
+The following is a signature sketch. All fallible operations return `SoResult`. Exact ownership syntax may vary. Keep constructors checked and the root token private.
+
+```text
+so_infer
+  Sample::new(unit_ids, optional_cluster_ids)               -> Sample
+  sample.rows()                                             -> Rows
+  sample.select(unit_ids_in_input_order)                    -> Rows
+  rows.filter(mask)                                         -> Rows
+  Estimate::from_contributions(rows, value, signed, label)  -> Estimate
+  estimate.try_add / try_sub / try_mul / try_div(rhs)        -> Estimate
+  estimate.try_neg()                                       -> Estimate
+  estimate.infer(request)                                  -> Inference
+  estimate.explain(request)                                -> Explanation
+
+so_stats
+  mean_estimate(rows, y)                                   -> Estimate
+
+so_reg
+  OlsModel::estimate(rows, x, y, column_index)               -> Estimate
+  OlsModel::estimate_formula(rows, table, formula, term)     -> Estimate
+```
+
+- `Sample` owns the unique root ID index and optional root-aligned cluster codes. Clones share a private allocation identity. Creating another sample from identical input starts another root. No global registry, pointer serialization or inference of independence.
+- `Rows` maps local order to the root and carries the shared identity. Selection may reorder. Filtering composes with the current selection. Require exact length and unique, known IDs. When accepting a subset of table rows, verify the ID column against its `Rows` map. For array input require an explicit map and matching lengths.
+- `Estimate` owns or shares immutable Rust data. Each leaf owns one finite contribution per selected ID and a support map. A custom Rust producer must document its estimating equation, sign, scaling, selection and assumptions. Its label is descriptive only. Different leaves can have the same label. Reuse of a leaf preserves identity. Constants inherit the expression's root and have zero contribution.
+- `Estimate::from_contributions` is the external extension point. Validate length, finite values, root mapping and at least two selected units. Record the centering residual and the producer's provenance. The caller remains responsible for statistical validity. Raw scores, unscaled influence functions, SEs and covariance matrices cannot substitute for contributions.
+- Check source compatibility before arithmetic. Scatter local contributions once into root order. Apply the [scalar rules](../../algorithms/kernel/influence-functions.md) directly and return an owned estimate. Keep the vector representation private. Reuse immutable Rust buffers when cloning. Do not require an expression compiler, solver tape or model-wide influence matrix.
+- Carry the union of supports and the original selected counts through arithmetic. Preserve every random denominator's value, label and shared contribution buffer through later operations, including cancellation. These checks depend on the eventual variance method and level. A compact list suffices. Deduplicate shared entries by identity.
+- `InferenceRequest` requires `HC0` or `CR0` and defaults to `alpha=0.05` and `null=0`. Only CR0 uses the root cluster mapping. One shared primitive does the raw cluster sums. Do not interpret `VcovKind::Clustered.groups` as a membership vector. Keep the regression correction factor out of CR0.
+
+### Results and audit trail
+
+| Object | Required fields |
+| --- | --- |
+| `Inference` | `estimate`, optional `std_error`, optional `conf_int` using `so_core::ConfInt`, optional `statistic` and `p_value`, `status`, `alpha`, `null`, variance method, reference law and diagnostics |
+| `Explanation` | Leaf labels and selected counts, root count, union size, cluster count on the union when available, correction policy, denominator checks, assumptions and producer diagnostics |
+
+Use the same request defaults and validation for `explain` and `infer`. Report which inputs were checked and which assumptions the caller must defend. Include independent units for HC0 or independent clusters and a many-cluster approximation for CR0. Never refit or return raw IDs or outcome data. Numeric summaries are detachable. A lift displayed as `5%` has numeric value `0.05` on every surface.
+
+## 3. Numerical invariants and failure semantics
+
+- First support nonmissing integer unit and cluster keys with lossless conversion. Keep a separate missingness check at each boundary. A root ID must be unique. Repeated cluster labels are expected. A selector is a Boolean mask or explicit IDs. Null selectors and unknown IDs fail. No automatic joins by row position across roots.
+- Use `MissingPolicy::Raise` for this API. Require explicit selection before fitting. Direct arrays and the formula path must agree. Use [DesignMatrix.kept_rows](../../../../crates/so-formula/src/matrix.rs) to compose row lineage at materialization time. A future explicit omission policy needs new selection tests. Only raw numeric terms and intercepts enter the first formula subset. Reject offsets, learned transformations and special terms until their linearizations are specified.
+- OLS requires $m>p$ and rank $p$. Use one fitted design, coefficient and residual order throughout. Capture the selected term before releasing design storage. Formula names must resolve uniquely. The underlying regression API may allow aliased columns. The new inference producer rejects them.
+- Use the [signed-contribution convention](../../algorithms/kernel/influence-functions.md). Define active support as the union of declared leaf supports independent of residual values. CR0 requires at least two represented clusters for each participating leaf. A full root with several clusters cannot rescue a selected subgroup in one cluster.
+- Reject exact zero before division. For a random denominator, at inference check whether its absolute value is at most the requested normal critical value times its SE. If so, return `UnstableDenominator` with a finite point value only and identify the denominator. This takes priority over a degenerate final contrast. Known nonzero constants require no check.
+- For a finite regular result return `Ok`. A zero contribution norm returns `Degenerate` with SE zero, no test and no interval. Never turn absent fields into NaN. Flag numerical underflow separately from an exact zero. Do not guess that a tiny nonzero SE is zero.
+
+| Failure | Rust outcome |
+| --- | --- |
+| Mixed roots, invalid IDs or mask, unknown term, invalid level, exact zero denominator, CR0 without labels | `InvalidInput` with operation and reason |
+| Wrong buffer length, missing or infinite numeric input | `DimensionMismatch` or `NonFiniteInput` |
+| Too few units, residual degrees of freedom or active clusters | `InsufficientObservations` |
+| Aliasing or singular sensitivity | `SingularMatrix` |
+| Unconverged iterative fit | `ConvergenceFailure` |
+| Overflow, nonfinite derivative or unusable numerical solution | `NumericalInstability` |
+| Unsupported estimator, design, formula or variance mode | `UnsupportedOperation` or `FormulaError` for a parse failure |
+
+Use [existing SoError variants](../../../../crates/so-core/src/error.rs). Keep diagnostics stable enough to compare by category across languages. No fallback to independent estimates, classical covariance, naive bootstrap or repaired singular matrices.
+
+## 4. Surface exposure
+
+- **Rust.** Add `statoxide::infer` gated by `infer` in the kernel set. The feature alone exposes the protocol. Enable `stats` and `reg` for their producers. Test each feature combination with defaults off and under `full`. Consumers may also depend directly on `so-infer`.
+- **Python.** Add `so.infer` and typed native `Sample`, `Estimate` and result objects. Register the extension and the package import, stubs, arithmetic including reverse scalar operators, `StatOxideError` mapping and surface coverage. Support `s.select(ids)`, formula and matrix calls. For arrays use `s.ols_xy(x, y, term_index=i)` in selected order with a zero-based index.
+- **R.** In the companion package expose `so$infer$sample`, `select`, `ols`, `ols_xy`, `mean`, `infer` and `explain` under that module. Use S3 `Ops` forwarding to native handles. Convert one-based R indices at the boundary. Report missing optional results using `NULL`. Verify the locked namespace, documentation and wrapper generation.
+- **Ownership.** Let each table wrapper retain its language owner while building leaves. Reborrow through the existing bridge for each operation, check keys, and require immutable data during the analysis. After extraction retain only Rust-owned state in an estimate. No borrowed foreign buffer may outlive its owner. A result must still work after dropping the table and sample wrapper. Run only native work with the GIL released. Bindings perform no statistical arithmetic.
+
+## 5. Oracle verification plan
+
+The acceptance matrix in the [implementation plan](../../architecture/autoinference-plan.md) is normative. Use the [mathematical fixtures](../../algorithms/kernel/influence-functions.md) and [project tolerance policy](../../architecture/verification-and-oracles.md). Each surface must reproduce both designs, both overlapping-fit examples and failure categories. Include a separate Rust integration consumer that constructs an estimate through the public protocol alone and composes it with an OLS coefficient.

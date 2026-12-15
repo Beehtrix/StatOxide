@@ -6,7 +6,7 @@
 
 use std::f64::consts::PI;
 
-use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoRng, Table, VcovKind};
+use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoError, SoRng, Table, VcovKind};
 use so_linalg::{Mat, mat_from_row_major};
 use so_optim::CoordinateDescentConfig;
 use so_special::{expit, norm_cdf};
@@ -1190,4 +1190,831 @@ fn gls_robust_vcov_matches_wls_and_hurdle_negbin_converges() {
     assert!(hfit.converged);
     assert!(hfit.log_likelihood.is_finite() && hfit.log_likelihood < 0.0);
     assert!(hfit.alpha.unwrap() > 1e-4);
+}
+
+#[test]
+fn one_way_cluster_vcov_matches_exact_raw_and_ssc_eight_row_fixture() {
+    // 8-row exact fixture from `docs/developer/algorithms/kernel/influence-functions.md`:
+    // y7 ~ 1 + t with 4 clusters `site = [8, 8, 2, 2, 7, 7, 3, 3]`.
+    let t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let y7 = [4.0, 5.0, 8.0, 9.0, 6.0, 10.0, 10.0, 12.0];
+    let site = [8usize, 8, 2, 2, 7, 7, 3, 3];
+    let x = Mat::from_fn(8, 2, |i, j| if j == 0 { 1.0 } else { t[i] });
+
+    let fit = OlsModel::fit(x.as_ref(), &y7, None).unwrap();
+    assert!((fit.coefficients[1] - 2.0).abs() < 1e-12);
+
+    // HC0 slope variance = 46/16 = 23/8.
+    let hc0 = fit
+        .with_vcov(x.as_ref(), &VcovRequest::new(VcovKind::HC0, fit.df_resid))
+        .unwrap();
+    assert!((hc0.vcov[(1, 1)] - 46.0 / 16.0).abs() < 1e-12);
+
+    // Uncorrected one-way CR0 slope variance = 6/16 = 3/8.
+    let req_cr0 = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 0,
+            small_sample_correction: false,
+        },
+        fit.df_resid,
+    )
+    .with_cluster(ClusterSpec::OneWay(&site));
+    let cr0 = fit.with_vcov(x.as_ref(), &req_cr0).unwrap();
+    assert!((cr0.vcov[(1, 1)] - 6.0 / 16.0).abs() < 1e-12);
+
+    // Corrected one-way CR1 slope variance = (G/(G-1)) * ((n-1)/(n-p)) * (3/8) = (4/3)*(7/6)*(3/8) = 7/12.
+    let req_cr1 = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 0,
+            small_sample_correction: true,
+        },
+        fit.df_resid,
+    )
+    .with_cluster(ClusterSpec::OneWay(&site));
+    let cr1 = fit.with_vcov(x.as_ref(), &req_cr1).unwrap();
+    assert!((cr1.vcov[(1, 1)] - 7.0 / 12.0).abs() < 1e-12);
+}
+
+#[test]
+fn ols_estimate_cholesky_and_pivoted_qr_paths_and_error_guards() {
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    // 1. Guarded Cholesky path (p = 2, m = 8 >= 4*p): exact 8-row fixture.
+    let ids = [101, 102, 103, 104, 105, 106, 107, 108];
+    let site = [8, 8, 2, 2, 7, 7, 3, 3];
+    let t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let y7 = [4.0, 5.0, 8.0, 9.0, 6.0, 10.0, 10.0, 12.0];
+    let sample = Sample::new(&ids, Some(&site)).unwrap();
+    let x = Mat::from_fn(8, 2, |i, j| if j == 0 { 1.0 } else { t[i] });
+
+    let est = OlsModel::estimate(&sample.rows(), x.as_ref(), &y7, 1).unwrap();
+    assert!((est.value() - 2.0).abs() < 1e-12);
+    let hc0 = est
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    let cr0 = est
+        .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+        .unwrap();
+    assert_eq!(hc0.status, InferenceStatus::Ok);
+    assert_eq!(cr0.status, InferenceStatus::Ok);
+    assert!((hc0.std_error.unwrap().powi(2) - 23.0 / 8.0).abs() < 1e-12);
+    assert!((cr0.std_error.unwrap().powi(2) - 3.0 / 8.0).abs() < 1e-12);
+
+    // 2. Forced ColPivQrSolver path (ill-conditioned design with kappa ~ 2e6 where
+    //    EquilibratedChol declines and pivoted QR runs): compare against exact rational
+    //    reference values (avoiding explicit B M B condition-number squaring).
+    let n_qr = 12usize;
+    let ids_qr: Vec<i64> = (1..=n_qr as i64).collect();
+    let s_qr = Sample::new(&ids_qr, None).unwrap();
+    let x_qr = Mat::from_fn(n_qr, 3, |i, j| {
+        let u = (i as f64 + 1.0) / (n_qr as f64);
+        match j {
+            0 => 1.0,
+            1 => u,
+            _ => u + 1e-5 * (u * u - 0.5),
+        }
+    });
+    let y_qr: Vec<f64> = (0..n_qr)
+        .map(|i| {
+            let u = (i as f64 + 1.0) / (n_qr as f64);
+            1.5 + 2.0 * u - 0.5 * (u * u) + if i % 2 == 0 { 0.3 } else { -0.3 }
+        })
+        .collect();
+    // Exact rational reference (fractions.Fraction on Q):
+    let exact_betas = [1.331_818_181_818_181_8, 50_001.848_951_048_95, -50_000.0];
+    let exact_hc0_ses = [
+        0.783_363_377_875_432_2,
+        108_347.434_333_886_05,
+        108_346.260_582_347_78,
+    ];
+    for col in 0..3 {
+        let est_qr = OlsModel::estimate(&s_qr.rows(), x_qr.as_ref(), &y_qr, col).unwrap();
+        let inf_qr = est_qr
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap();
+        let ref_beta = exact_betas[col];
+        let ref_se = exact_hc0_ses[col];
+        assert!(
+            (est_qr.value() - ref_beta).abs() <= 1e-9 * ref_beta.abs().max(1.0),
+            "col {col}: {} vs {ref_beta}",
+            est_qr.value()
+        );
+        assert!(
+            (inf_qr.std_error.unwrap() - ref_se).abs() <= 1e-9 * ref_se.abs().max(1.0),
+            "col {col} SE: {} vs {ref_se}",
+            inf_qr.std_error.unwrap()
+        );
+    }
+
+    // 3. Rank-deficient / aliased matrix rejected with SingularMatrix (unlike fit's aliasing).
+    let x_alias = Mat::from_fn(8, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t[i],
+        _ => 2.0 * t[i] + 3.0,
+    });
+    assert!(matches!(
+        OlsModel::estimate(&sample.rows(), x_alias.as_ref(), &y7, 1),
+        Err(SoError::SingularMatrix(_))
+    ));
+
+    // 4. Insufficient degrees of freedom (m == p) rejected with InsufficientObservations.
+    let s2 = Sample::new(&[1, 2], None).unwrap();
+    let x2 = Mat::from_fn(2, 2, |i, j| if j == 0 { 1.0 } else { i as f64 });
+    assert!(matches!(
+        OlsModel::estimate(&s2.rows(), x2.as_ref(), &[1.0, 2.0], 1),
+        Err(SoError::InsufficientObservations {
+            required: 3,
+            actual: 2,
+            ..
+        })
+    ));
+
+    // 5. Out-of-bounds column_index and row count mismatch.
+    assert!(matches!(
+        OlsModel::estimate(&sample.rows(), x.as_ref(), &y7, 2),
+        Err(SoError::InvalidInput(_))
+    ));
+    let sub7 = sample.select(&ids[..7]).unwrap();
+    assert!(matches!(
+        OlsModel::estimate(&sub7, x.as_ref(), &y7, 1),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+}
+
+#[test]
+fn ols_estimate_information_preservation_identical_gram_counterexample() {
+    use so_infer::{InferenceRequest, InferenceVcov, Sample};
+
+    // Exact 6-row counterexample from autoinference-plan.md:
+    // Both regressions share identical augmented Gram matrices [X, y]^T [X, y],
+    // yet have distinct HC0 slope variances 0.08 and 0.02.
+    let ids = [1, 2, 3, 4, 5, 6];
+    let x_vals = [-2.0, -1.0, 0.0, 0.0, 1.0, 2.0];
+    let y1 = [-2.0, -1.0, 0.0, 0.0, 3.0, 6.0];
+    let y2 = [-3.0, 0.0, 0.0, 0.0, 4.0, 5.0];
+    let x = Mat::from_fn(6, 2, |i, j| if j == 0 { 1.0 } else { x_vals[i] });
+    let sample = Sample::new(&ids, None).unwrap();
+
+    let e1 = OlsModel::estimate(&sample.rows(), x.as_ref(), &y1, 1).unwrap();
+    let e2 = OlsModel::estimate(&sample.rows(), x.as_ref(), &y2, 1).unwrap();
+    assert!((e1.value() - e2.value()).abs() < 1e-14);
+
+    let v1 = e1
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap()
+        .std_error
+        .unwrap()
+        .powi(2);
+    let v2 = e2
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap()
+        .std_error
+        .unwrap()
+        .powi(2);
+    assert!((v1 - 0.08).abs() < 1e-13, "v1={v1}");
+    assert!((v2 - 0.02).abs() < 1e-13, "v2={v2}");
+}
+
+#[test]
+fn ols_estimate_single_cluster_arm_irrelevant_drop_and_ambiguous_rank() {
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    // 1. Single-cluster control arm (Round 1 review example):
+    // clusters = [0, 0, 1, 1, 2, 2, 3, 3], t = (cluster != 0), y = [1, 3, 3, 5, 5, 7, 7, 9].
+    // Point slope = 4, HC0 var = 10/9, CR0 rejected (only cluster 0 identifies control arm).
+    let ids = [1, 2, 3, 4, 5, 6, 7, 8];
+    let clusters = [0, 0, 1, 1, 2, 2, 3, 3];
+    let t = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let y = [1.0, 3.0, 3.0, 5.0, 5.0, 7.0, 7.0, 9.0];
+    let x = Mat::from_fn(8, 2, |i, j| if j == 0 { 1.0 } else { t[i] });
+    let s1 = Sample::new(&ids, Some(&clusters)).unwrap();
+
+    let slope = OlsModel::estimate(&s1.rows(), x.as_ref(), &y, 1).unwrap();
+    assert!((slope.value() - 4.0).abs() < 1e-12);
+    let hc0 = slope
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    assert_eq!(hc0.status, InferenceStatus::Ok);
+    assert!((hc0.std_error.unwrap().powi(2) - 10.0 / 9.0).abs() < 1e-12);
+    assert!(matches!(
+        slope.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+
+    // 2. Irrelevant control column loses rank when cluster 0 is dropped, while target
+    //    slope `t` remains estimable after dropping any single cluster (clusters 1 & 2
+    //    identify control arm without `d0`; clusters 3 & 4 identify treated arm).
+    let s10 = Sample::new(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        Some(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4]),
+    )
+    .unwrap();
+    let t_bal = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let d0 = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let y_bal = [2.0, 4.0, 1.0, 5.0, 3.0, 5.0, 6.0, 8.0, 7.0, 11.0];
+    let x_irrel = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t_bal[i],
+        _ => d0[i],
+    });
+    let slope_bal = OlsModel::estimate(&s10.rows(), x_irrel.as_ref(), &y_bal, 1).unwrap();
+    let intercept_bal = OlsModel::estimate(&s10.rows(), x_irrel.as_ref(), &y_bal, 0).unwrap();
+    let d0_est = OlsModel::estimate(&s10.rows(), x_irrel.as_ref(), &y_bal, 2).unwrap();
+
+    assert_eq!(
+        slope_bal
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    assert_eq!(
+        intercept_bal
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    // Cluster-0-specific indicator `d0` is fine on HC0 but rejected on CR0.
+    assert_eq!(
+        d0_est
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    assert!(matches!(
+        d0_est.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+
+    // Conversely, when only 2 control clusters exist and `d0` absorbs cluster 0 completely,
+    // dropping cluster 1 leaves `[1,0,1]` and `[1,1,0]` (only 2 distinct rows for 3 params),
+    // so `t` truly depends structurally on cluster 1 and CR0 must reject it too.
+    let x_absorbed = Mat::from_fn(8, 3, |i, j| match j {
+        0 => 1.0,
+        1 => {
+            if i < 4 {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        _ => {
+            if i < 2 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    });
+    let slope_absorbed = OlsModel::estimate(&s1.rows(), x_absorbed.as_ref(), &y, 1).unwrap();
+    assert!(matches!(
+        slope_absorbed.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+
+    // 3. Remaining rows fewer than p (m_{-g} = 2 < p = 3) with irrelevant column still
+    //    allows estimable target slope `t` and rejects cluster-specific `d0`.
+    let s5 = Sample::new(&[1, 2, 3, 4, 5], Some(&[0, 0, 0, 1, 1])).unwrap();
+    let x5 = Mat::from_fn(5, 3, |i, j| match (i, j) {
+        (_, 0) => 1.0,
+        (0 | 3, 1) => 0.0,
+        (_, 1) => 1.0,
+        (0..=2, 2) => 1.0,
+        _ => 0.0,
+    });
+    let y5 = [1.0, 4.0, 2.0, 3.0, 7.0];
+    let slope5 = OlsModel::estimate(&s5.rows(), x5.as_ref(), &y5, 1).unwrap();
+    let d0_5 = OlsModel::estimate(&s5.rows(), x5.as_ref(), &y5, 2).unwrap();
+    assert_eq!(
+        slope5
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    assert!(matches!(
+        d0_5.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+
+    // 4. Numerically ambiguous leave-one-cluster-out rank cutoff is deferred strictly to CR0:
+    //    point value & HC0 remain valid, while CR0 infer/explain (including e-e and 0*e) report
+    //    NumericalInstability without fabricating an effective cluster count.
+    let eps_border = 5e-14_f64;
+    let x_ambig = Mat::from_fn(8, 2, |i, j| match j {
+        0 => 1.0,
+        _ => {
+            if i < 2 {
+                0.0
+            } else if i == 2 {
+                1.0 - eps_border
+            } else {
+                1.0
+            }
+        }
+    });
+    let ambig = OlsModel::estimate(&s1.rows(), x_ambig.as_ref(), &y, 1).unwrap();
+    assert!((ambig.value() - 4.0).abs() < 1e-11);
+    let ambig_hc0 = ambig
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    assert_eq!(ambig_hc0.status, InferenceStatus::Ok);
+    assert!((ambig_hc0.std_error.unwrap().powi(2) - 10.0 / 9.0).abs() < 1e-11);
+    for derived in [
+        ambig.clone(),
+        ambig.try_sub(&ambig).unwrap(),
+        ambig.try_mul_const(0.0).unwrap(),
+    ] {
+        assert!(matches!(
+            derived.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            derived.explain(&InferenceRequest::new(InferenceVcov::Cr0)),
+            Err(SoError::NumericalInstability(_))
+        ));
+    }
+}
+
+#[test]
+fn ols_estimate_formula_subset_guards_and_array_parity() {
+    use so_infer::{InferenceRequest, InferenceVcov, Sample};
+
+    let ids = [101, 102, 103, 104, 105, 106, 107, 108];
+    let site = [8, 8, 2, 2, 7, 7, 3, 3];
+    let t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let x_cov = [1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 5.0, 2.0];
+    let y = [4.0, 5.0, 8.0, 9.0, 6.0, 10.0, 10.0, 12.0];
+    let cat = ["a", "b", "a", "b", "a", "b", "a", "b"];
+    let table = Table::from_columns([
+        ("id", OwnedColumn::I64(ids.to_vec())),
+        ("y", OwnedColumn::F64(y.to_vec())),
+        ("t", OwnedColumn::F64(t.to_vec())),
+        ("x", OwnedColumn::F64(x_cov.to_vec())),
+        ("grp", OwnedColumn::from_strings(&cat)),
+    ])
+    .unwrap();
+    let sample = Sample::new(&ids, Some(&site)).unwrap();
+    let rows = sample.rows();
+    let view = table.as_view();
+
+    // Parity between formula path and direct array path.
+    let f_est = OlsModel::estimate_formula(&rows, &view, "y ~ t + x", "t").unwrap();
+    let x_mat = Mat::from_fn(8, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t[i],
+        _ => x_cov[i],
+    });
+    let a_est = OlsModel::estimate(&rows, x_mat.as_ref(), &y, 1).unwrap();
+    assert!((f_est.value() - a_est.value()).abs() < 1e-14);
+    assert!(
+        (f_est
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap()
+            .std_error
+            .unwrap()
+            - a_est
+                .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .std_error
+                .unwrap())
+        .abs()
+            < 1e-14
+    );
+
+    // Unsupported formula features fail explicitly with UnsupportedOperation.
+    for bad_formula in [
+        "y ~ t + grp",
+        "y ~ t * x",
+        "y ~ log(x)",
+        "y ~ center(x)",
+        "y ~ .",
+        "y ~ t + offset(x)",
+        "y ~ t | grp",
+        "log(y) ~ t",
+    ] {
+        assert!(
+            matches!(
+                OlsModel::estimate_formula(&rows, &view, bad_formula, "t"),
+                Err(SoError::UnsupportedOperation(_))
+            ),
+            "expected UnsupportedOperation for `{bad_formula}`"
+        );
+    }
+
+    // Missing LHS fails with FormulaError; unknown term fails with InvalidInput.
+    assert!(matches!(
+        OlsModel::estimate_formula(&rows, &view, "~ t", "t"),
+        Err(SoError::FormulaError(_))
+    ));
+    assert!(matches!(
+        OlsModel::estimate_formula(&rows, &view, "y ~ t", "unknown_col"),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // MissingPolicy::Raise rejects NaN instead of silently dropping rows.
+    let mut y_nan = y.to_vec();
+    y_nan[3] = f64::NAN;
+    let tbl_nan = Table::from_columns([
+        ("y", OwnedColumn::F64(y_nan)),
+        ("t", OwnedColumn::F64(t.to_vec())),
+    ])
+    .unwrap();
+    assert!(OlsModel::estimate_formula(&rows, &tbl_nan.as_view(), "y ~ t", "t").is_err());
+}
+
+#[test]
+fn round3_ols_response_shift_intercept_only_cluster_order_and_weak_link() {
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    let hc = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr = InferenceRequest::new(InferenceVcov::Cr0);
+    let b53 = 2.0_f64.powi(53);
+
+    let paired_rows = |n: usize| {
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let groups: Vec<i64> = ids.iter().map(|i| i / 2).collect();
+        Sample::new(&ids, Some(&groups)).unwrap().rows()
+    };
+
+    // 1. Intercept-preserving shift for fit, estimate, and estimate_formula (incl. non-first intercept).
+    let x_arms = Mat::from_fn(8, 2, |i, j| if j == 0 { 1.0 } else { (i % 2) as f64 });
+    let x_swapped = Mat::from_fn(8, 2, |i, j| if j == 1 { 1.0 } else { (i % 2) as f64 });
+    let rows8 = paired_rows(8);
+
+    for (raw, truth, hc_var, cr_var) in [
+        (
+            [0.0, 2.0, 2.0, 6.0, 4.0, 6.0, 6.0, 10.0],
+            3.0,
+            13.0 / 4.0,
+            0.25,
+        ),
+        ([0.0, 2.0, 2.0, 6.0, 2.0, 4.0, 4.0, 4.0], 2.0, 1.0, 0.5),
+    ] {
+        for shift in [0.0, 2.0_f64.powi(20), b53] {
+            let y: Vec<f64> = raw.iter().map(|&v| shift + v).collect();
+            let fit = OlsModel::fit(x_arms.as_ref(), &y, None).unwrap();
+            assert!((fit.coefficients[1] - truth).abs() < 1e-12);
+            if truth == 2.0 {
+                for (&r, exp) in fit
+                    .residuals
+                    .iter()
+                    .zip([-2.0, -2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0])
+                {
+                    assert!((r - exp).abs() < 1e-12, "resid {r} vs {exp}");
+                }
+            }
+
+            let e_arr = OlsModel::estimate(&rows8, x_arms.as_ref(), &y, 1).unwrap();
+            let e_swap = OlsModel::estimate(&rows8, x_swapped.as_ref(), &y, 0).unwrap();
+            let tbl = Table::from_columns([
+                ("y", OwnedColumn::F64(y)),
+                (
+                    "t",
+                    OwnedColumn::F64((0..8).map(|i| (i % 2) as f64).collect()),
+                ),
+            ])
+            .unwrap();
+            let e_form = OlsModel::estimate_formula(&rows8, &tbl.as_view(), "y ~ t", "t").unwrap();
+            for est in [&e_arr, &e_swap, &e_form] {
+                assert!((est.value() - truth).abs() < 1e-12);
+                assert!(
+                    (est.infer(&hc).unwrap().std_error.unwrap().powi(2) - hc_var).abs() < 1e-12
+                );
+                assert!(
+                    (est.infer(&cr).unwrap().std_error.unwrap().powi(2) - cr_var).abs() < 1e-12
+                );
+            }
+        }
+    }
+
+    // Forced ColPivQrSolver path (m = 6 < 4*p = 8) with shifted response preserves exact slope.
+    let x_qr = Mat::from_fn(6, 2, |i, j| if j == 0 { 1.0 } else { (i % 2) as f64 });
+    let y_qr = [0.0, 2.0, 2.0, 6.0, 4.0, 4.0].map(|v| b53 + v);
+    let fit_qr = OlsModel::fit(x_qr.as_ref(), &y_qr, None).unwrap();
+    let est_qr = OlsModel::estimate(&paired_rows(6), x_qr.as_ref(), &y_qr, 1).unwrap();
+    assert!((fit_qr.coefficients[1] - 2.0).abs() < 1e-12);
+    assert!((est_qr.value() - 2.0).abs() < 1e-12);
+
+    // No-intercept negative control: shifting y changes regression-through-origin slope.
+    let x_noint = Mat::from_fn(4, 1, |i, _| (i + 1) as f64);
+    let y_noint_raw = [2.0, 4.0, 6.0, 8.0];
+    let y_noint_shifted = y_noint_raw.map(|v| v + 100.0);
+    let fit_noint_raw = OlsModel::fit(x_noint.as_ref(), &y_noint_raw, None).unwrap();
+    let fit_noint_shifted = OlsModel::fit(x_noint.as_ref(), &y_noint_shifted, None).unwrap();
+    assert!((fit_noint_raw.coefficients[0] - 2.0).abs() < 1e-12);
+    assert!((fit_noint_shifted.coefficients[0] - (2.0 + 100.0 * 10.0 / 30.0)).abs() < 1e-11);
+
+    // 2. Single-column exact unit intercept reuses accurate TwoSum mean numerics.
+    let x1_3 = Mat::from_fn(3, 1, |_, _| 1.0);
+    let fit_const = OlsModel::fit(x1_3.as_ref(), &[1.0; 3], None).unwrap();
+    assert_eq!(fit_const.coefficients, vec![1.0]);
+    assert_eq!(fit_const.residuals, vec![0.0; 3]);
+    let est_const = OlsModel::estimate(&paired_rows(3), x1_3.as_ref(), &[1.0; 3], 0).unwrap();
+    assert_eq!(est_const.value(), 1.0);
+    assert_eq!(
+        est_const.infer(&hc).unwrap().status,
+        InferenceStatus::Degenerate
+    );
+    assert_eq!(
+        est_const.infer(&cr).unwrap().status,
+        InferenceStatus::Degenerate
+    );
+
+    let x1_4 = Mat::from_fn(4, 1, |_, _| 1.0);
+    let est_paired =
+        OlsModel::estimate(&paired_rows(4), x1_4.as_ref(), &[0.0, 2.0, 0.0, 2.0], 0).unwrap();
+    assert_eq!(est_paired.value(), 1.0);
+    assert!((est_paired.infer(&hc).unwrap().std_error.unwrap() - 0.5).abs() < 1e-14);
+    assert_eq!(
+        est_paired.infer(&cr).unwrap().status,
+        InferenceStatus::Degenerate
+    );
+    let est_shifted_1col = OlsModel::estimate(
+        &paired_rows(4),
+        x1_4.as_ref(),
+        &[b53, b53 + 2.0, b53, b53 + 2.0],
+        0,
+    )
+    .unwrap();
+    assert_eq!(est_shifted_1col.value(), b53);
+    let shifted_hc = est_shifted_1col.infer(&hc.with_null(b53)).unwrap();
+    assert_eq!(shifted_hc.status, InferenceStatus::Ok);
+    assert!((shifted_hc.std_error.unwrap() - 0.5).abs() < 1e-14);
+    assert!((shifted_hc.statistic.unwrap() - 2.0).abs() < 1e-14);
+    assert!(
+        shifted_hc
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("two-part center"))
+    );
+    assert_eq!(
+        est_shifted_1col.infer(&cr).unwrap().status,
+        InferenceStatus::Degenerate
+    );
+
+    // 3. Cluster-order invariance: root order cannot change available methods or CR0 error class.
+    let ids4 = [0, 1, 2, 3];
+    let x_ord = Mat::from_fn(4, 2, |i, j| [[1.0, 1e-8], [0.0, 1.0]][i / 2][j]);
+    for reverse in [false, true] {
+        let root = if reverse {
+            Sample::new(&[2, 3, 0, 1], Some(&[1, 1, 0, 0])).unwrap()
+        } else {
+            Sample::new(&ids4, Some(&[0, 0, 1, 1])).unwrap()
+        };
+        let rows = root.select(&ids4).unwrap();
+        let e = OlsModel::estimate(&rows, x_ord.as_ref(), &[1.0, 3.0, 2.0, 4.0], 0).unwrap();
+        assert!((e.value() - (2.0 - 3e-8)).abs() < 1e-12);
+        assert!((e.infer(&hc).unwrap().std_error.unwrap() - 0.5_f64.sqrt()).abs() < 1e-12);
+        assert!(matches!(
+            e.infer(&cr),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            e.explain(&cr),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+    }
+
+    // 4. Tiny nonzero link `e = 2^-36` is caught by unit-column rank-drop check while `e = 0` passes.
+    let y_wl = [1.0, 3.0, 3.0, 5.0, 0.0, 2.0_f64.powi(37)];
+    let x_zero = Mat::from_fn(6, 2, |i, j| {
+        [[1.0, 0.0], [0.0, 1.0]][usize::from(i >= 4)][j]
+    });
+    let e_zero = OlsModel::estimate(&paired_rows(6), x_zero.as_ref(), &y_wl, 0).unwrap();
+    assert!((e_zero.value() - 3.0).abs() < 1e-12);
+    assert!((e_zero.infer(&hc).unwrap().std_error.unwrap() - 0.5_f64.sqrt()).abs() < 1e-12);
+    assert!((e_zero.infer(&cr).unwrap().std_error.unwrap() - 0.5_f64.sqrt()).abs() < 1e-12);
+
+    let x_tiny = Mat::from_fn(6, 2, |i, j| {
+        [[1.0, 2.0_f64.powi(-36)], [0.0, 1.0]][usize::from(i >= 4)][j]
+    });
+    let e_tiny = OlsModel::estimate(&paired_rows(6), x_tiny.as_ref(), &y_wl, 0).unwrap();
+    assert!((e_tiny.value() - 2.0).abs() < 1e-12);
+    assert!((e_tiny.infer(&hc).unwrap().std_error.unwrap() - 1.0).abs() < 1e-12);
+    assert!(matches!(
+        e_tiny.infer(&cr),
+        Err(SoError::NumericalInstability(_))
+    ));
+    assert!(matches!(
+        e_tiny.explain(&cr),
+        Err(SoError::NumericalInstability(_))
+    ));
+}
+
+#[test]
+fn round4_binary_ols_cr0_invariance_under_within_cluster_row_swap() {
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    let hc = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr = InferenceRequest::new(InferenceVcov::Cr0);
+    let h_bump = 2.0_f64.powi(-16);
+
+    for n in [4usize, 64usize] {
+        let g = (n / 2) as f64;
+        let expected_hc_se = ((g * g - 1.0) / (6.0 * g)).sqrt();
+        let expected_bump_cr_se = h_bump * ((g - 1.0) / (g * g * g)).sqrt();
+
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let groups: Vec<i64> = ids.iter().map(|i| i / 2).collect();
+        let sample = Sample::new(&ids, Some(&groups)).unwrap();
+
+        for bump in [0.0_f64, h_bump] {
+            for reverse in [false, true] {
+                let mut order = Vec::with_capacity(n);
+                let mut t = Vec::with_capacity(n);
+                let mut y = Vec::with_capacity(n);
+                for pair in 0..(n / 2) {
+                    let base = (pair + 1) as f64;
+                    let extra = if pair + 1 == n / 2 { bump } else { 0.0 };
+                    let ctrl = ((2 * pair) as i64, 0.0, base);
+                    let trt = ((2 * pair + 1) as i64, 1.0, base + 2.0 + extra);
+                    let pair_rows = if reverse { [trt, ctrl] } else { [ctrl, trt] };
+                    for (id, ti, yi) in pair_rows {
+                        order.push(id);
+                        t.push(ti);
+                        y.push(yi);
+                    }
+                }
+                let rows = sample.select(&order).unwrap();
+                let x_std = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { t[i] });
+                let x_swap = Mat::from_fn(n, 2, |i, j| if j == 1 { 1.0 } else { t[i] });
+                let tbl = Table::from_columns([
+                    ("y", OwnedColumn::F64(y.clone())),
+                    ("t", OwnedColumn::F64(t.clone())),
+                ])
+                .unwrap();
+
+                let slope_std = OlsModel::estimate(&rows, x_std.as_ref(), &y, 1).unwrap();
+                let slope_swap = OlsModel::estimate(&rows, x_swap.as_ref(), &y, 0).unwrap();
+                let slope_form =
+                    OlsModel::estimate_formula(&rows, &tbl.as_view(), "y ~ t", "t").unwrap();
+                let intercept_std = OlsModel::estimate(&rows, x_std.as_ref(), &y, 0).unwrap();
+                let intercept_swap = OlsModel::estimate(&rows, x_swap.as_ref(), &y, 1).unwrap();
+
+                for est in [&slope_std, &slope_swap, &slope_form] {
+                    assert!((est.value() - (2.0 + bump / g)).abs() < 1e-12);
+                    if bump == 0.0 {
+                        let h = est.infer(&hc).unwrap();
+                        assert_eq!(h.status, InferenceStatus::Ok);
+                        assert!((h.std_error.unwrap() - expected_hc_se).abs() < 1e-12);
+                        let c = est.infer(&cr).unwrap();
+                        assert_eq!(c.status, InferenceStatus::Degenerate);
+                        assert_eq!(c.std_error, Some(0.0));
+                        assert!(c.statistic.is_none() && c.conf_int.is_none());
+                    } else {
+                        let c = est.infer(&cr).unwrap();
+                        assert_eq!(c.status, InferenceStatus::Ok);
+                        assert!((c.std_error.unwrap() - expected_bump_cr_se).abs() < 1e-12);
+                    }
+                }
+
+                // Intercept target equals exact control arm mean `(g + 1) / 2` with identical
+                // HC0 and CR0 SE regardless of column order or within-cluster row order.
+                for est in [&intercept_std, &intercept_swap] {
+                    assert!((est.value() - (g + 1.0) / 2.0).abs() < 1e-12);
+                    let expected_int_se = ((g * g - 1.0) / (12.0 * g)).sqrt();
+                    assert!(
+                        (est.infer(&hc).unwrap().std_error.unwrap() - expected_int_se).abs()
+                            < 1e-12
+                    );
+                    assert!(
+                        (est.infer(&cr).unwrap().std_error.unwrap() - expected_int_se).abs()
+                            < 1e-12
+                    );
+                }
+            }
+        }
+    }
+
+    // Singular binary design (all-control or all-treated) fails with SingularMatrix.
+    let s4 = Sample::new(&[0, 1, 2, 3], Some(&[0, 0, 1, 1])).unwrap();
+    let x_all_zero = Mat::from_fn(4, 2, |_, j| if j == 0 { 1.0 } else { 0.0 });
+    let x_all_one = Mat::from_fn(4, 2, |_, _| 1.0);
+    assert!(matches!(
+        OlsModel::estimate(&s4.rows(), x_all_zero.as_ref(), &[1.0, 2.0, 3.0, 4.0], 1),
+        Err(SoError::SingularMatrix(_))
+    ));
+    assert!(matches!(
+        OlsModel::estimate(&s4.rows(), x_all_one.as_ref(), &[1.0, 2.0, 3.0, 4.0], 1),
+        Err(SoError::SingularMatrix(_))
+    ));
+}
+
+#[test]
+fn autoinference_solver_counts_prove_zero_refits_on_infer_and_explain() {
+    use crate::linear::{OlsSolverCounts, ols_solver_counts, reset_ols_solver_counts};
+    use so_infer::{Estimate, InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    let n = 40usize;
+    let mut rng = SoRng::seed(4242);
+    let ids: Vec<i64> = (0..n).map(|i| i as i64 + 1).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i / 4) as i64).collect();
+    let x = Mat::from_fn(n, 4, |i, j| match j {
+        0 => 1.0,
+        1 => {
+            if i % 2 == 0 {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        _ => rng.standard_normal(),
+    });
+    let y1: Vec<f64> = (0..n)
+        .map(|i| 2.0 + 1.5 * x[(i, 1)] + 0.4 * x[(i, 2)] + rng.standard_normal())
+        .collect();
+    let y2: Vec<f64> = (0..n)
+        .map(|i| y1[i] + 3.0 + 0.8 * x[(i, 1)] + 0.3 * rng.standard_normal())
+        .collect();
+
+    let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+    let rows = sample.rows();
+
+    reset_ols_solver_counts();
+    let a = OlsModel::estimate(&rows, x.as_ref(), &y1, 1).unwrap();
+    let b = OlsModel::estimate(&rows, x.as_ref(), &y2, 1).unwrap();
+    let m_vals: Vec<f64> = (0..n).map(|i| 4.0 + 0.2 * (i as f64 / n as f64)).collect();
+    let m_mean = m_vals.iter().sum::<f64>() / (n as f64);
+    let m_signed: Vec<f64> = m_vals.iter().map(|&v| (v - m_mean) / (n as f64)).collect();
+    let m = Estimate::from_contributions(&rows, m_mean, &m_signed, "m").unwrap();
+
+    let after_extract = ols_solver_counts();
+    assert_eq!(
+        after_extract,
+        OlsSolverCounts {
+            scalar_solves: 2,
+            full_fits: 0,
+            cholesky_attempts: 2,
+            qr_fallbacks: 0,
+        }
+    );
+
+    let lift = b.try_sub(&a).unwrap().try_div(&m).unwrap();
+    drop((a, b, m, x, y1, y2, rows, sample));
+
+    // Repeated inference and explanation across designs, alpha, and null trigger ZERO refits.
+    let hc0 = lift
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    let cr0 = lift
+        .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+        .unwrap();
+    let cr0_alt = lift
+        .infer(
+            &InferenceRequest::new(InferenceVcov::Cr0)
+                .with_alpha(0.01)
+                .with_null(0.05),
+        )
+        .unwrap();
+    let _exp_hc0 = lift
+        .explain(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    let _exp_cr0 = lift
+        .explain(&InferenceRequest::new(InferenceVcov::Cr0))
+        .unwrap();
+    assert_eq!(hc0.status, InferenceStatus::Ok);
+    assert_eq!(cr0.status, InferenceStatus::Ok);
+    assert_eq!(cr0_alt.status, InferenceStatus::Ok);
+    assert_eq!(ols_solver_counts(), after_extract);
+
+    // Positive control: an extra OLS estimate must increment solver counters immediately.
+    let s2 = Sample::new(&ids[..20], None).unwrap();
+    let x_pos = Mat::from_fn(20, 3, |i, j| match j {
+        0 => 1.0,
+        1 => i as f64,
+        _ => ((i * i) % 7) as f64,
+    });
+    let y_pos: Vec<f64> = (0..20).map(|i| 1.0 + 0.5 * (i as f64)).collect();
+    let _extra = OlsModel::estimate(&s2.rows(), x_pos.as_ref(), &y_pos, 1).unwrap();
+    assert_eq!(
+        ols_solver_counts(),
+        OlsSolverCounts {
+            scalar_solves: 3,
+            full_fits: 0,
+            cholesky_attempts: 3,
+            qr_fallbacks: 0,
+        }
+    );
+
+    // Solver entry vs decomposition fallback: near-collinear design enters QR fallback once.
+    let x_near = Mat::from_fn(20, 3, |i, j| match j {
+        0 => 1.0,
+        1 => (i as f64) - 9.5,
+        _ => ((i as f64) - 9.5) + 1e-10 * ((i % 3) as f64 - 1.0),
+    });
+    let _qr_leaf = OlsModel::estimate(&s2.rows(), x_near.as_ref(), &y_pos, 1).unwrap();
+    let final_counts = ols_solver_counts();
+    assert_eq!(final_counts.scalar_solves, 4);
+    assert_eq!(final_counts.full_fits, 0);
+    assert_eq!(final_counts.qr_fallbacks, 1);
+
+    // Positive control for full-model counter: `OlsModel::fit` increments `full_fits` without
+    // bumping `scalar_solves`.
+    let _full = OlsModel::fit(x_pos.as_ref(), &y_pos, None).unwrap();
+    let after_full = ols_solver_counts();
+    assert_eq!(after_full.scalar_solves, 4);
+    assert_eq!(after_full.full_fits, 1);
 }

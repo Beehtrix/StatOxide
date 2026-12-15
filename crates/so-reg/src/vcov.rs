@@ -13,7 +13,7 @@ use so_core::{
 };
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
-    validate_finite_mat,
+    group_sum_rows, validate_finite_mat,
 };
 
 use crate::utils::{
@@ -268,25 +268,8 @@ fn one_way_cluster_meat(
     scores: MatRef<'_, f64>,
     clusters: &[usize],
 ) -> SoResult<(Mat<f64>, usize)> {
-    let n = scores.nrows();
-    let p = scores.ncols();
-    if clusters.len() != n {
-        return Err(SoError::DimensionMismatch {
-            context: "cluster identifiers".to_owned(),
-            expected: n,
-            actual: clusters.len(),
-        });
-    }
-
-    let mut sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    for (i, &cid) in clusters.iter().enumerate() {
-        let entry = sums.entry(cid).or_insert_with(|| vec![0.0_f64; p]);
-        for (j, slot) in entry.iter_mut().enumerate() {
-            *slot += scores[(i, j)];
-        }
-    }
-
-    let g_count = sums.len();
+    let (keys, group_sums) = group_sum_rows(scores, clusters)?;
+    let g_count = keys.len();
     if g_count < 2 {
         return Err(SoError::InsufficientObservations {
             context: "cluster-robust covariance requires at least 2 clusters".to_owned(),
@@ -294,20 +277,7 @@ fn one_way_cluster_meat(
             actual: g_count,
         });
     }
-
-    let mut meat = Mat::<f64>::zeros(p, p);
-    for sg in sums.values() {
-        for j in 0..p {
-            let sgj = sg[j];
-            for i in j..p {
-                let prod = sg[i] * sgj;
-                meat[(i, j)] += prod;
-                if i != j {
-                    meat[(j, i)] += prod;
-                }
-            }
-        }
-    }
+    let meat = gram_xtx(group_sums.as_ref());
     Ok((meat, g_count))
 }
 
@@ -622,14 +592,8 @@ pub fn compute_sandwich_vcov(
                     actual: time_ids.len(),
                 });
             }
-            let mut time_sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-            for (i, &tid) in time_ids.iter().enumerate() {
-                let entry = time_sums.entry(tid).or_insert_with(|| vec![0.0_f64; p]);
-                for (j, slot) in entry.iter_mut().enumerate() {
-                    *slot += scores[(i, j)];
-                }
-            }
-            let t_count = time_sums.len();
+            let (keys, time_scores) = group_sum_rows(scores, time_ids)?;
+            let t_count = keys.len();
             if t_count < 2 {
                 return Err(SoError::InsufficientObservations {
                     context: "Driscoll-Kraay covariance requires at least 2 time periods"
@@ -637,12 +601,6 @@ pub fn compute_sandwich_vcov(
                     required: 2,
                     actual: t_count,
                 });
-            }
-            let mut time_scores = Mat::<f64>::zeros(t_count, p);
-            for (t_idx, vec_t) in time_sums.values().enumerate() {
-                for (j, &val) in vec_t.iter().enumerate() {
-                    time_scores[(t_idx, j)] = val;
-                }
             }
             let meat = compute_hac_meat(time_scores.as_ref(), HacKernel::Bartlett, eff_lags);
             Ok(sandwich_contract(bread, meat.as_ref()))

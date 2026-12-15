@@ -1,0 +1,21 @@
+[package]
+name = "so-infer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/so-infer"
+readme = "README.md"
+description = "Composable first-order joint statistical inference kernel (sample identity, signed unit contributions, scalar arithmetic, HC0/CR0) for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["statistics", "inference", "influence-function", "sandwich", "econometrics"]
+
+[dependencies]
+so-core.workspace = true
+so-linalg.workspace = true
+so-special.workspace = true
+
+[lints]
+workspace = true

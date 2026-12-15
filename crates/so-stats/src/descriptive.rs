@@ -9,6 +9,8 @@ use so_core::{
     Alternative, SoError, SoResult, validate_finite_slice, validate_non_empty, validate_positive,
     validate_probability,
 };
+use so_infer::{Estimate, Rows};
+use so_linalg::{accurate_mean, mean_estimate_parts};
 use so_special::{NeumaierSum, norm_ppf};
 
 /// Hyndman & Fan (1996) sample quantile definitions (`R1`–`R9`).
@@ -184,16 +186,14 @@ pub(crate) fn sorted_finite(name: &str, x: &[f64]) -> SoResult<Vec<f64>> {
     Ok(s)
 }
 
-/// Two-pass Neumaier-compensated mean on an already-validated non-empty finite slice.
+/// Accurate arithmetic mean on an already-validated non-empty finite slice using exact-fallback
+/// summation and Knuth `TwoSum` residual refinement.
 #[inline]
 pub(crate) fn mean_unchecked(x: &[f64]) -> f64 {
-    let n = x.len() as f64;
-    let m0 = NeumaierSum::from_slice(x).sum() / n;
-    let mut corr = NeumaierSum::new();
-    for &v in x {
-        corr.add(v - m0);
+    match accurate_mean(x) {
+        Ok(mu) => mu,
+        Err(_) => NeumaierSum::from_slice(x).sum() / (x.len() as f64),
     }
-    m0 + corr.sum() / n
 }
 
 /// Two-pass compensated `(mean, sum_sq_dev)` on a validated non-empty finite slice.
@@ -329,6 +329,51 @@ pub(crate) fn rank_average_and_tie_sum(x: &[f64]) -> (Vec<f64>, f64) {
 pub fn mean(x: &[f64]) -> SoResult<f64> {
     validate_non_empty_finite("x", x)?;
     Ok(mean_unchecked(x))
+}
+
+/// Composable unweighted sample mean [`Estimate`] aligned to `rows`.
+///
+/// Computes the sample mean $\hat{M} = m^{-1}\sum_{i \in S} y_i$ on the $m = \text{rows.len()}$
+/// selected units and emits signed contributions $c_i = (y_i - \hat{M}) / m$ in `rows` order.
+/// When `rows` selects a subgroup of a larger root sample, the random subgroup denominator is
+/// automatically reflected by dividing by $m$ (never by the root sample size $N$).
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `y.len() != rows.len()`,
+/// [`SoError::InsufficientObservations`] if `rows.len() < 2`,
+/// [`SoError::NonFiniteInput`] if `y` contains non-finite values, or
+/// [`SoError::NumericalInstability`] if the mean loses critical `f64` point precision relative
+/// to sampling uncertainty (in which case subtract a known reference baseline from `y` and
+/// shift the null hypothesis accordingly) or if a nonzero contribution overflows or underflows
+/// to zero in `f64`.
+pub fn mean_estimate(rows: &Rows, y: &[f64]) -> SoResult<Estimate> {
+    let m = rows.len();
+    if y.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "mean_estimate y".to_owned(),
+            expected: m,
+            actual: y.len(),
+        });
+    }
+    if m < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "mean_estimate requires at least 2 selected units".to_owned(),
+            required: 2,
+            actual: m,
+        });
+    }
+    validate_finite_slice("y", y)?;
+
+    let parts = mean_estimate_parts(y)?;
+    Estimate::from_contributions_two_part(
+        rows,
+        parts.mean,
+        parts.mean_lo,
+        parts.err_bound,
+        &parts.contributions,
+        "mean",
+    )
 }
 
 /// Weighted arithmetic mean $\bar{x}_w = \frac{\sum w_i x_i}{\sum w_i}$.
@@ -1164,5 +1209,232 @@ mod tests {
         let (vals, probs) = ecdf(&x).unwrap();
         assert_eq!(vals, vec![10.0, 20.0, 30.0, 40.0]);
         assert_eq!(probs, vec![0.2, 0.6, 0.8, 1.0]);
+    }
+
+    #[test]
+    fn mean_estimate_exact_fixture_constant_huge_and_errors() {
+        use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+        // 8-row fixture control subgroup selected in reversed order.
+        let ids = [101, 102, 103, 104, 105, 106, 107, 108];
+        let site = [8, 8, 2, 2, 7, 7, 3, 3];
+        let sample = Sample::new(&ids, Some(&site)).unwrap();
+        // Control rows are ids [101, 103, 105, 107] with late = [2, 4, 6, 4].
+        // Pass them reversed [107, 105, 103, 101] -> late = [4, 6, 4, 2].
+        let ctrl_rows = sample.select(&[107, 105, 103, 101]).unwrap();
+        let m = mean_estimate(&ctrl_rows, &[4.0, 6.0, 4.0, 2.0]).unwrap();
+        assert!((m.value() - 4.0).abs() < 1e-15);
+        assert_eq!(m.support_len(), 4);
+
+        // Contributions are [0, 0.5, 0, -0.5] across 4 distinct clusters => HC0 == CR0 == 0.5.
+        let hc0 = m.infer(&InferenceRequest::new(InferenceVcov::Hc0)).unwrap();
+        let cr0 = m.infer(&InferenceRequest::new(InferenceVcov::Cr0)).unwrap();
+        assert_eq!(hc0.status, InferenceStatus::Ok);
+        assert_eq!(cr0.status, InferenceStatus::Ok);
+        assert!((hc0.std_error.unwrap().powi(2) - 0.5).abs() < 1e-14);
+        assert!((cr0.std_error.unwrap().powi(2) - 0.5).abs() < 1e-14);
+
+        // Non-dyadic constant vector `[0.1, 0.1, 0.1]` must produce exact value and Degenerate SE.
+        let s3 = Sample::new(&[1, 2, 3], None).unwrap();
+        let c_est = mean_estimate(&s3.rows(), &[0.1, 0.1, 0.1]).unwrap();
+        assert_eq!(c_est.value(), 0.1);
+        let c_inf = c_est
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap();
+        assert_eq!(c_inf.status, InferenceStatus::Degenerate);
+        assert_eq!(c_inf.std_error, Some(0.0));
+
+        // Huge finite values overflowing raw sum must stay finite via scaled fallback.
+        let huge = mean_estimate(&s3.rows(), &[1e308, 1e308, 1e308]).unwrap();
+        assert_eq!(huge.value(), 1e308);
+        let huge_diff = mean_estimate(&s3.rows(), &[1e308, 0.0, -1e308]).unwrap();
+        assert_eq!(huge_diff.value(), 0.0);
+
+        // Nonzero contribution underflowing to zero (`[0, min_sub] / 2 -> 0`) fails explicitly.
+        let s2 = Sample::new(&[1, 2], None).unwrap();
+        assert!(matches!(
+            mean_estimate(&s2.rows(), &[0.0, f64::from_bits(1)]),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Round 3 P1: TwoSum cancellation `[2^60, 1, -2^60]` across permutations gives exact 1/3
+        // for both `mean` and `mean_estimate`, and unrepresentable `2^53 + [0,2,0,2]` refuses.
+        let big = 2.0_f64.powi(60);
+        for perm in [[big, 1.0, -big], [-big, big, 1.0], [1.0, -big, big]] {
+            assert!((mean(&perm).unwrap() - 1.0 / 3.0).abs() <= f64::EPSILON);
+            let me = mean_estimate(&s3.rows(), &perm).unwrap();
+            assert!((me.value() - 1.0 / 3.0).abs() <= f64::EPSILON);
+        }
+        let s4 = Sample::new(&[1, 2, 3, 4], Some(&[0, 0, 1, 1])).unwrap();
+        let paired_zero = mean_estimate(&s4.rows(), &[0.0, 2.0, 0.0, 2.0]).unwrap();
+        assert_eq!(paired_zero.value(), 1.0);
+        assert!(
+            (paired_zero
+                .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                - 0.5)
+                .abs()
+                < 1e-14
+        );
+        assert_eq!(
+            paired_zero
+                .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .status,
+            InferenceStatus::Degenerate
+        );
+        let b53 = 2.0_f64.powi(53);
+        let shifted = mean_estimate(&s4.rows(), &[b53, b53 + 2.0, b53, b53 + 2.0]).unwrap();
+        assert_eq!(shifted.value(), b53);
+        let shifted_hc = shifted
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0).with_null(b53))
+            .unwrap();
+        assert_eq!(shifted_hc.status, InferenceStatus::Ok);
+        assert!((shifted_hc.std_error.unwrap() - 0.5).abs() < 1e-14);
+        assert!((shifted_hc.statistic.unwrap() - 2.0).abs() < 1e-14);
+        assert!(
+            shifted_hc
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("two-part center"))
+        );
+        let shifted_cr = shifted
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap();
+        assert_eq!(shifted_cr.status, InferenceStatus::Degenerate);
+        assert_eq!(shifted_cr.std_error, Some(0.0));
+
+        let m_lo = mean_estimate(&s2.rows(), &[b53 + 2.0, b53 + 4.0]).unwrap();
+        let m_hi = mean_estimate(&s2.rows(), &[b53 + 4.0, b53 + 6.0]).unwrap();
+        let m_diff = m_hi.try_sub(&m_lo).unwrap();
+        assert_eq!(m_diff.value(), 2.0);
+        assert_eq!(
+            m_diff
+                .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+                .unwrap()
+                .status,
+            InferenceStatus::Degenerate
+        );
+
+        // Validation errors: dimension mismatch, < 2 rows, non-finite input.
+        assert!(matches!(
+            mean_estimate(&s3.rows(), &[1.0, 2.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        let one_row = s3.select(&[1]).unwrap();
+        assert!(matches!(
+            mean_estimate(&one_row, &[1.0]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            mean_estimate(&s3.rows(), &[1.0, f64::NAN, 3.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    #[test]
+    fn round4_two_part_mean_contrasts_agree_across_equivalent_forms() {
+        use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+        let q = 2.0_f64.powi(-53);
+        let ids: Vec<i64> = (0..128).collect();
+        let clusters: Vec<i64> = ids.iter().map(|i| i / 2).collect();
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        let rows = sample.rows();
+
+        let mut x = Vec::with_capacity(128);
+        let mut y = Vec::with_capacity(128);
+        for _ in 0..32 {
+            x.extend_from_slice(&[0.875, 1.125, 0.875, 1.125 + 4.0 * q]);
+            y.extend_from_slice(&[0.875, 1.125, 0.875, 1.125]);
+        }
+        let d_vec: Vec<f64> = x.iter().zip(&y).map(|(u, v)| u - v).collect();
+        let x_m1: Vec<f64> = x.iter().map(|u| u - 1.0).collect();
+
+        let hc = InferenceRequest::new(InferenceVcov::Hc0);
+        let cr = InferenceRequest::new(InferenceVcov::Cr0);
+
+        let direct = mean_estimate(&rows, &d_vec).unwrap();
+        let mx = mean_estimate(&rows, &x).unwrap();
+        let my = mean_estimate(&rows, &y).unwrap();
+        let diff_means = mx.try_sub(&my).unwrap();
+        let mx_sub_1 = mx.try_sub_const(1.0).unwrap();
+        let direct_m1 = mean_estimate(&rows, &x_m1).unwrap();
+        let add_remove = direct
+            .try_add_const(1.0)
+            .unwrap()
+            .try_sub_const(1.0)
+            .unwrap();
+        let ratio_m1 = mx.try_div(&my).unwrap().try_sub_const(1.0).unwrap();
+
+        let expected_hc_se = q * (3.0 / 128.0_f64).sqrt();
+        let expected_hc_z = (128.0 / 3.0_f64).sqrt();
+        let expected_cr_se = q / 8.0;
+
+        for est in [&direct, &diff_means, &add_remove] {
+            assert_eq!(est.value(), q);
+            let h = est.infer(&hc).unwrap();
+            assert_eq!(h.status, InferenceStatus::Ok);
+            assert!((h.std_error.unwrap() / expected_hc_se - 1.0).abs() < 1e-13);
+            assert!((h.statistic.unwrap() - expected_hc_z).abs() < 1e-12);
+
+            let c = est.infer(&cr).unwrap();
+            assert_eq!(c.status, InferenceStatus::Ok);
+            assert!((c.std_error.unwrap() / expected_cr_se - 1.0).abs() < 1e-13);
+            assert!((c.statistic.unwrap() - 8.0).abs() < 1e-12);
+            assert!(c.p_value.unwrap() < 1e-14);
+        }
+
+        // Ratio `(mean(x) / mean(y)) - 1` preserves both point signal `q` and exact CR0 z = 8.
+        assert_eq!(ratio_m1.value(), q);
+        let r_cr = ratio_m1.infer(&cr).unwrap();
+        assert_eq!(r_cr.status, InferenceStatus::Ok);
+        assert!((r_cr.statistic.unwrap() - 8.0).abs() < 1e-12);
+        // Exact HC0 variance of `mean(x)/mean(y)` includes `-a_lo * v_i` (11.0625 * 32 / 128^2 * q^2).
+        let expected_ratio_hc_se = q * (11.0625 * 32.0 / (128.0_f64 * 128.0)).sqrt();
+        let r_hc = ratio_m1.infer(&hc).unwrap();
+        assert!((r_hc.std_error.unwrap() / expected_ratio_hc_se - 1.0).abs() < 1e-12);
+
+        // `mean(x) - 1`, `mean(x - 1)`, and `mean(x)` with `CR0.with_null(1.0)` all give z = 8.
+        for est in [&mx_sub_1, &direct_m1] {
+            assert_eq!(est.value(), q);
+            let c = est.infer(&cr).unwrap();
+            assert_eq!(c.status, InferenceStatus::Ok);
+            assert!((c.statistic.unwrap() - 8.0).abs() < 1e-12);
+        }
+
+        let mx_hc = mx.infer(&hc.with_null(1.0)).unwrap();
+        assert_eq!(mx_hc.status, InferenceStatus::Ok);
+        assert!((mx_hc.std_error.unwrap() - 0.125 / 128.0_f64.sqrt()).abs() < 1e-14);
+        assert!(mx_hc.statistic.unwrap().abs() < 1e-12);
+        assert!(
+            !mx_hc
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("two-part center")),
+            "ordinary HC0 should not emit low-limb rounding warning"
+        );
+
+        let mx_cr = mx.infer(&cr.with_null(1.0)).unwrap();
+        let mx_cr_exp = mx.explain(&cr.with_null(1.0)).unwrap();
+        assert_eq!(mx_cr.status, InferenceStatus::Ok);
+        assert_eq!(mx_cr.estimate, 1.0);
+        assert!((mx_cr.statistic.unwrap() - 8.0).abs() < 1e-12);
+        assert!(mx_cr.p_value.unwrap() < 1e-14);
+        assert!(
+            mx_cr
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("two-part center")),
+            "CR0 must explain that public f64 estimate rounded away low-order residual"
+        );
+        assert!(
+            mx_cr_exp
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("two-part center"))
+        );
     }
 }

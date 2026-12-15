@@ -8,6 +8,7 @@ members = [
     "crates/so-optim",
     "crates/so-dist",
     "crates/so-formula",
+    "crates/so-infer",
     "crates/so-stats",
     "crates/so-reg",
     "crates/so-panel",
@@ -39,6 +40,7 @@ so-autodiff = { path = "crates/so-autodiff", version = "0.4.0" }
 so-optim = { path = "crates/so-optim", version = "0.4.0" }
 so-dist = { path = "crates/so-dist", version = "0.4.0" }
 so-formula = { path = "crates/so-formula", version = "0.4.0" }
+so-infer = { path = "crates/so-infer", version = "0.4.0" }
 so-stats = { path = "crates/so-stats", version = "0.4.0" }
 so-reg = { path = "crates/so-reg", version = "0.4.0" }
 so-panel = { path = "crates/so-panel", version = "0.4.0" }

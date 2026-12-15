@@ -1,7 +1,7 @@
 //! Pure-Rust umbrella facade for the **StatOxide** statistical computing ecosystem.
 //!
 //! StatOxide is organized as an acyclic three-tier workspace (`kernel` → `domain` → `surface`).
-//! This crate re-exports all 16 `kernel` and `domain` crates behind granular Cargo feature flags
+//! This crate re-exports all 17 `kernel` and `domain` crates behind granular Cargo feature flags
 //! together with a curated [`prelude`] of high-frequency types, estimators, and inference contracts.
 //!
 //! # Architecture & Feature Flags
@@ -17,8 +17,8 @@
 //! | Feature | Tier | Crate | Scope |
 //! | :--- | :--- | :--- | :--- |
 //! | *(always on)* | `kernel` | `so-core` | Errors, policies, `SoRng`, zero-copy `TableView`, inference contracts |
-//! | `full` *(default)* | umbrella | `kernel` + `domain` | Enables all 16 kernel and domain crates |
-//! | `kernel` | `kernel` | all 7 kernel crates | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula` |
+//! | `full` *(default)* | umbrella | `kernel` + `domain` | Enables all 17 kernel and domain crates |
+//! | `kernel` | `kernel` | all 8 kernel crates | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` |
 //! | `domain` | `domain` | all 9 domain crates | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` |
 //! | `special` | `kernel` | `so-special` | Pure-Rust special functions, tail-accurate inverses, quadrature, FFT |
 //! | `linalg` | `kernel` | `so-linalg` | Dense/sparse/banded linear algebra (`faer`), Lyapunov/Sylvester, HDFE |
@@ -26,6 +26,7 @@
 //! | `optim` | `kernel` | `so-optim` | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, IPM LP/QP |
 //! | `dist` | `kernel` | `so-dist` | Continuous, discrete, multivariate distributions, bijectors, AD log-pdfs |
 //! | `formula` | `kernel` | `so-formula` | Wilkinson-Rogers formula compiler, contrasts, B-spline & natural splines |
+//! | `infer` | `kernel` | `so-infer` | Composable first-order joint inference (HC0/CR0), root identity, signed contributions |
 //! | `stats` | `domain` | `so-stats` | Descriptive stats, hypothesis/GoF tests, multiple testing, FFT KDE, conformal |
 //! | `reg` | `domain` | `so-reg` | OLS/WLS/GLS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
 //! | `panel` | `domain` | `so-panel` | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
@@ -100,6 +101,10 @@ pub use so_dist as dist;
 #[cfg(feature = "formula")]
 #[cfg_attr(docsrs, doc(cfg(feature = "formula")))]
 pub use so_formula as formula;
+
+#[cfg(feature = "infer")]
+#[cfg_attr(docsrs, doc(cfg(feature = "infer")))]
+pub use so_infer as infer;
 
 #[cfg(feature = "stats")]
 #[cfg_attr(docsrs, doc(cfg(feature = "stats")))]
@@ -178,6 +183,12 @@ pub mod prelude {
         PolyState,
     };
 
+    #[cfg(feature = "infer")]
+    pub use so_infer::{
+        Cr0Restriction, Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation, Inference,
+        InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo, Rows, RowsClusterCodes, Sample,
+    };
+
     #[cfg(feature = "stats")]
     pub use so_stats::{
         AdDistribution, AlphaSpending, AndersonKSampResult, BandwidthRule, BootstrapMethod,
@@ -191,10 +202,11 @@ pub mod prelude {
         cohens_kappa, cqr_intervals, cupac_lin_ab_test, cuped_ab_test, describe,
         differential_entropy, dunnett_test, epps_singleton_2samp, fleiss_kappa,
         group_sequential_bounds, kendall_tau, kruskal_wallis, lilliefors_test, mann_whitney_u,
-        meta_analysis, mood_scale_test, msprt_normal, odds_ratio_2x2, pearson_r, permutation_test,
-        proportion_confint, proportions_ztest, relative_risk_2x2, shannon_entropy, shapiro_wilk,
-        somers_d, spearman_r, split_conformal_regression, t_test_1samp, t_test_ind, t_test_rel,
-        tost_ind, tukey_hsd, wilcoxon_signed_rank, yeojohnson_llf, yeojohnson_transform,
+        mean_estimate, meta_analysis, mood_scale_test, msprt_normal, odds_ratio_2x2, pearson_r,
+        permutation_test, proportion_confint, proportions_ztest, relative_risk_2x2,
+        shannon_entropy, shapiro_wilk, somers_d, spearman_r, split_conformal_regression,
+        t_test_1samp, t_test_ind, t_test_rel, tost_ind, tukey_hsd, wilcoxon_signed_rank,
+        yeojohnson_llf, yeojohnson_transform,
     };
 
     #[cfg(feature = "reg")]

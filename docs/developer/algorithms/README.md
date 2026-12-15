@@ -16,7 +16,11 @@ Every design note follows five core sections:
 
 ---
 
-## Algorithm Design Note Registry
+## Proposed work
+
+[First-order joint inference from unit contributions](kernel/influence-functions.md) derives the scaling, signs and covariance formulas for [ADR-003](../decisions/ADR-003-composable-inference.md). It includes exact reference data for two overlapping regression designs.
+
+## Algorithm Design Note Registry for 0.4.0
 
 > [!NOTE]
 > **All 15 Algorithm Design Notes Shipped (`0.4.0`):** All **6 Tier 1 Kernel (`kernel/`)** design notes and all **9 Tier 2 Modeling Domain (`domain/`)** design notes (covering every modeling crate across Waves 1–5) are authored, implemented, and verified against **597 live external oracle tests (0 xfail)**.

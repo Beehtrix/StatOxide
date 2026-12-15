@@ -430,6 +430,92 @@ impl ColPivQrSolver {
         }
         h
     }
+
+    /// Compute the contrast score-projection vector $X (X^\top X)^{-1} v = Q (R^{-\top} \Pi^\top v)$
+    /// for a full-column-rank design ($r = p$) without forming $X^\top X$ or squaring the
+    /// condition number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if `self.rank() < self.ncols()`,
+    /// [`SoError::DimensionMismatch`] if `contrast.len() != self.ncols()`,
+    /// [`SoError::NonFiniteInput`] if `contrast` has non-finite entries, or
+    /// [`SoError::NumericalInstability`] if the triangular solve or Householder apply overflows.
+    pub fn solve_x_xtx_inv_contrast(&self, contrast: &[f64]) -> SoResult<Vec<f64>> {
+        let p = self.ncols;
+        if contrast.len() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "ColPivQrSolver::solve_x_xtx_inv_contrast contrast".to_owned(),
+                expected: p,
+                actual: contrast.len(),
+            });
+        }
+        if self.rank < p {
+            return Err(SoError::SingularMatrix(format!(
+                "ColPivQrSolver::solve_x_xtx_inv_contrast requires full column rank {p}, got {}",
+                self.rank
+            )));
+        }
+        for (index, &v) in contrast.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "contrast".to_owned(),
+                    index,
+                });
+            }
+        }
+
+        // Permute contrast: rhs = Pi^T v.
+        let mut h = Mat::<f64>::zeros(self.nrows, 1);
+        match &self.inner {
+            QrFactorInner::Blocked(_) => {
+                for (j, &val) in contrast.iter().enumerate() {
+                    h[(j, 0)] = val;
+                }
+            }
+            QrFactorInner::Pivoted(qr) => {
+                let fwd = qr.P().arrays().0;
+                for (j, &orig_idx) in fwd[..p].iter().enumerate() {
+                    h[(j, 0)] = contrast[orig_idx];
+                }
+            }
+        }
+
+        // Solve R^T h_top = Pi^T v (R^T is lower triangular).
+        let par = faer::get_global_parallelism();
+        let r_t = self.inner.thin_r().get(..p, ..p).transpose();
+        solve_lower_triangular_in_place(r_t, h.as_mut().subrows_mut(0, p), par);
+
+        // Apply thin Q to [h_top; 0] in place via Householder sequence.
+        let q_basis = self.inner.q_basis().get(.., ..p);
+        let q_coeff = self.inner.q_coeff().get(.., ..p);
+        let block_size = q_coeff.nrows();
+        let mut mem = MemBuffer::new(
+            apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(
+                self.nrows, block_size, 1,
+            ),
+        );
+        apply_block_householder_sequence_on_the_left_in_place_with_conj(
+            q_basis,
+            q_coeff,
+            Conj::No,
+            h.as_mut(),
+            par,
+            MemStack::new(&mut mem),
+        );
+
+        let mut out = Vec::with_capacity(self.nrows);
+        for i in 0..self.nrows {
+            let val = h[(i, 0)];
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "ColPivQrSolver::solve_x_xtx_inv_contrast produced non-finite value".to_owned(),
+                ));
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
 }
 
 /// Thin Singular Value Decomposition solver ($A = U \Sigma V^\top$).
@@ -1411,6 +1497,92 @@ mod tests {
         assert!(matches!(
             LuSolver::factor(singular.as_ref()),
             Err(SoError::SingularMatrix(_))
+        ));
+    }
+
+    #[test]
+    fn col_piv_qr_solve_x_xtx_inv_contrast_blocked_pivoted_and_errors() {
+        // 1. Blocked well-conditioned tall matrix: X (X^T X)^{-1} v vs direct inverse.
+        let x_well = mat_from_row_major(
+            &[
+                1.0, 0.0, 2.0, //
+                1.0, 1.0, 1.0, //
+                1.0, 2.0, 3.0, //
+                1.0, 3.0, 1.0, //
+                1.0, 4.0, 5.0, //
+                1.0, 5.0, 2.0,
+            ],
+            6,
+            3,
+        )
+        .unwrap();
+        let qr_well = ColPivQrSolver::factor(x_well.as_ref(), None).unwrap();
+        let xtx_inv = qr_well.xtx_pinv().unwrap();
+        let v = [0.5, -1.25, 0.75];
+        let z = qr_well.solve_x_xtx_inv_contrast(&v).unwrap();
+        let mut xtx_inv_v = [0.0; 3];
+        for j in 0..3 {
+            for k in 0..3 {
+                xtx_inv_v[j] += xtx_inv[(j, k)] * v[k];
+            }
+        }
+        for i in 0..6 {
+            let expected = (0..3).map(|j| x_well[(i, j)] * xtx_inv_v[j]).sum::<f64>();
+            assert!(
+                (z[i] - expected).abs() < 1e-13,
+                "row {i}: {} vs {expected}",
+                z[i]
+            );
+        }
+
+        // 2. Forced column-pivoted path via large column scale disparity (triggers pivoted fallback).
+        let x_piv = mat_from_row_major(
+            &[
+                1e-5, 1e5, 1.0, //
+                2e-5, 2e5, 0.5, //
+                3e-5, -1e5, 2.0, //
+                4e-5, 3e5, -1.0, //
+                5e-5, 0.5e5, 1.5,
+            ],
+            5,
+            3,
+        )
+        .unwrap();
+        let qr_piv = ColPivQrSolver::factor(x_piv.as_ref(), None).unwrap();
+        assert_eq!(qr_piv.rank(), 3);
+        assert_ne!(qr_piv.pivot_order(), vec![0, 1, 2]);
+        let xtx_inv_piv = qr_piv.xtx_pinv().unwrap();
+        for col_idx in 0..3 {
+            let mut e_j = [0.0; 3];
+            e_j[col_idx] = 1.0;
+            let got = qr_piv.solve_x_xtx_inv_contrast(&e_j).unwrap();
+            for i in 0..5 {
+                let expected = (0..3)
+                    .map(|k| x_piv[(i, k)] * xtx_inv_piv[(k, col_idx)])
+                    .sum::<f64>();
+                let scale = expected.abs().max(1.0);
+                assert!(
+                    (got[i] - expected).abs() <= 1e-10 * scale,
+                    "col {col_idx} row {i}: {} vs {expected}",
+                    got[i]
+                );
+            }
+        }
+
+        // 3. Error cases: rank-deficient, dimension mismatch, non-finite contrast.
+        let x_sing = mat_from_row_major(&[1.0, 2.0, 2.0, 4.0, 3.0, 6.0], 3, 2).unwrap();
+        let qr_sing = ColPivQrSolver::factor(x_sing.as_ref(), None).unwrap();
+        assert!(matches!(
+            qr_sing.solve_x_xtx_inv_contrast(&[1.0, 0.0]),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            qr_well.solve_x_xtx_inv_contrast(&[1.0, 0.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            qr_well.solve_x_xtx_inv_contrast(&[1.0, f64::NAN, 0.0]),
+            Err(SoError::NonFiniteInput { .. })
         ));
     }
 }

@@ -4,6 +4,22 @@ This document defines the non-negotiable engineering standards, architectural in
 
 > **Scope separation:** This file governs engineering workflow and AI-agent execution. Human-oriented user and developer documentation lives under [docs/](docs/README.md) and must remain free of AI-agent coordination chatter.
 
+### How to make engineering decisions
+
+Prioritize **correctness, usefulness, speed, then composability**, in that order. Begin with a real caller, a small reproducible input and the result or failure they need. Deliver the smallest end-to-end change that solves it. A narrower supported domain, an extra pass over the data or a specialized implementation can be a good trade. Preserve the statistical target, numerical safeguards and explicit failure behavior.
+
+Before adding a public abstraction, crate, compiler pass or dependency, answer these questions in the relevant existing design note or ADR. A short paragraph or table is enough.
+
+1. What concrete user operation is difficult or wrong today?
+2. What is the simplest solution using the current code?
+3. What work or code disappears for the caller?
+4. Which existing or immediate consumers share the implementation?
+5. What are the time, memory and maintenance costs? Distinguish measured results from estimates.
+6. Which independent reference, invariant and failure case can run in CI?
+7. How can the implementation change without forcing callers to migrate?
+
+When the benefit is speculative, keep the implementation local and revisit it after another use case or a measured bottleneck. Avoid unused traits, empty crates, speculative backends and parallel implementations. Formal proofs and research prototypes are optional tools. A paper alone does not justify a runtime dependency, public API or release gate.
+
 ---
 
 ## 1. Project Identity & Zero-Legacy Policy
@@ -21,16 +37,17 @@ This document defines the non-negotiable engineering standards, architectural in
 2. **Strict honesty:** Never claim an unbuilt crate, unverified oracle parity, unshipped registry listing, or unexecuted check as complete. Distinguish **shipped `0.4.0` releases** (17 crates.io crates + PyPI `0.4.0`), **implemented & verified components** (`so-r2` ready for crates.io; companion `r-statoxide` 14/14 launching via R-universe & GitHub Releases), and **planned future work** (e.g., `R-multiverse`, `so-capi`) in every report, doc, and commit.
 3. **OSS-clean red line:** Never commit absolute local home-directory paths, personal email addresses, credentials, machine-specific artifacts, or temporary scratch files.
 4. **Link integrity red line:** Every relative markdown link in `README.md`, `AGENTS.md`, and `docs/**` must resolve to an existing tracked file. Use inline code formatting for planned future paths.
+5. **Research handoff:** Translate any mathematical work into an implementable algorithm, its assumptions and unsupported cases, a reproducible reference answer, tolerances and a command that can become a test. Record unresolved questions precisely and continue independent work. Keep unsupported cases explicit until resolved.
 
 ---
 
 ## 3. Three-Tier Architecture (`kernel` → `domain` → `surface`)
 
-StatOxide uses a **19-crate** acyclic three-tier statistical computing workspace topology (see [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), and [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md)), paired with the external companion R package repository `EthanNOV56/r-statoxide`:
+StatOxide uses a **20-crate** acyclic three-tier statistical computing workspace topology (see [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md), and [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md)), paired with the external companion R package repository `EthanNOV56/r-statoxide`:
 
 | Tier | Crates | Dependency Rule |
 | :--- | :--- | :--- |
-| **Kernel (`kernel`, 7)** | `so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula` | May depend only on lower `kernel` crates; **never** on `domain` or `surface`. |
+| **Kernel (`kernel`, 8)** | `so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`, `so-infer` | May depend only on lower `kernel` crates; **never** on `domain` or `surface`. |
 | **Modeling Domains (`domain`, 9)** | `so-stats`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes` | Depend on `kernel` and strictly whitelisted peer `domain` edges declared in [tools/policy.toml](tools/policy.toml). **Never** on `surface`. |
 | **Surfaces (`surface`, 3)** | `statoxide` (pure-Rust umbrella crate), `so-py` (PyO3 `abi3-py311` facade: `crates/so-py/` + `py-statoxide/`), `so-r2` (pure-Rust R-to-Rust contributor compiler: `crates/so-r2/`) | Independent sibling surfaces (`independent_siblings = ["statoxide", "so-py", "so-r2"]`): depend directly on `kernel` (and `domain` for `statoxide`/`so-py`), never on each other. Zero duplicated math. |
 
@@ -66,6 +83,27 @@ Dependency boundaries are mechanically enforced by [tools/policy.toml](tools/pol
 4. **Zero-allocation hot paths:** `so-autodiff` compiled graph evaluation and inner optimizer/MCMC leapfrog loops must operate over pre-allocated buffers without heap allocation per step.
 5. **No panics in library code:** `unwrap()`, `expect()`, `panic!()`, `todo!()`, and `unimplemented!()` are forbidden in non-test library code. `unsafe` is forbidden outside audited zero-copy buffer/FFI boundaries and requires an explicit `// SAFETY:` justification.
 6. **Authoritative oracle parity:** Every statistical estimator must be validated against mature reference ecosystems (NIST StRD, SciPy, statsmodels, linearmodels, arch, lifelines, DoWhy/DoubleML/EconML, PyMC/ArviZ, R `stats`/`MASS`/`sandwich`/`fixest`/`survival`/`did`/`grf`/`rdrobust`/`lavaan`, Stata) per [Verification & Oracles](docs/developer/architecture/verification-and-oracles.md).
+
+### Statistical interfaces and optimization
+
+- **Capabilities.** Use ordinary Rust types and small traits to express what a computation can supply, such as signed contributions, leverage or a refit operation. Expose only estimator and inference combinations with a tested derivation.
+- **Runtime checks.** Validate actual inputs, unit identities, retained rows, rank, convergence and required group or time metadata. Give a specific error or diagnostic when a requested calculation is undefined. Never silently switch methods, assume independence or substitute a generic bootstrap.
+- **Assumptions.** State the target, sampling unit, dependence assumptions, approximation and correction choices where the caller can inspect them. A type or successful diagnostic cannot certify independence, identification or finite-sample coverage.
+- **Optimization.** Preserve all information needed by the requested outputs, including sample alignment and diagnostics. Compare optimized and direct results on adversarial inputs. If a summary loses information, retain the needed state, rescan or decline the request. Benchmark fast paths against the same outputs, precision and missing-data policy.
+
+### Evidence for implementation changes
+
+Use the [verification framework](docs/developer/architecture/verification-and-oracles.md) with evidence proportional to the change. Attach the applicable results to the implementation review. These checks complement the workspace gates in section 10.
+
+| Evidence | What to provide |
+| --- | --- |
+| Reference agreement | An independent oracle, version, conventions, compact offline case and explicit tolerances for each new estimator or inference method |
+| Mathematical properties | A test that survives a valid transformation and a negative test that catches a plausible silent error |
+| Numerical stability | Relevant boundary cases such as collinearity, extreme scales, cancellation, invalid inputs or a failed solve |
+| Statistical validity | For new coverage, size or bias claims, a seeded simulation with data-generating process, sampling design, replication count, Monte Carlo uncertainty and predeclared acceptance bounds |
+| Engineering cost | For performance claims and release benchmarks, a reproducible workload, baseline, build profile, hardware, thread count, timing and memory or allocation evidence |
+
+Keep compact deterministic cases in routine CI. Run expensive simulations and scale benchmarks as reproducible extended checks. Report what ran, what failed and what remains unverified. A documentation-only change needs link, policy, diff and applicable example checks. Preserve the full release checks for implementation slices.
 
 ---
 

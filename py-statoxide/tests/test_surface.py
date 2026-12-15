@@ -23,6 +23,7 @@ EXPECTED_SUBMODULES = (
     "linalg",
     "formula",
     "optim",
+    "infer",
     "stats",
     "reg",
     "panel",

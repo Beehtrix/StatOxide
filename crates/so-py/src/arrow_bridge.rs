@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyString};
 use so_core::{OwnedColumn, Table};
 
+use crate::numpy_bridge::reject_numpy_masked;
 use crate::so_err_to_py;
 
 const MAX_IMPORT_ROWS: usize = 200_000_000;
@@ -1356,6 +1357,8 @@ fn is_missing_py_scalar(val: &Bound<'_, PyAny>) -> bool {
 }
 
 fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<OwnedColumn> {
+    reject_numpy_masked(obj, col_name)?;
+
     // 1. Direct Arrow C Array column (PyArrow Array, Polars Series, Arrow-backed Pandas Series)
     if obj.hasattr("__arrow_c_array__")? {
         return extract_arrow_c_array_column(obj, col_name);
@@ -1405,6 +1408,7 @@ fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<Ow
     } else {
         obj.clone()
     };
+    reject_numpy_masked(&target, col_name)?;
 
     // 4. Zero-copy typed 1D NumPy arrays
     if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, f64>>() {
@@ -1472,6 +1476,7 @@ fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<Ow
     let mut has_missing = false;
 
     for item in &items {
+        reject_numpy_masked(item, col_name)?;
         if is_missing_py_scalar(item) {
             has_missing = true;
             continue;
@@ -1502,6 +1507,12 @@ fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<Ow
         } else {
             has_str = true;
         }
+    }
+
+    if !has_str && has_bool && (has_int || has_float) {
+        return Err(so_err_to_py(so_core::SoError::InvalidInput(format!(
+            "column `{col_name}` mixes boolean and numeric values; convert explicitly"
+        ))));
     }
 
     if has_str {

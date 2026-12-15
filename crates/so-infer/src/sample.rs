@@ -1,0 +1,651 @@
+//! Root sampling context ([`Sample`]) and explicit row selections ([`Rows`]).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+
+use so_core::{SoError, SoResult, TableView};
+
+/// Dense zero-based one-way cluster index aligned to root unit order.
+pub(crate) struct ClusterIndex {
+    pub(crate) codes: Box<[usize]>,
+    pub(crate) n_clusters: usize,
+}
+
+/// Immutable root sample backing storage; allocation address defines private root identity.
+pub(crate) struct SampleInner {
+    unit_ids: Box<[i64]>,
+    id_to_root: HashMap<i64, usize>,
+    clusters: Option<ClusterIndex>,
+}
+
+impl SampleInner {
+    #[inline]
+    pub(crate) fn n_units(&self) -> usize {
+        self.unit_ids.len()
+    }
+
+    #[inline]
+    pub(crate) fn clusters(&self) -> Option<&ClusterIndex> {
+        self.clusters.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn n_clusters(&self) -> Option<usize> {
+        self.clusters.as_ref().map(|c| c.n_clusters)
+    }
+
+    /// Count the number of distinct root clusters represented among `root_indices`.
+    pub(crate) fn count_clusters_in_indices(
+        &self,
+        root_indices: impl IntoIterator<Item = usize>,
+    ) -> Option<usize> {
+        let clusters = self.clusters.as_ref()?;
+        let g = clusters.n_clusters;
+        if g <= 64 {
+            let mut mask = 0_u64;
+            for r in root_indices {
+                if let Some(&code) = clusters.codes.get(r) {
+                    mask |= 1_u64 << code;
+                }
+            }
+            return Some(mask.count_ones() as usize);
+        }
+        let mut seen = vec![0_u64; g.div_ceil(64)];
+        let mut count = 0usize;
+        for r in root_indices {
+            if let Some(&code) = clusters.codes.get(r) {
+                let word_idx = code / 64;
+                let bit = 1_u64 << (code % 64);
+                if let Some(word) = seen.get_mut(word_idx)
+                    && (*word & bit) == 0
+                {
+                    *word |= bit;
+                    count += 1;
+                }
+            }
+        }
+        Some(count)
+    }
+}
+
+/// Root sampling frame owning unique unit identifiers and optional one-way cluster labels.
+///
+/// Cloning a [`Sample`] is $O(1)$ and preserves its private root identity. Calling
+/// [`Sample::new`] again with identical keys creates an independent root that cannot
+/// be combined with estimates from the first sample.
+#[derive(Clone)]
+pub struct Sample {
+    inner: Arc<SampleInner>,
+}
+
+impl fmt::Debug for Sample {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sample")
+            .field("n_units", &self.n_units())
+            .field("n_clusters", &self.n_clusters())
+            .finish()
+    }
+}
+
+impl Sample {
+    /// Construct a validated root [`Sample`] from unique integer unit IDs and optional
+    /// root-aligned one-way cluster labels.
+    ///
+    /// Cluster labels are deterministically mapped to dense codes `0..G` in first-appearance
+    /// order so bijective relabeling of cluster identifiers preserves CR0 reductions bit-for-bit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if `unit_ids` is empty,
+    /// [`SoError::DimensionMismatch`] if `cluster_ids` has a different length from `unit_ids`,
+    /// or [`SoError::InvalidInput`] if `unit_ids` contains duplicate keys.
+    pub fn new(unit_ids: &[i64], cluster_ids: Option<&[i64]>) -> SoResult<Self> {
+        let n = unit_ids.len();
+        if n == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "Sample::new requires at least 1 unit".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if let Some(cids) = cluster_ids
+            && cids.len() != n
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "Sample::new cluster_ids".to_owned(),
+                expected: n,
+                actual: cids.len(),
+            });
+        }
+
+        let mut id_to_root = HashMap::with_capacity(n);
+        for (idx, &id) in unit_ids.iter().enumerate() {
+            if let Some(prev) = id_to_root.insert(id, idx) {
+                return Err(SoError::InvalidInput(format!(
+                    "Sample::new: duplicate unit id at indices {prev} and {idx}"
+                )));
+            }
+        }
+
+        let clusters = cluster_ids.map(|cids| {
+            let mut label_to_code: HashMap<i64, usize> = HashMap::new();
+            let mut codes = Vec::with_capacity(n);
+            for &label in cids {
+                let next_code = label_to_code.len();
+                let code = *label_to_code.entry(label).or_insert(next_code);
+                codes.push(code);
+            }
+            let n_clusters = label_to_code.len();
+            ClusterIndex {
+                codes: codes.into_boxed_slice(),
+                n_clusters,
+            }
+        });
+
+        Ok(Self {
+            inner: Arc::new(SampleInner {
+                unit_ids: unit_ids.to_vec().into_boxed_slice(),
+                id_to_root,
+                clusters,
+            }),
+        })
+    }
+
+    /// Return the total number of unique units $N$ in this root sample.
+    #[inline]
+    #[must_use]
+    pub fn n_units(&self) -> usize {
+        self.inner.n_units()
+    }
+
+    /// Return `true` if one-way cluster labels were supplied for this root sample.
+    #[inline]
+    #[must_use]
+    pub fn has_clusters(&self) -> bool {
+        self.inner.clusters.is_some()
+    }
+
+    /// Return the number of distinct clusters in the root sample, if cluster labels exist.
+    #[inline]
+    #[must_use]
+    pub fn n_clusters(&self) -> Option<usize> {
+        self.inner.n_clusters()
+    }
+
+    /// Return `true` if `self` and `other` share the exact same root sample identity.
+    #[inline]
+    #[must_use]
+    pub fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Return a zero-allocation [`Rows`] selection covering all root units in root order.
+    #[inline]
+    #[must_use]
+    pub fn rows(&self) -> Rows {
+        Rows {
+            sample: Arc::clone(&self.inner),
+            order: RowOrder::Identity,
+        }
+    }
+
+    /// Select and optionally reorder a subset of unique, known units by their integer IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if any unit ID is unknown or duplicated in `unit_ids`.
+    pub fn select(&self, unit_ids: &[i64]) -> SoResult<Rows> {
+        let n_root = self.inner.n_units();
+        let m = unit_ids.len();
+        let mut indices = Vec::with_capacity(m);
+
+        if m <= n_root / 16 {
+            let mut seen = HashSet::with_capacity(m);
+            for (pos, &id) in unit_ids.iter().enumerate() {
+                let Some(&root_idx) = self.inner.id_to_root.get(&id) else {
+                    return Err(SoError::InvalidInput(format!(
+                        "Sample::select: unknown unit id at local index {pos}"
+                    )));
+                };
+                if !seen.insert(root_idx) {
+                    return Err(SoError::InvalidInput(format!(
+                        "Sample::select: duplicate unit id at local index {pos}"
+                    )));
+                }
+                indices.push(root_idx);
+            }
+        } else {
+            let mut seen = vec![0_u64; n_root.div_ceil(64)];
+            for (pos, &id) in unit_ids.iter().enumerate() {
+                let Some(&root_idx) = self.inner.id_to_root.get(&id) else {
+                    return Err(SoError::InvalidInput(format!(
+                        "Sample::select: unknown unit id at local index {pos}"
+                    )));
+                };
+                let word_idx = root_idx / 64;
+                let bit = 1_u64 << (root_idx % 64);
+                if let Some(word) = seen.get_mut(word_idx) {
+                    if (*word & bit) != 0 {
+                        return Err(SoError::InvalidInput(format!(
+                            "Sample::select: duplicate unit id at local index {pos}"
+                        )));
+                    }
+                    *word |= bit;
+                }
+                indices.push(root_idx);
+            }
+        }
+
+        Ok(Rows {
+            sample: Arc::clone(&self.inner),
+            order: RowOrder::Mapped(Arc::from(indices)),
+        })
+    }
+}
+
+/// Internal local-to-root index map carried by [`Rows`].
+#[derive(Clone)]
+pub(crate) enum RowOrder {
+    /// Identity mapping `local_idx == root_idx` for `0..N` (zero allocation).
+    Identity,
+    /// Explicit local-to-root mapping `local_idx -> indices[local_idx]`.
+    Mapped(Arc<[usize]>),
+}
+
+/// Verified row selection and ordering handle attached to a single root [`Sample`].
+#[derive(Clone)]
+pub struct Rows {
+    pub(crate) sample: Arc<SampleInner>,
+    pub(crate) order: RowOrder,
+}
+
+impl fmt::Debug for Rows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rows")
+            .field("len", &self.len())
+            .field("n_root", &self.n_root())
+            .finish()
+    }
+}
+
+impl Rows {
+    /// Return the number of selected rows in local order.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &self.order {
+            RowOrder::Identity => self.sample.n_units(),
+            RowOrder::Mapped(indices) => indices.len(),
+        }
+    }
+
+    /// Return `true` if no rows are selected.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return the total number of units $N$ in the underlying root sample.
+    #[inline]
+    #[must_use]
+    pub fn n_root(&self) -> usize {
+        self.sample.n_units()
+    }
+
+    /// Return `true` if `self` and `other` belong to the exact same root sample.
+    #[inline]
+    #[must_use]
+    pub fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sample, &other.sample)
+    }
+
+    /// Compose a Boolean mask with this selection, preserving the relative order of kept rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `mask.len() != self.len()`.
+    pub fn filter(&self, mask: &[bool]) -> SoResult<Self> {
+        let expected = self.len();
+        if mask.len() != expected {
+            return Err(SoError::DimensionMismatch {
+                context: "Rows::filter mask".to_owned(),
+                expected,
+                actual: mask.len(),
+            });
+        }
+
+        let kept: Vec<usize> = match &self.order {
+            RowOrder::Identity => mask
+                .iter()
+                .enumerate()
+                .filter_map(|(root_idx, &keep)| keep.then_some(root_idx))
+                .collect(),
+            RowOrder::Mapped(indices) => indices
+                .iter()
+                .copied()
+                .zip(mask.iter())
+                .filter_map(|(root_idx, &keep)| keep.then_some(root_idx))
+                .collect(),
+        };
+
+        Ok(Self {
+            sample: Arc::clone(&self.sample),
+            order: RowOrder::Mapped(Arc::from(kept)),
+        })
+    }
+
+    /// Return the total number of distinct clusters $G_{\text{root}}$ in the root sample
+    /// as a workspace upper bound for [`Rows::cluster_codes`], or `None` if no cluster labels
+    /// were configured.
+    ///
+    /// Note that a subset selection may touch strictly fewer than `root_n_clusters()` clusters.
+    #[inline]
+    #[must_use]
+    pub fn root_n_clusters(&self) -> Option<usize> {
+        self.sample.n_clusters()
+    }
+
+    /// Return a read-only exact-size iterator yielding the dense zero-based root cluster code
+    /// (`< root_n_clusters()`) for every local position in this selection's exact row order,
+    /// or `None` if the root sample has no cluster labels.
+    ///
+    /// Never exposes raw unit IDs, raw cluster labels, or private root tokens.
+    #[must_use]
+    pub fn cluster_codes(&self) -> Option<RowsClusterCodes<'_>> {
+        let codes = self.sample.clusters()?.codes.as_ref();
+        Some(match &self.order {
+            RowOrder::Identity => RowsClusterCodes {
+                root_codes: codes,
+                order: ClusterCodesOrder::Identity {
+                    pos: 0,
+                    len: codes.len(),
+                },
+            },
+            RowOrder::Mapped(indices) => RowsClusterCodes {
+                root_codes: codes,
+                order: ClusterCodesOrder::Mapped { indices, pos: 0 },
+            },
+        })
+    }
+
+    /// Compose an explicit local index list (such as [`so_formula::DesignMatrix::kept_rows`])
+    /// onto this selection, preserving exact row lineage and rejecting out-of-bounds or
+    /// duplicate local indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if any local index is `>= self.len()` or duplicated.
+    pub fn select_local_indices(&self, local_indices: &[usize]) -> SoResult<Self> {
+        let m = self.len();
+        let mut seen = vec![0_u64; m.div_ceil(64)];
+        let mut kept = Vec::with_capacity(local_indices.len());
+        for (pos, &loc) in local_indices.iter().enumerate() {
+            if loc >= m {
+                return Err(SoError::InvalidInput(format!(
+                    "Rows::select_local_indices: local index {loc} at position {pos} out of bounds for {m} row(s)"
+                )));
+            }
+            let word_idx = loc / 64;
+            let bit = 1_u64 << (loc % 64);
+            if let Some(word) = seen.get_mut(word_idx) {
+                if (*word & bit) != 0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "Rows::select_local_indices: duplicate local index {loc} at position {pos}"
+                    )));
+                }
+                *word |= bit;
+            }
+            let root_idx = match &self.order {
+                RowOrder::Identity => loc,
+                RowOrder::Mapped(indices) => indices[loc],
+            };
+            kept.push(root_idx);
+        }
+        Ok(Self {
+            sample: Arc::clone(&self.sample),
+            order: RowOrder::Mapped(Arc::from(kept)),
+        })
+    }
+
+    /// Verify that `unit_col` in `table` is an `i64` column matching this selection's exact
+    /// length and local unit ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `table.nrows() != self.len()`, or
+    /// [`SoError::InvalidInput`] if `unit_col` is missing, non-`i64`, or mismatched at any row.
+    pub fn verify_table_ids(&self, table: &TableView<'_>, unit_col: &str) -> SoResult<()> {
+        if table.nrows() != self.len() {
+            return Err(SoError::DimensionMismatch {
+                context: format!("Rows::verify_table_ids table `{unit_col}`"),
+                expected: self.len(),
+                actual: table.nrows(),
+            });
+        }
+        let ids = table.i64_column(unit_col)?;
+        self.verify_unit_ids(ids)
+    }
+
+    /// Verify that `unit_ids` matches this selection's exact length and local row ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `unit_ids.len() != self.len()`, or
+    /// [`SoError::InvalidInput`] if any position differs from the root sample's unit ID.
+    pub fn verify_unit_ids(&self, unit_ids: &[i64]) -> SoResult<()> {
+        let expected = self.len();
+        if unit_ids.len() != expected {
+            return Err(SoError::DimensionMismatch {
+                context: "Rows::verify_unit_ids".to_owned(),
+                expected,
+                actual: unit_ids.len(),
+            });
+        }
+
+        match &self.order {
+            RowOrder::Identity => {
+                for (pos, (&actual, &root_id)) in
+                    unit_ids.iter().zip(self.sample.unit_ids.iter()).enumerate()
+                {
+                    if actual != root_id {
+                        return Err(SoError::InvalidInput(format!(
+                            "Rows::verify_unit_ids: unit id mismatch at local index {pos}"
+                        )));
+                    }
+                }
+            }
+            RowOrder::Mapped(indices) => {
+                for (pos, (&actual, &root_idx)) in unit_ids.iter().zip(indices.iter()).enumerate() {
+                    let Some(&root_id) = self.sample.unit_ids.get(root_idx) else {
+                        return Err(SoError::InvalidInput(format!(
+                            "Rows::verify_unit_ids: invalid root index at local index {pos}"
+                        )));
+                    };
+                    if actual != root_id {
+                        return Err(SoError::InvalidInput(format!(
+                            "Rows::verify_unit_ids: unit id mismatch at local index {pos}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+enum ClusterCodesOrder<'a> {
+    Identity { pos: usize, len: usize },
+    Mapped { indices: &'a [usize], pos: usize },
+}
+
+/// Read-only iterator over dense root cluster codes aligned to a [`Rows`] selection's local order.
+pub struct RowsClusterCodes<'a> {
+    root_codes: &'a [usize],
+    order: ClusterCodesOrder<'a>,
+}
+
+impl Iterator for RowsClusterCodes<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match &mut self.order {
+            ClusterCodesOrder::Identity { pos, len } => {
+                if *pos >= *len {
+                    return None;
+                }
+                let code = self.root_codes[*pos];
+                *pos += 1;
+                Some(code)
+            }
+            ClusterCodesOrder::Mapped { indices, pos } => {
+                let &root_idx = indices.get(*pos)?;
+                *pos += 1;
+                self.root_codes.get(root_idx).copied()
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len();
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for RowsClusterCodes<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.order {
+            ClusterCodesOrder::Identity { pos, len } => len.saturating_sub(*pos),
+            ClusterCodesOrder::Mapped { indices, pos } => indices.len().saturating_sub(*pos),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_cluster_count_and_both_select_duplicate_paths() {
+        let n = 200usize;
+        let ids: Vec<i64> = (0..n).map(|i| (i as i64) * 2 + 1).collect();
+        let clusters: Vec<i64> = (0..n).map(|i| (i % 100) as i64).collect();
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        assert_eq!(sample.n_clusters(), Some(100));
+
+        // Small subset branch (m <= n / 16): 4 rows spanning 4 distinct clusters.
+        let small_ids = [ids[0], ids[1], ids[65], ids[99]];
+        let small_rows = sample.select(&small_ids).unwrap();
+        assert_eq!(small_rows.len(), 4);
+        assert_eq!(
+            sample.inner.count_clusters_in_indices([0, 1, 65, 99]),
+            Some(4)
+        );
+        assert!(matches!(
+            sample.select(&[ids[0], ids[1], ids[0]]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sample.select(&[ids[0], -999]),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Large subset branch (m > n / 16): 140 rows spanning 70 clusters (2 rows per cluster).
+        let large_ids: Vec<i64> = (0..70).flat_map(|c| [ids[c], ids[c + 100]]).collect();
+        let large_rows = sample.select(&large_ids).unwrap();
+        assert_eq!(large_rows.len(), 140);
+        assert_eq!(
+            sample
+                .inner
+                .count_clusters_in_indices((0..70).flat_map(|c| [c, c + 100])),
+            Some(70)
+        );
+
+        let mut dup_large = large_ids.clone();
+        dup_large[139] = large_ids[0];
+        assert!(matches!(
+            sample.select(&dup_large),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn rows_cluster_codes_select_local_indices_and_verify_table_ids() {
+        use so_core::{ColumnView, TableView};
+
+        let ids = [101, 102, 103, 104, 105, 106];
+        let clusters = [8, 8, 2, 2, 7, 7];
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        assert_eq!(sample.rows().root_n_clusters(), Some(3));
+
+        // Full identity order: codes follow first-seen cluster codes [0, 0, 1, 1, 2, 2].
+        let full_codes: Vec<usize> = sample.rows().cluster_codes().unwrap().collect();
+        assert_eq!(full_codes, vec![0, 0, 1, 1, 2, 2]);
+
+        // Unclustered sample yields None.
+        let unclustered = Sample::new(&ids, None).unwrap();
+        assert_eq!(unclustered.rows().root_n_clusters(), None);
+        assert!(unclustered.rows().cluster_codes().is_none());
+
+        // Shuffled selection -> filter -> select_local_indices preserves exact root cluster codes.
+        let shuffled = sample.select(&[106, 103, 101, 105, 102]).unwrap();
+        let filtered = shuffled.filter(&[true, false, true, true, true]).unwrap();
+        // Remaining IDs in local order: [106 (c=2), 101 (c=0), 105 (c=2), 102 (c=0)].
+        let kept = filtered.select_local_indices(&[3, 0, 2]).unwrap();
+        // Local order now: [102 (c=0), 106 (c=2), 105 (c=2)].
+        let iter = kept.cluster_codes().unwrap();
+        assert_eq!(iter.len(), 3);
+        let kept_codes: Vec<usize> = iter.collect();
+        assert_eq!(kept_codes, vec![0, 2, 2]);
+
+        // select_local_indices rejects out-of-bounds and duplicates.
+        assert!(matches!(
+            filtered.select_local_indices(&[0, 4]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            filtered.select_local_indices(&[1, 1]),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // verify_table_ids succeeds on matching IDs and rejects wrong order, length, or dtype.
+        let good_ids = [102_i64, 106, 105];
+        let bad_order = [106_i64, 102, 105];
+        let vals = [1.0_f64, 2.0, 3.0];
+        let tbl_good = TableView::from_columns([
+            ("id", ColumnView::I64(&good_ids)),
+            ("y", ColumnView::F64(&vals)),
+        ])
+        .unwrap();
+        assert!(kept.verify_table_ids(&tbl_good, "id").is_ok());
+
+        let tbl_bad = TableView::from_columns([
+            ("id", ColumnView::I64(&bad_order)),
+            ("y", ColumnView::F64(&vals)),
+        ])
+        .unwrap();
+        assert!(matches!(
+            kept.verify_table_ids(&tbl_bad, "id"),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            kept.verify_table_ids(&tbl_good, "y"),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            kept.verify_table_ids(&tbl_good, "missing"),
+            Err(SoError::InvalidInput(_))
+        ));
+        let short_ids = [102_i64, 106];
+        let tbl_short = TableView::from_columns([("id", ColumnView::I64(&short_ids))]).unwrap();
+        assert!(matches!(
+            kept.verify_table_ids(&tbl_short, "id"),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+    }
+}

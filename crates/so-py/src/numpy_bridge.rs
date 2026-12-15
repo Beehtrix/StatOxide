@@ -17,6 +17,53 @@ use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_ma
 
 use crate::so_err_to_py;
 
+/// Return `true` if `obj` is a NumPy `MaskedArray`, `MaskedConstant` (`np.ma.masked`),
+/// or any Python subclass thereof.
+///
+/// Ordinary dense `numpy.ndarray` and built-in Python types hit the O(1) type-name
+/// fast path with zero Python imports, attribute lookups, or allocations.
+pub(crate) fn is_numpy_masked(obj: &Bound<'_, PyAny>) -> bool {
+    let ty = obj.get_type();
+    if let Ok(name) = ty.name() {
+        if name == "ndarray"
+            || name == "list"
+            || name == "tuple"
+            || name == "int"
+            || name == "float"
+            || name == "bool"
+            || name == "str"
+            || name == "NoneType"
+        {
+            return false;
+        }
+        if name == "MaskedArray" || name == "MaskedConstant" {
+            return true;
+        }
+    }
+    if let Ok(mro) = ty.getattr("__mro__")
+        && let Ok(iter) = mro.try_iter()
+    {
+        for base in iter.flatten() {
+            if let Ok(bname) = base.getattr("__name__").and_then(|n| n.extract::<String>())
+                && (bname == "MaskedArray" || bname == "MaskedConstant")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reject NumPy `MaskedArray` / `MaskedConstant` inputs before reading raw `.data` buffers.
+pub(crate) fn reject_numpy_masked(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    if is_numpy_masked(obj) {
+        return Err(so_err_to_py(so_core::SoError::InvalidInput(format!(
+            "`{name}` is a NumPy MaskedArray/MaskedConstant; StatOxide requires explicit non-missing dense arrays"
+        ))));
+    }
+    Ok(())
+}
+
 /// Zero-copy holder for a 1D `f64` input (borrowed contiguous NumPy buffer or owned fallback).
 pub(crate) enum Array1F64<'py> {
     Borrowed(PyReadonlyArray1<'py, f64>),
@@ -27,6 +74,7 @@ impl<'py> Array1F64<'py> {
     /// Extract a 1D `f64` sequence from a NumPy array (zero-copy if contiguous `float64`)
     /// or any Python iterable of numbers.
     pub(crate) fn extract(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        reject_numpy_masked(obj, "array")?;
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
             if arr.as_slice().is_ok() {
                 return Ok(Self::Borrowed(arr));
@@ -67,6 +115,7 @@ impl<'py> Array1F64<'py> {
 
 /// Extract a 1D `i64` vector from a NumPy integer array or Python sequence of ints.
 pub(crate) fn extract_i64_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+    reject_numpy_masked(obj, "integer array")?;
     if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
         if let Ok(s) = arr.as_slice() {
             return Ok(s.to_vec());
@@ -121,6 +170,7 @@ impl<'py> Array2F64<'py> {
     /// Extract a 2D `f64` matrix from a NumPy 2D array (zero-copy for C- or Fortran-contiguous
     /// `float64`) or nested Python numeric sequences.
     pub(crate) fn extract(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        reject_numpy_masked(obj, "matrix")?;
         if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
             let shape = arr.shape();
             let nrows = shape[0];

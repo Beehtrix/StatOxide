@@ -7,6 +7,7 @@ from . import bayes_dsl as bayes_dsl
 from . import causal as causal
 from . import dist as dist
 from . import formula as formula
+from . import infer as infer
 from . import learners as learners
 from . import linalg as linalg
 from . import multivar as multivar
@@ -33,6 +34,7 @@ __all__ = [
     "causal",
     "dist",
     "formula",
+    "infer",
     "ingest_table_summary",
     "learners",
     "linalg",

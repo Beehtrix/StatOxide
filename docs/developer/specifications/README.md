@@ -16,6 +16,10 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 
 ---
 
+## Proposed work
+
+[so-infer](kernel/so-infer.md) defines sample identities, composable estimates and first-order inference for [ADR-003](../decisions/ADR-003-composable-inference.md). The proposed kernel is outside the 0.4.0 workspace.
+
 ## Specification Registry by Tier
 
 > [!NOTE]

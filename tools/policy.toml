@@ -9,7 +9,7 @@
 #   surface (2) -> public Rust umbrella (`statoxide`) and thin Python extension (`so-py`)
 # Dependency edges must be acyclic (including within the same tier) and monotonic:
 # rank(crate) >= rank(dependency).
-no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula", "so-r2"]
+no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula", "so-infer", "so-r2"]
 zero_workspace_deps = ["so-core", "so-special"]
 
 # Independent sibling crates must not depend on each other in either direction.
@@ -31,6 +31,7 @@ so-autodiff = "kernel"
 so-optim = "kernel"
 so-dist = "kernel"
 so-formula = "kernel"
+so-infer = "kernel"
 so-stats = "domain"
 so-reg = "domain"
 so-panel = "domain"
@@ -59,6 +60,7 @@ forbid_crates = [
     "crates/so-optim/src/lib.rs",
     "crates/so-dist/src/lib.rs",
     "crates/so-formula/src/lib.rs",
+    "crates/so-infer/src/lib.rs",
     "crates/so-stats/src/lib.rs",
     "crates/so-reg/src/lib.rs",
     "crates/so-panel/src/lib.rs",
@@ -95,6 +97,7 @@ crates = [
     "crates/so-optim/src/lib.rs",
     "crates/so-dist/src/lib.rs",
     "crates/so-formula/src/lib.rs",
+    "crates/so-infer/src/lib.rs",
     "crates/so-stats/src/lib.rs",
     "crates/so-reg/src/lib.rs",
     "crates/so-panel/src/lib.rs",

@@ -22,6 +22,7 @@
 )]
 
 pub mod decomp;
+pub mod group;
 pub mod hdfe;
 pub mod matrix_eq;
 pub mod sparse;
@@ -30,6 +31,11 @@ pub mod view;
 pub use faer::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Row, RowMut, RowRef, Scale, Side};
 
 pub use decomp::{CholeskySolver, ColPivQrSolver, LuSolver, SvdSolver, SymEigSolver};
+pub use group::{
+    MeanEstimateParts, MeanResidualsParts, accurate_mean, accurate_mean_and_residuals,
+    dd_add_with_err, group_sum_rows, group_sum_rows_coded, group_sum_slice_coded_into,
+    mean_estimate_parts, neumaier_sum, two_sum,
+};
 pub use hdfe::{HdfeDemeanOutput, HdfeResult, HdfeSpec};
 pub use matrix_eq::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,

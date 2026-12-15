@@ -10,14 +10,16 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, SummaryTable, TableView, VcovKind,
-    validate_finite_slice, validate_positive,
+    ColumnView, ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, SummaryTable, TableView,
+    VcovKind, validate_finite_slice, validate_positive,
 };
 use so_dist::{ContinuousDist, FisherF, StudentT};
-use so_formula::{Formula, FormulaEncoding};
+use so_formula::{Factor, Formula, FormulaEncoding};
+use so_infer::{Estimate, Rows};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx,
-    validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, accurate_mean_and_residuals,
+    col_ref_from_slice, col_to_vec, dd_add_with_err, gram_xtx, l2_norm, mean_estimate_parts,
+    two_sum, validate_finite_mat,
 };
 use so_special::norm_isf;
 
@@ -754,11 +756,52 @@ type CholLsSolution = (Vec<f64>, Mat<f64>, Option<Vec<f64>>);
 ///
 /// Only activates when $p \ge 2$ and $n \ge 4 p$; returns `None` on any condition or
 /// numerical guard failure so callers seamlessly fall back to [`ColPivQrSolver`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct OlsSolverCounts {
+    pub(crate) scalar_solves: usize,
+    pub(crate) full_fits: usize,
+    pub(crate) cholesky_attempts: usize,
+    pub(crate) qr_fallbacks: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static OLS_SOLVER_COUNTS: std::cell::Cell<OlsSolverCounts> =
+        const { std::cell::Cell::new(OlsSolverCounts {
+            scalar_solves: 0,
+            full_fits: 0,
+            cholesky_attempts: 0,
+            qr_fallbacks: 0,
+        }) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_ols_solver_counts() {
+    OLS_SOLVER_COUNTS.with(|c| c.set(OlsSolverCounts::default()));
+}
+
+#[cfg(test)]
+pub(crate) fn ols_solver_counts() -> OlsSolverCounts {
+    OLS_SOLVER_COUNTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn bump_solver_count(f: impl FnOnce(&mut OlsSolverCounts)) {
+    OLS_SOLVER_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        f(&mut counts);
+        cell.set(counts);
+    });
+}
+
 fn try_equilibrated_cholesky_ls(
     a: MatRef<'_, f64>,
     b: &[f64],
     compute_hat: bool,
 ) -> Option<CholLsSolution> {
+    #[cfg(test)]
+    bump_solver_count(|c| c.cholesky_attempts += 1);
     let n = a.nrows();
     let p = a.ncols();
     if p < 2 || n < 4 * p {
@@ -819,43 +862,157 @@ struct LinearFitComponents<'a> {
     encoding: Option<FormulaEncoding>,
 }
 
+/// Return the index of the first exact all-ones column (`x[(i, j)] == 1.0` for all rows),
+/// or `None` when no exact unit intercept column exists.
+fn exact_unit_intercept_column(x: MatRef<'_, f64>) -> Option<usize> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n == 0 {
+        return None;
+    }
+    (0..p).find(|&j| (0..n).all(|i| x[(i, j)] == 1.0))
+}
+
+/// Select an error-free common response shift `a = y[0]` when subtracting `a` loses zero
+/// low-order bits on every observation (`two_sum(y_i, -a).1 == 0.0`) and strictly reduces
+/// the maximum response magnitude.
+///
+/// Mixed-sign or widely separated inputs where subtracting `y[0]` would round away low bits
+/// return `None` so no information is discarded.
+fn select_exact_response_shift(y: &[f64]) -> Option<(f64, Vec<f64>)> {
+    let &shift = y.first()?;
+    if !shift.is_finite() || shift == 0.0 {
+        return None;
+    }
+    let mut max_orig = 0.0_f64;
+    let mut max_shifted = 0.0_f64;
+    let mut shifted = Vec::with_capacity(y.len());
+    for &yi in y {
+        max_orig = max_orig.max(yi.abs());
+        let (hi, lo) = two_sum(yi, -shift);
+        if !hi.is_finite() || lo != 0.0 {
+            return None;
+        }
+        max_shifted = max_shifted.max(hi.abs());
+        shifted.push(hi);
+    }
+    if max_shifted < max_orig {
+        Some((shift, shifted))
+    } else {
+        None
+    }
+}
+
 fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
+    #[cfg(test)]
+    bump_solver_count(|c| c.full_fits += 1);
     let n = comp.x_orig.nrows();
     let p = comp.x_orig.ncols();
+    let intercept_col = comp
+        .is_unweighted
+        .then(|| exact_unit_intercept_column(comp.x_orig))
+        .flatten();
 
-    let (rank, coefficients, xtx_pinv, hat_diag) = if let Some((coeffs, xtx_inv, Some(hat))) =
-        try_equilibrated_cholesky_ls(comp.x_eff, comp.y_eff, true)
-    {
-        (p, coeffs, xtx_inv, hat)
-    } else {
-        let qr = ColPivQrSolver::factor(comp.x_eff, None)?;
-        let rank = qr.rank();
-        if rank == 0 {
-            return Err(SoError::SingularMatrix(
-                "design matrix has numerical rank 0".to_owned(),
-            ));
-        }
-        if n <= rank {
-            return Err(SoError::InsufficientObservations {
-                context: "linear regression residual degrees of freedom".to_owned(),
-                required: rank + 1,
-                actual: n,
-            });
-        }
+    // Unweighted intercept-only OLS (`X = [1, ..., 1]^T`): reuse exact TwoSum mean & residuals
+    // so constant vectors (e.g. `[1, 1, 1]`) never emit spurious ~1e-16 QR residuals.
+    let (rank, coefficients, xtx_pinv, hat_diag, fitted, residuals, shift_y_for_tss) =
+        if comp.is_unweighted && p == 1 && intercept_col == Some(0) {
+            if n <= 1 {
+                return Err(SoError::InsufficientObservations {
+                    context: "linear regression residual degrees of freedom".to_owned(),
+                    required: 2,
+                    actual: n,
+                });
+            }
+            let parts = accurate_mean_and_residuals(comp.y_orig)?;
+            let mu = parts.mean;
+            let residuals = parts.residuals;
+            let inv_n = 1.0 / (n as f64);
+            let xtx_pinv = Mat::from_fn(1, 1, |_, _| inv_n);
+            let hat_diag = vec![inv_n; n];
+            let fitted = vec![mu; n];
+            (
+                1usize,
+                vec![mu],
+                xtx_pinv,
+                hat_diag,
+                fitted,
+                residuals,
+                None,
+            )
+        } else {
+            let exact_shift = intercept_col
+                .and_then(|j0| select_exact_response_shift(comp.y_orig).map(|(s, ys)| (j0, s, ys)));
+            let y_solve_candidate = exact_shift
+                .as_ref()
+                .map_or(comp.y_eff, |(_, _, ys)| ys.as_slice());
 
-        let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(comp.y_eff))?.as_ref());
-        let xtx_pinv = qr.xtx_pinv()?;
-        let hat_diag = qr.hat_diag();
-        (rank, coefficients, xtx_pinv, hat_diag)
-    };
+            let (rank, mut coefficients, xtx_pinv, hat_diag, shift_applied) =
+                if let Some((coeffs, xtx_inv, Some(hat))) =
+                    try_equilibrated_cholesky_ls(comp.x_eff, y_solve_candidate, true)
+                {
+                    (p, coeffs, xtx_inv, hat, exact_shift.is_some())
+                } else {
+                    let qr = ColPivQrSolver::factor(comp.x_eff, None)?;
+                    let rank = qr.rank();
+                    if rank == 0 {
+                        return Err(SoError::SingularMatrix(
+                            "design matrix has numerical rank 0".to_owned(),
+                        ));
+                    }
+                    if n <= rank {
+                        return Err(SoError::InsufficientObservations {
+                            context: "linear regression residual degrees of freedom".to_owned(),
+                            required: rank + 1,
+                            actual: n,
+                        });
+                    }
 
-    let fitted = mat_vec_mul(comp.x_orig, &coefficients);
-    let residuals: Vec<f64> = comp
-        .y_orig
-        .iter()
-        .zip(fitted.iter())
-        .map(|(&yi, &fi)| yi - fi)
-        .collect();
+                    // Only apply the exact response shift to full-column-rank OLS designs.
+                    let use_shift = exact_shift.is_some() && rank == p;
+                    let rhs = if use_shift {
+                        y_solve_candidate
+                    } else {
+                        comp.y_eff
+                    };
+                    let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(rhs))?.as_ref());
+                    let xtx_pinv = qr.xtx_pinv()?;
+                    let hat_diag = qr.hat_diag();
+                    (rank, coefficients, xtx_pinv, hat_diag, use_shift)
+                };
+
+            let (fitted, residuals, shift_y_for_tss) =
+                if shift_applied && let Some((j0, shift, y_shifted)) = exact_shift {
+                    let fitted_shifted = mat_vec_mul(comp.x_orig, &coefficients);
+                    let residuals: Vec<f64> = y_shifted
+                        .iter()
+                        .zip(fitted_shifted.iter())
+                        .map(|(&yi, &fi)| yi - fi)
+                        .collect();
+                    coefficients[j0] += shift;
+                    let fitted: Vec<f64> = fitted_shifted.iter().map(|&fi| fi + shift).collect();
+                    (fitted, residuals, Some(y_shifted))
+                } else {
+                    let fitted = mat_vec_mul(comp.x_orig, &coefficients);
+                    let residuals: Vec<f64> = comp
+                        .y_orig
+                        .iter()
+                        .zip(fitted.iter())
+                        .map(|(&yi, &fi)| yi - fi)
+                        .collect();
+                    (fitted, residuals, None)
+                };
+
+            (
+                rank,
+                coefficients,
+                xtx_pinv,
+                hat_diag,
+                fitted,
+                residuals,
+                shift_y_for_tss,
+            )
+        };
 
     let resid_eff_storage = if comp.is_unweighted {
         None
@@ -895,9 +1052,12 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
                 .zip(comp.y_orig.iter())
                 .map(|(&wi, &yi)| wi * (yi - y_bar).powi(2))
                 .sum()
+        } else if comp.is_unweighted && p == 1 && intercept_col == Some(0) {
+            rss
         } else {
-            let y_bar = comp.y_eff.iter().sum::<f64>() / nf;
-            comp.y_eff.iter().map(|&yi| (yi - y_bar).powi(2)).sum()
+            let y_tss = shift_y_for_tss.as_deref().unwrap_or(comp.y_eff);
+            let y_bar = y_tss.iter().sum::<f64>() / nf;
+            y_tss.iter().map(|&yi| (yi - y_bar).powi(2)).sum()
         }
     } else {
         comp.y_eff.iter().map(|&yi| yi * yi).sum()
@@ -1085,6 +1245,846 @@ impl OlsModel {
             log_lik_adjust: 0.0,
             encoding: Some(dm.encoding),
         })
+    }
+
+    /// Estimate a single full-column-rank OLS coefficient and its root-aligned signed
+    /// unit contributions $c_i = e_j^\top (X^\top X)^{-1} x_i e_i$ as an [`Estimate`].
+    ///
+    /// Uses a single factorization (condition-guarded equilibrated Cholesky with automatic
+    /// [`ColPivQrSolver`] fallback), requires full column rank ($r = p$) and $m > p$,
+    /// and checks target-specific leave-one-cluster-out estimability when `rows` carries
+    /// cluster labels (deferring any CR0 restriction until CR0 inference is requested so
+    /// point estimates and HC0 remain valid).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `x.nrows() != rows.len()` or
+    /// `y.len() != x.nrows()`, [`SoError::InvalidInput`] if `column_index >= x.ncols()`,
+    /// [`SoError::InsufficientObservations`] if `x.nrows() <= x.ncols()`,
+    /// [`SoError::SingularMatrix`] if `x` is rank-deficient, [`SoError::NonFiniteInput`]
+    /// on non-finite entries, or [`SoError::NumericalInstability`] on overflow, nonzero
+    /// contribution underflow, or unrepresentable intercept point precision.
+    ///
+    /// Leave-one-cluster-out CR0 estimability failures (whether structural single-cluster
+    /// dependence or numerical rank ambiguity) are deferred onto leaf provenance and reported
+    /// only when CR0 inference or explanation is requested, keeping point values and HC0 intact.
+    pub fn estimate(
+        rows: &Rows,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        column_index: usize,
+    ) -> SoResult<Estimate> {
+        let label = format!("ols[{column_index}]");
+        solve_ols_estimate(rows, x, y, column_index, &label)
+    }
+
+    /// Materialize a raw-numeric Wilkinson–Rogers `formula` once against `table` under
+    /// [`MissingPolicy::Raise`], compose `kept_rows` onto `rows`, and return the selected
+    /// `term` coefficient as an [`Estimate`].
+    ///
+    /// The first slice supports only two-sided raw numeric predictor formulas with optional
+    /// intercept (no absorbed fixed effects, IV blocks, random effects, offsets, `.` wildcards,
+    /// interactions, categorical predictors, or formula transforms). Callers carrying an
+    /// explicit unit-ID column should validate row alignment with [`Rows::verify_table_ids`]
+    /// before invoking this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `table.nrows() != rows.len()`,
+    /// [`SoError::FormulaError`] on syntax errors or missing LHS response,
+    /// [`SoError::UnsupportedOperation`] on formula features outside the first raw-numeric
+    /// slice, [`SoError::InvalidInput`] if `term` does not uniquely match a design column,
+    /// or propagates estimation errors from [`OlsModel::estimate`].
+    pub fn estimate_formula(
+        rows: &Rows,
+        table: &TableView<'_>,
+        formula: &str,
+        term: &str,
+    ) -> SoResult<Estimate> {
+        if table.nrows() != rows.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::estimate_formula table rows".to_owned(),
+                expected: rows.len(),
+                actual: table.nrows(),
+            });
+        }
+
+        let parsed = Formula::parse(formula)?;
+        validate_raw_numeric_ols_formula(&parsed, table)?;
+
+        let dm = parsed.materialize(table, MissingPolicy::Raise)?;
+        let y_col = dm.y.as_ref().ok_or_else(|| {
+            SoError::FormulaError(
+                "OlsModel::estimate_formula requires a two-sided formula with a response variable"
+                    .to_owned(),
+            )
+        })?;
+        let kept_rows = rows.select_local_indices(&dm.kept_rows)?;
+
+        let mut matched_idx = None;
+        for (idx, col_name) in dm.col_names.iter().enumerate() {
+            if col_name == term {
+                if matched_idx.is_some() {
+                    return Err(SoError::InvalidInput(format!(
+                        "OlsModel::estimate_formula: term `{term}` matched multiple design columns"
+                    )));
+                }
+                matched_idx = Some(idx);
+            }
+        }
+        let Some(column_index) = matched_idx else {
+            return Err(SoError::InvalidInput(format!(
+                "OlsModel::estimate_formula: term `{term}` not found in design columns {:?}",
+                dm.col_names
+            )));
+        };
+
+        let y = col_to_vec(y_col.as_ref());
+        let label = format!("ols[{term}]");
+        solve_ols_estimate(&kept_rows, dm.x.as_ref(), &y, column_index, &label)
+    }
+}
+
+/// Validate that `parsed` stays strictly within the first-slice raw-numeric OLS subset
+/// (two-sided variable LHS, optional intercept, and single raw numeric column RHS terms).
+fn validate_raw_numeric_ols_formula(parsed: &Formula, table: &TableView<'_>) -> SoResult<()> {
+    match &parsed.lhs {
+        None => {
+            return Err(SoError::FormulaError(
+                "OlsModel::estimate_formula requires a two-sided formula with a response variable"
+                    .to_owned(),
+            ));
+        }
+        Some(Factor::Var(lhs_name)) => {
+            if matches!(table.column(lhs_name), Ok(ColumnView::Categorical { .. })) {
+                return Err(SoError::UnsupportedOperation(format!(
+                    "OlsModel::estimate_formula does not support categorical response `{lhs_name}`"
+                )));
+            }
+        }
+        Some(other) => {
+            return Err(SoError::UnsupportedOperation(format!(
+                "OlsModel::estimate_formula does not yet support transformed response `{}`",
+                other.canonical_name()
+            )));
+        }
+    }
+
+    if !parsed.fe_terms.is_empty() {
+        return Err(SoError::UnsupportedOperation(
+            "OlsModel::estimate_formula does not yet support absorbed fixed effects".to_owned(),
+        ));
+    }
+    if parsed.iv.is_some() {
+        return Err(SoError::UnsupportedOperation(
+            "OlsModel::estimate_formula does not yet support instrumental variables".to_owned(),
+        ));
+    }
+    if !parsed.random_effects.is_empty() {
+        return Err(SoError::UnsupportedOperation(
+            "OlsModel::estimate_formula does not yet support random effects".to_owned(),
+        ));
+    }
+    if !parsed.offsets.is_empty() {
+        return Err(SoError::UnsupportedOperation(
+            "OlsModel::estimate_formula does not yet support offset terms".to_owned(),
+        ));
+    }
+    if parsed.contains_dot() {
+        return Err(SoError::UnsupportedOperation(
+            "OlsModel::estimate_formula does not yet support `.` wildcard expansion".to_owned(),
+        ));
+    }
+
+    for term in &parsed.terms {
+        if term.factors.len() != 1 {
+            return Err(SoError::UnsupportedOperation(format!(
+                "OlsModel::estimate_formula does not yet support interaction term `{}`",
+                term.name()
+            )));
+        }
+        match &term.factors[0] {
+            Factor::Var(col_name) => {
+                if matches!(table.column(col_name), Ok(ColumnView::Categorical { .. })) {
+                    return Err(SoError::UnsupportedOperation(format!(
+                        "OlsModel::estimate_formula does not yet support categorical predictor `{col_name}`"
+                    )));
+                }
+            }
+            other => {
+                return Err(SoError::UnsupportedOperation(format!(
+                    "OlsModel::estimate_formula does not yet support formula transform `{}`",
+                    other.canonical_name()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Outcome of target-specific leave-one-cluster-out estimability analysis for CR0.
+enum Cr0Estimability {
+    /// Target contrast remained unambiguously estimable across every candidate cluster drop.
+    Estimable,
+    /// Target contrast is structurally unidentifiable without at least one cluster.
+    StructuralDependence(String),
+    /// At least one candidate cluster drop was numerically ambiguous or had conflicting
+    /// scale/rank evidence, with no definite structural dependence found on any cluster.
+    NumericalUncertainty(String),
+}
+
+/// Detect unweighted binary-treatment OLS (`p == 2`, one exact all-ones column and the
+/// other column `j1` strictly in `{0.0, 1.0}`), returning `Some(j1)`.
+fn detect_binary_treatment_design(
+    x: MatRef<'_, f64>,
+    intercept_col: Option<usize>,
+) -> Option<usize> {
+    if x.ncols() != 2 {
+        return None;
+    }
+    let j0 = intercept_col?;
+    let j1 = 1 - j0;
+    let m = x.nrows();
+    for i in 0..m {
+        let v = x[(i, j1)];
+        if v != 0.0 && v != 1.0 {
+            return None;
+        }
+    }
+    Some(j1)
+}
+
+/// Analytical two-arm OLS producer for exact `[1, t]` / `[t, 1]` binary-treatment designs.
+///
+/// Computes arm means and centered residuals in exact-shifted coordinates via the shared
+/// TwoSum mean kernel so swapping control/treated row order within paired clusters preserves
+/// bit-exact slope contributions `-(y_i - ybar_0) / n_0` (control) and `(y_i - ybar_1) / n_1`
+/// (treated), avoiding spurious QR/Cholesky rounding noise on degenerate CR0 designs.
+fn solve_binary_treatment_ols_estimate(
+    rows: &Rows,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    j1: usize,
+    column_index: usize,
+    label: &str,
+) -> SoResult<Estimate> {
+    let m = y.len();
+    let exact_shift = select_exact_response_shift(y);
+    let y_work = exact_shift.as_ref().map_or(y, |(_, ys)| ys.as_slice());
+
+    let mut y0 = Vec::new();
+    let mut y1 = Vec::new();
+    for (i, &yi) in y_work.iter().enumerate() {
+        if x[(i, j1)] == 0.0 {
+            y0.push(yi);
+        } else {
+            y1.push(yi);
+        }
+    }
+    if y0.is_empty() || y1.is_empty() {
+        return Err(SoError::SingularMatrix(
+            "OlsModel::estimate requires a full-column-rank design matrix (rank 1 < 2 columns)"
+                .to_owned(),
+        ));
+    }
+
+    let m0 = accurate_mean_and_residuals(&y0)?;
+    let m1 = accurate_mean_and_residuals(&y1)?;
+    let n0_f = y0.len() as f64;
+    let n1_f = y1.len() as f64;
+
+    let (beta_hi, beta_lo, beta_err, signed) = if column_index == j1 {
+        let ((b_hi, b_lo), step_err) = dd_add_with_err(m1.mean, m1.mean_lo, -m0.mean, -m0.mean_lo)?;
+        let err = m0.err_bound + m1.err_bound + step_err;
+        if !err.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "OlsModel::estimate: binary-treatment slope error bound overflowed".to_owned(),
+            ));
+        }
+        let mut signed = Vec::with_capacity(m);
+        let mut k0 = 0usize;
+        let mut k1 = 0usize;
+        for i in 0..m {
+            let (r, c) = if x[(i, j1)] == 0.0 {
+                let r0 = m0.residuals[k0];
+                k0 += 1;
+                let c0 = if r0 == 0.0 { 0.0 } else { -r0 / n0_f };
+                (r0, c0)
+            } else {
+                let r1 = m1.residuals[k1];
+                k1 += 1;
+                let c1 = if r1 == 0.0 { 0.0 } else { r1 / n1_f };
+                (r1, c1)
+            };
+            if !c.is_finite() || (r != 0.0 && c == 0.0) {
+                return Err(SoError::NumericalInstability(format!(
+                    "OlsModel::estimate: nonzero contribution not representable at local index {i}"
+                )));
+            }
+            signed.push(c);
+        }
+        (b_hi, b_lo, err, signed)
+    } else {
+        let (b_hi, b_lo, err) = if let Some((shift, _)) = exact_shift {
+            let ((hi, lo), step_err) = dd_add_with_err(shift, 0.0, m0.mean, m0.mean_lo)?;
+            let total_err = m0.err_bound + step_err;
+            if !total_err.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "OlsModel::estimate: binary-treatment intercept error bound overflowed"
+                        .to_owned(),
+                ));
+            }
+            (hi, lo, total_err)
+        } else {
+            (m0.mean, m0.mean_lo, m0.err_bound)
+        };
+        let mut signed = Vec::with_capacity(m);
+        let mut k0 = 0usize;
+        for i in 0..m {
+            if x[(i, j1)] == 0.0 {
+                let r0 = m0.residuals[k0];
+                k0 += 1;
+                let c0 = if r0 == 0.0 { 0.0 } else { r0 / n0_f };
+                if !c0.is_finite() || (r0 != 0.0 && c0 == 0.0) {
+                    return Err(SoError::NumericalInstability(format!(
+                        "OlsModel::estimate: nonzero contribution not representable at local index {i}"
+                    )));
+                }
+                signed.push(c0);
+            } else {
+                signed.push(0.0);
+            }
+        }
+        (b_hi, b_lo, err, signed)
+    };
+
+    let est =
+        Estimate::from_contributions_two_part(rows, beta_hi, beta_lo, beta_err, &signed, label)?;
+
+    if let (Some(root_n_clusters), Some(cluster_codes)) =
+        (rows.root_n_clusters(), rows.cluster_codes())
+    {
+        let inv_n0 = 1.0 / n0_f;
+        let inv_n1 = 1.0 / n1_f;
+        let hat_diag: Vec<f64> = (0..m)
+            .map(|i| if x[(i, j1)] == 0.0 { inv_n0 } else { inv_n1 })
+            .collect();
+        match check_ols_cr0_estimability(
+            x,
+            &hat_diag,
+            root_n_clusters,
+            cluster_codes,
+            column_index,
+        )? {
+            Cr0Estimability::Estimable => {}
+            Cr0Estimability::StructuralDependence(reason) => {
+                return est.with_cr0_restriction(reason, 1);
+            }
+            Cr0Estimability::NumericalUncertainty(reason) => {
+                return est.with_cr0_numerical_uncertainty(reason);
+            }
+        }
+    }
+
+    Ok(est)
+}
+
+/// Core single-fit OLS producer shared by [`OlsModel::estimate`] and [`OlsModel::estimate_formula`].
+fn solve_ols_estimate(
+    rows: &Rows,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    column_index: usize,
+    label: &str,
+) -> SoResult<Estimate> {
+    #[cfg(test)]
+    bump_solver_count(|c| c.scalar_solves += 1);
+    let (m, p) = validate_xy("OlsModel::estimate", x, y)?;
+    if m != rows.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "OlsModel::estimate rows".to_owned(),
+            expected: rows.len(),
+            actual: m,
+        });
+    }
+    if column_index >= p {
+        return Err(SoError::InvalidInput(format!(
+            "OlsModel::estimate: column_index {column_index} out of bounds for {p} column(s)"
+        )));
+    }
+    if m <= p {
+        return Err(SoError::InsufficientObservations {
+            context: "OlsModel::estimate residual degrees of freedom".to_owned(),
+            required: p + 1,
+            actual: m,
+        });
+    }
+
+    let intercept_col = exact_unit_intercept_column(x);
+
+    // Single exact unit-intercept column (`X = [1, ..., 1]^T`): reuse the shared accurate
+    // TwoSum mean & contribution path directly so constant/paired designs retain exact zeros
+    // and two-part scalar precision.
+    if p == 1 && intercept_col == Some(0) {
+        let parts = mean_estimate_parts(y)?;
+        return Estimate::from_contributions_two_part(
+            rows,
+            parts.mean,
+            parts.mean_lo,
+            parts.err_bound,
+            &parts.contributions,
+            label,
+        );
+    }
+
+    // Exact binary-treatment design (`[1, t]` or `[t, 1]` with `t in {0, 1}`): use analytical
+    // two-arm means and residuals in exact-shifted coordinates so within-cluster row swaps
+    // preserve exact CR0 cancellation without QR/Cholesky residual drift.
+    if let Some(j1) = detect_binary_treatment_design(x, intercept_col) {
+        return solve_binary_treatment_ols_estimate(rows, x, y, j1, column_index, label);
+    }
+
+    let has_clusters = rows.root_n_clusters().is_some();
+    let exact_shift =
+        intercept_col.and_then(|j0| select_exact_response_shift(y).map(|(s, ys)| (j0, s, ys)));
+    let y_work = exact_shift.as_ref().map_or(y, |(_, _, ys)| ys.as_slice());
+
+    let mut chol_result = None;
+    if let Some((coeffs, xtx_inv, hat_opt)) = try_equilibrated_cholesky_ls(x, y_work, has_clusters)
+    {
+        let dir: Vec<f64> = (0..p).map(|k| xtx_inv[(k, column_index)]).collect();
+        let proj = mat_vec_mul(x, &dir);
+        if coeffs.iter().all(|v| v.is_finite())
+            && proj.iter().all(|v| v.is_finite())
+            && hat_opt
+                .as_ref()
+                .is_none_or(|hat| hat.iter().all(|v| v.is_finite()))
+        {
+            chol_result = Some((coeffs, proj, hat_opt));
+        }
+    }
+
+    let (coefficients, proj, hat_diag) = if let Some(res) = chol_result {
+        res
+    } else {
+        #[cfg(test)]
+        bump_solver_count(|c| c.qr_fallbacks += 1);
+        let qr = ColPivQrSolver::factor(x, None)?;
+        if qr.rank() < p {
+            return Err(SoError::SingularMatrix(format!(
+                "OlsModel::estimate requires a full-column-rank design matrix (rank {} < {p} columns)",
+                qr.rank()
+            )));
+        }
+        let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(y_work))?.as_ref());
+        let mut e_j = vec![0.0_f64; p];
+        e_j[column_index] = 1.0;
+        let proj = qr.solve_x_xtx_inv_contrast(&e_j)?;
+        let hat_diag = has_clusters.then(|| qr.hat_diag());
+        (coefficients, proj, hat_diag)
+    };
+
+    // Compute residuals strictly in shifted coordinates when an exact intercept shift was applied.
+    let fitted_work = mat_vec_mul(x, &coefficients);
+    let mut signed = Vec::with_capacity(m);
+    for (i, (&yi, (&fi, &zi))) in y_work
+        .iter()
+        .zip(fitted_work.iter().zip(proj.iter()))
+        .enumerate()
+    {
+        let ei = yi - fi;
+        if !ei.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "OlsModel::estimate: non-finite residual at local index {i}"
+            )));
+        }
+        let ci = zi * ei;
+        if !ci.is_finite() || (zi != 0.0 && ei != 0.0 && ci == 0.0) {
+            return Err(SoError::NumericalInstability(format!(
+                "OlsModel::estimate: nonzero contribution not representable at local index {i}"
+            )));
+        }
+        signed.push(ci);
+    }
+
+    let (beta_j, beta_lo) = match &exact_shift {
+        Some((j0, shift, _)) if *j0 == column_index => two_sum(*shift, coefficients[column_index]),
+        _ => (coefficients[column_index], 0.0),
+    };
+    if !beta_j.is_finite() || !beta_lo.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "OlsModel::estimate: target coefficient is non-finite".to_owned(),
+        ));
+    }
+
+    let est = Estimate::from_contributions_two_part(rows, beta_j, beta_lo, 0.0, &signed, label)?;
+
+    if let (Some(hat), Some(root_n_clusters), Some(cluster_codes)) = (
+        hat_diag.as_deref(),
+        rows.root_n_clusters(),
+        rows.cluster_codes(),
+    ) {
+        match check_ols_cr0_estimability(x, hat, root_n_clusters, cluster_codes, column_index)? {
+            Cr0Estimability::Estimable => {}
+            Cr0Estimability::StructuralDependence(reason) => {
+                return est.with_cr0_restriction(reason, 1);
+            }
+            Cr0Estimability::NumericalUncertainty(reason) => {
+                return est.with_cr0_numerical_uncertainty(reason);
+            }
+        }
+    }
+
+    Ok(est)
+}
+
+/// Compute $\|P_{\operatorname{null}} e_j\|_2$ from thin SVD right singular vectors $V$
+/// at numerical rank `rank` without catastrophic cancellation near $1$.
+fn target_null_distance(v: MatRef<'_, f64>, rank: usize, column_index: usize) -> f64 {
+    let p = v.nrows();
+    let k = v.ncols();
+    if rank == 0 {
+        return 1.0;
+    }
+    if k == p {
+        if rank >= p {
+            return 0.0;
+        }
+        let tail: Vec<f64> = (rank..p).map(|q| v[(column_index, q)]).collect();
+        return l2_norm(&tail);
+    }
+    let mut residual = vec![0.0_f64; p];
+    residual[column_index] = 1.0;
+    for q in 0..rank {
+        let coeff = v[(column_index, q)];
+        for (i, slot) in residual.iter_mut().enumerate() {
+            *slot -= v[(i, q)] * coeff;
+        }
+    }
+    l2_norm(&residual)
+}
+
+/// Complementary unit-column-norm rank-drop check on the exact nonzero columns of $X_{-g}$.
+///
+/// When $X_{-g}$ drops rank under full-sample scaling yet $\|P_{\operatorname{null}} e_j\|_2$
+/// looks small (e.g., because another column is tiny nonzero $2^{-36}$ rather than exact zero),
+/// unit-normalizing each exact nonzero column tests the equivalent condition
+/// $\operatorname{rank}(A) - \operatorname{rank}(A_{\setminus j}) = 1$ (target column outside
+/// the span of the remaining nonzero columns). Returns `Ok(true)` only when both rank-drop
+/// and unit-scaled null distance unambiguously confirm estimability; otherwise returns
+/// `Ok(false)` (evidence conflict → deferred CR0 numerical uncertainty).
+fn confirm_estimable_unit_scaled_complement(
+    x: MatRef<'_, f64>,
+    codes: &[usize],
+    dropped_cluster: usize,
+    remaining: usize,
+    column_index: usize,
+    dist_in_row_max: f64,
+) -> Result<bool, String> {
+    let m = x.nrows();
+    let p = x.ncols();
+
+    let mut nonzero_cols = Vec::with_capacity(p);
+    let mut nz_max_abs = Vec::with_capacity(p);
+    let mut nz_scaled_norm = Vec::with_capacity(p);
+    let mut col_buf = vec![0.0_f64; remaining];
+
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for (i, &code) in codes.iter().enumerate() {
+            if code != dropped_cluster {
+                max_abs = max_abs.max(x[(i, j)].abs());
+            }
+        }
+        if max_abs == 0.0 {
+            continue;
+        }
+        if !max_abs.is_finite() {
+            return Err("non-finite entry in leave-one-cluster-out submatrix".to_owned());
+        }
+        let mut dst = 0usize;
+        for (i, &code) in codes.iter().enumerate() {
+            if code != dropped_cluster {
+                col_buf[dst] = x[(i, j)] / max_abs;
+                dst += 1;
+            }
+        }
+        let snorm = l2_norm(&col_buf);
+        if !snorm.is_finite() || snorm == 0.0 {
+            return Err("degenerate nonzero column norm in leave-one-cluster-out check".to_owned());
+        }
+        nonzero_cols.push(j);
+        nz_max_abs.push(max_abs);
+        nz_scaled_norm.push(snorm);
+    }
+
+    let Some(target_pos) = nonzero_cols.iter().position(|&c| c == column_index) else {
+        return Ok(false);
+    };
+    let k_nz = nonzero_cols.len();
+    if k_nz == 1 {
+        // Every other column vanished identically to exact zero on X_{-g}.
+        return Ok(true);
+    }
+
+    let mut a_unit = Mat::<f64>::zeros(remaining, k_nz);
+    let mut a_drop = Mat::<f64>::zeros(remaining, k_nz - 1);
+    let mut dst = 0usize;
+    for (i, &code) in codes.iter().enumerate() {
+        if code == dropped_cluster {
+            continue;
+        }
+        let mut dcol = 0usize;
+        for (pos, &orig_j) in nonzero_cols.iter().enumerate() {
+            let val = (x[(i, orig_j)] / nz_max_abs[pos]) / nz_scaled_norm[pos];
+            a_unit[(dst, pos)] = val;
+            if pos != target_pos {
+                a_drop[(dst, dcol)] = val;
+                dcol += 1;
+            }
+        }
+        dst += 1;
+    }
+
+    let svd_u = SvdSolver::factor_thin(a_unit.as_ref())
+        .map_err(|err| format!("unit-scaled leave-one-cluster-out SVD failed: {err}"))?;
+    let svd_d = SvdSolver::factor_thin(a_drop.as_ref())
+        .map_err(|err| format!("unit-scaled complement SVD failed: {err}"))?;
+
+    let s_u = svd_u.singular_values();
+    let s_d = svd_d.singular_values();
+    let s_max_u = s_u.first().copied().unwrap_or(0.0);
+    if s_max_u <= 0.0 || !s_max_u.is_finite() {
+        return Ok(false);
+    }
+
+    let base_rel = (m.max(k_nz) as f64) * f64::EPSILON;
+    let s_ref = s_max_u.max(1.0);
+    let tol_lo = base_rel * s_ref;
+    let tol_hi = (1e3 * base_rel) * s_ref;
+
+    let r_u_lo = s_u.iter().filter(|&&sv| sv > tol_lo).count();
+    let r_u_hi = s_u.iter().filter(|&&sv| sv > tol_hi).count();
+    let r_d_lo = s_d.iter().filter(|&&sv| sv > tol_lo).count();
+    let r_d_hi = s_d.iter().filter(|&&sv| sv > tol_hi).count();
+
+    let dr_lo = r_u_lo.saturating_sub(r_d_lo);
+    let dr_hi = r_u_hi.saturating_sub(r_d_hi);
+    if dr_lo != 1 || dr_hi != 1 {
+        return Ok(false);
+    }
+
+    let u_dist_lo = target_null_distance(svd_u.v(), r_u_lo, target_pos);
+    let u_dist_hi = target_null_distance(svd_u.v(), r_u_hi, target_pos);
+    Ok(u_dist_lo <= dist_in_row_max && u_dist_hi <= dist_in_row_max)
+}
+
+/// Target-specific leave-one-cluster-out estimability check for CR0 inference.
+///
+/// For any cluster $g$ with total leverage $\ell_g = \sum_{i \in g} h_{ii} < 1$,
+/// $I - Q_g^\top Q_g \succ 0$ so $X_{-g}$ retains full column rank $p$ and every contrast
+/// is estimable. Only candidate clusters with $\ell_g \ge 1 - 10^{-6}$ (at most
+/// $\lfloor p / (1 - 10^{-6}) \rfloor$ clusters since $\sum_g \ell_g = p$) are inspected.
+///
+/// Evidence across candidate clusters is merged in an order-independent priority lattice:
+/// definite structural dependence takes priority over numerical uncertainty, which in turn
+/// takes priority over estimability. Both non-estimable outcomes are deferred strictly to
+/// CR0 inference/explanation so point estimates and HC0 remain available.
+fn check_ols_cr0_estimability(
+    x: MatRef<'_, f64>,
+    hat_diag: &[f64],
+    root_n_clusters: usize,
+    cluster_codes: impl ExactSizeIterator<Item = usize>,
+    column_index: usize,
+) -> SoResult<Cr0Estimability> {
+    const LEVERAGE_MARGIN: f64 = 1.0 - 1e-6;
+    const DIST_IN_ROW_MAX: f64 = 1e-10;
+    const DIST_OUT_ROW_MIN: f64 = 1e-6;
+
+    let m = x.nrows();
+    let p = x.ncols();
+    let codes: Vec<usize> = cluster_codes.collect();
+    if codes.len() != m || hat_diag.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "OlsModel::estimate cluster leverage alignment".to_owned(),
+            expected: m,
+            actual: codes.len().min(hat_diag.len()),
+        });
+    }
+
+    let mut cluster_counts = vec![0usize; root_n_clusters];
+    let mut cluster_leverage = vec![0.0_f64; root_n_clusters];
+    for (&g, &h_i) in codes.iter().zip(hat_diag.iter()) {
+        if !h_i.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "OlsModel::estimate: non-finite leverage diagonal".to_owned(),
+            ));
+        }
+        let Some(count_slot) = cluster_counts.get_mut(g) else {
+            return Err(SoError::InvalidInput(format!(
+                "OlsModel::estimate: cluster code {g} out of bounds for {root_n_clusters} root cluster(s)"
+            )));
+        };
+        *count_slot += 1;
+        cluster_leverage[g] += h_i;
+    }
+
+    let active_clusters = cluster_counts.iter().filter(|&&c| c > 0).count();
+    if active_clusters < 2 {
+        // Fewer than 2 active clusters is already rejected by `so-infer` on CR0 requests.
+        return Ok(Cr0Estimability::Estimable);
+    }
+
+    let candidates: Vec<usize> = (0..root_n_clusters)
+        .filter(|&g| cluster_counts[g] > 0 && cluster_leverage[g] >= LEVERAGE_MARGIN)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Cr0Estimability::Estimable);
+    }
+
+    // Precompute scale-invariant full-sample RMS column factors so extreme column magnitudes
+    // never overflow/underflow and vanished columns in X_{-g} are never rescaled back to O(1).
+    let sqrt_m = (m as f64).sqrt();
+    let mut col_max_abs = vec![0.0_f64; p];
+    let mut col_rms_scale = vec![0.0_f64; p];
+    let mut col_buf = vec![0.0_f64; m];
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m {
+            max_abs = max_abs.max(x[(i, j)].abs());
+        }
+        if !max_abs.is_finite() || max_abs == 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "OlsModel::estimate: design column {j} is identically zero"
+            )));
+        }
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)] / max_abs;
+        }
+        let scaled_norm = l2_norm(&col_buf);
+        if !scaled_norm.is_finite() || scaled_norm == 0.0 {
+            return Err(SoError::NumericalInstability(format!(
+                "OlsModel::estimate: non-finite column norm at column {j}"
+            )));
+        }
+        col_max_abs[j] = max_abs;
+        col_rms_scale[j] = sqrt_m / scaled_norm;
+    }
+
+    let base_rel = (m.max(p) as f64) * f64::EPSILON;
+    let mut first_uncertainty: Option<String> = None;
+
+    for g in candidates {
+        let remaining = m.saturating_sub(cluster_counts[g]);
+        if remaining == 0 {
+            return Ok(Cr0Estimability::StructuralDependence(
+                "OLS target coefficient depends on a single cluster (no observations remain without that cluster)"
+                    .to_owned(),
+            ));
+        }
+
+        // Exact-zero target column on X_{-g} is immediate structural dependence.
+        let target_nonzero = codes
+            .iter()
+            .enumerate()
+            .any(|(i, &code)| code != g && x[(i, column_index)] != 0.0);
+        if !target_nonzero {
+            return Ok(Cr0Estimability::StructuralDependence(format!(
+                "OLS target coefficient (column {column_index}) is not estimable when one cluster is removed (target column vanishes outside that cluster)"
+            )));
+        }
+
+        let inv_sqrt_rem = 1.0 / (remaining as f64).sqrt();
+        let mut x_minus_g = Mat::<f64>::zeros(remaining, p);
+        let mut dst = 0usize;
+        for (i, &code) in codes.iter().enumerate() {
+            if code == g {
+                continue;
+            }
+            for j in 0..p {
+                x_minus_g[(dst, j)] =
+                    (x[(i, j)] / col_max_abs[j]) * col_rms_scale[j] * inv_sqrt_rem;
+            }
+            dst += 1;
+        }
+
+        let svd = match SvdSolver::factor_thin(x_minus_g.as_ref()) {
+            Ok(s) => s,
+            Err(err) => {
+                first_uncertainty.get_or_insert_with(|| {
+                    format!("leave-one-cluster-out SVD failed for column {column_index}: {err}")
+                });
+                continue;
+            }
+        };
+        let s = svd.singular_values();
+        let s_max = s.first().copied().unwrap_or(0.0);
+        let s_ref = s_max.max(1.0);
+        let tol_lo = base_rel * s_ref;
+        let tol_hi = (1e3 * base_rel) * s_ref;
+
+        let rank_lo = if s_max > 0.0 {
+            s.iter().filter(|&&sv| sv > tol_lo).count()
+        } else {
+            0
+        };
+        let rank_hi = if s_max > 0.0 {
+            s.iter().filter(|&&sv| sv > tol_hi).count()
+        } else {
+            0
+        };
+
+        let dist_lo = target_null_distance(svd.v(), rank_lo, column_index);
+        let dist_hi = target_null_distance(svd.v(), rank_hi, column_index);
+
+        if dist_lo >= DIST_OUT_ROW_MIN && dist_hi >= DIST_OUT_ROW_MIN {
+            return Ok(Cr0Estimability::StructuralDependence(format!(
+                "OLS target coefficient (column {column_index}) is not estimable when one cluster is removed (single-cluster structural dependence)"
+            )));
+        }
+
+        if dist_lo <= DIST_IN_ROW_MAX && dist_hi <= DIST_IN_ROW_MAX {
+            if rank_lo == p && rank_hi == p {
+                continue;
+            }
+            // Deleted design dropped rank (or sits near full-rank cutoff): cross-check
+            // unit-norm-balanced nonzero columns via rank(A) - rank(A_{\j}) == 1 so a tiny
+            // nonzero link (e.g. 2^-36) cannot mask single-cluster dependence.
+            match confirm_estimable_unit_scaled_complement(
+                x,
+                &codes,
+                g,
+                remaining,
+                column_index,
+                DIST_IN_ROW_MAX,
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    first_uncertainty.get_or_insert_with(|| {
+                        format!(
+                            "leave-one-cluster-out estimability for column {column_index} has conflicting full-sample vs unit-column rank-drop evidence (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+                        )
+                    });
+                }
+                Err(msg) => {
+                    first_uncertainty.get_or_insert(msg);
+                }
+            }
+            continue;
+        }
+
+        first_uncertainty.get_or_insert_with(|| {
+            format!(
+                "leave-one-cluster-out estimability for column {column_index} is numerically ambiguous near the rank tolerance (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+            )
+        });
+    }
+
+    if let Some(reason) = first_uncertainty {
+        Ok(Cr0Estimability::NumericalUncertainty(reason))
+    } else {
+        Ok(Cr0Estimability::Estimable)
     }
 }
 

@@ -6,6 +6,10 @@ This section holds the authoritative architecture, verification, decision, crate
 
 ## Sections
 
+### Proposed work
+
+- **[AutoInference first task](architecture/autoinference-start.md)** — Run two reference calculations, then implement differences of estimates from overlapping samples. [Delivery plan](architecture/autoinference-plan.md) · [ADR-003](decisions/ADR-003-composable-inference.md) · [API contract](specifications/kernel/so-infer.md) · [Mathematical derivation](algorithms/kernel/influence-functions.md). This proposal is outside the shipped 0.4.0 surface.
+
 ### Architecture & Verification
 - **[Architecture Overview](architecture/overview.md)** — Complete 3-tier **19-crate** workspace DAG (`kernel` &rarr; `domain` &rarr; `surface`) + companion `r-statoxide` repository, zero-copy memory &amp; Arrow PyCapsule / `{nanoarrow}` interop model, pure-Rust numerical &amp; autodiff engine, and multi-surface synchronization contract.
 - **[Verification & Oracle Parity Framework](architecture/verification-and-oracles.md)** — Live cross-ecosystem verification oracles (**300 Rust tests** incl. **21** `so-r2` tests / **10** mature-R 3-way triangulations &amp; NIST StRD, **26 Python unit/Arrow/surface tests**, **597 live Python/R ecosystem oracles** with `0` failed / `0` xfailed / `0` skipped, and **545 R `testthat` tests** + `R CMD check` `0/0/0` in `r-statoxide`), numerical tolerance matrix, `--release` benchmark suite, and automated policy gates.

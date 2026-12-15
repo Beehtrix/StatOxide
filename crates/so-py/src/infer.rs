@@ -1,0 +1,1694 @@
+//! Python bindings (`statoxide.infer`) for `so-infer`, `so-stats::mean_estimate`,
+//! and `so-reg::OlsModel::{estimate, estimate_formula}`.
+//!
+//! Thin zero-math surface: Rust owns all sample identity, contribution state, scalar
+//! arithmetic, and HC0/CR0 variance reduction. Table wrappers retain their Python owner
+//! only while constructing leaves, reborrowing and validating unit IDs via
+//! `Rows::verify_table_ids` before every table-backed fit; extracted `Estimate` handles
+//! hold purely Rust-owned state so dropping source DataFrames and `Sample` wrappers
+//! leaves existing estimates valid. All native compute executes with the GIL released.
+
+use std::collections::HashMap;
+
+use numpy::PyReadonlyArray1;
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyNotImplemented, PyString};
+use so_core::{ColumnView, ConfInt, OwnedColumn, SoError, SoResult, Table};
+use so_infer::{
+    Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation, Inference, InferenceRequest,
+    InferenceStatus, InferenceVcov, LeafInfo, Rows, Sample,
+};
+use so_reg::OlsModel;
+use so_stats::mean_estimate;
+
+use crate::arrow_bridge::extract_table;
+use crate::numpy_bridge::{Array1F64, Array2F64, reject_numpy_masked};
+use crate::so_err_to_py;
+
+const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
+
+// ============================================================================
+// Strict boundary validation & parsing helpers
+// ============================================================================
+
+fn parse_infer_vcov(name: &str) -> PyResult<InferenceVcov> {
+    match name.to_ascii_lowercase().as_str() {
+        "hc0" => Ok(InferenceVcov::Hc0),
+        "cr0" => Ok(InferenceVcov::Cr0),
+        other => Err(so_err_to_py(SoError::UnsupportedOperation(format!(
+            "so-infer supports only raw 'hc0' and uncorrected one-way 'cr0'; got '{other}'"
+        )))),
+    }
+}
+
+fn vcov_str(vcov: InferenceVcov) -> &'static str {
+    match vcov {
+        InferenceVcov::Hc0 => "hc0",
+        InferenceVcov::Cr0 => "cr0",
+    }
+}
+
+fn status_str(status: InferenceStatus) -> &'static str {
+    match status {
+        InferenceStatus::Ok => "ok",
+        InferenceStatus::Degenerate => "degenerate",
+        InferenceStatus::UnstableDenominator => "unstable_denominator",
+    }
+}
+
+/// Extract a non-missing 1D `Vec<i64>` strictly rejecting masked arrays, booleans, floats,
+/// strings, `None`, `NaN`, scalars, and multi-dimensional arrays.
+fn extract_strict_i64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i64>> {
+    reject_numpy_masked(obj, name)?;
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBool>() {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must be a 1D non-missing integer sequence or array"
+        ))));
+    }
+    let target = if obj.hasattr("to_numpy")? && !obj.is_instance_of::<PyString>() {
+        obj.call_method0("to_numpy")?
+    } else {
+        obj.clone()
+    };
+    reject_numpy_masked(&target, name)?;
+
+    if target.extract::<PyReadonlyArray1<'_, bool>>().is_ok() {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must contain integers, not booleans"
+        ))));
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, i64>>() {
+        return Ok(arr.as_slice().map_or_else(
+            |_| arr.as_array().iter().copied().collect(),
+            <[i64]>::to_vec,
+        ));
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, i32>>() {
+        return Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect());
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, i16>>() {
+        return Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect());
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, i8>>() {
+        return Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect());
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, u32>>() {
+        return Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect());
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, u16>>() {
+        return Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect());
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, u8>>() {
+        return Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect());
+    }
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, u64>>() {
+        return arr
+            .as_array()
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| {
+                i64::try_from(v).map_err(|_| {
+                    so_err_to_py(SoError::InvalidInput(format!(
+                        "{name}[{idx}] unsigned integer {v} exceeds i64::MAX"
+                    )))
+                })
+            })
+            .collect();
+    }
+    if target.extract::<PyReadonlyArray1<'_, f64>>().is_ok()
+        || target.extract::<PyReadonlyArray1<'_, f32>>().is_ok()
+    {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must contain lossless non-missing integers, not floating-point values"
+        ))));
+    }
+
+    let iter = target.try_iter().map_err(|_| {
+        so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must be a 1D non-missing integer sequence or array"
+        )))
+    })?;
+    let mut out = Vec::new();
+    for (idx, item_res) in iter.enumerate() {
+        let item = item_res?;
+        reject_numpy_masked(&item, name)?;
+        if item.is_none() {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name}[{idx}] is missing (None)"
+            ))));
+        }
+        if item.is_instance_of::<PyBool>() {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name}[{idx}] must be an integer, not bool"
+            ))));
+        }
+        if item.is_instance_of::<PyFloat>() {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name}[{idx}] must be an integer, not float"
+            ))));
+        }
+        if item.is_instance_of::<PyInt>() {
+            let v = item.extract::<i64>().map_err(|_| {
+                so_err_to_py(SoError::InvalidInput(format!(
+                    "{name}[{idx}] integer value out of i64 range"
+                )))
+            })?;
+            out.push(v);
+            continue;
+        }
+        let ty_name = item
+            .get_type()
+            .name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if ty_name.starts_with("int") || ty_name.starts_with("uint") {
+            let v = item.extract::<i64>().map_err(|_| {
+                so_err_to_py(SoError::InvalidInput(format!(
+                    "{name}[{idx}] integer value out of i64 range"
+                )))
+            })?;
+            out.push(v);
+        } else {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name}[{idx}] must be a non-missing integer, got {ty_name}"
+            ))));
+        }
+    }
+    Ok(out)
+}
+
+/// Extract a non-missing 1D `Vec<bool>` strictly rejecting masked arrays, integers, floats,
+/// strings, and `None`.
+fn extract_strict_bool_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<bool>> {
+    reject_numpy_masked(obj, name)?;
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBool>() {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must be a 1D non-missing boolean sequence or array"
+        ))));
+    }
+    let target = if obj.hasattr("to_numpy")? && !obj.is_instance_of::<PyString>() {
+        obj.call_method0("to_numpy")?
+    } else {
+        obj.clone()
+    };
+    reject_numpy_masked(&target, name)?;
+
+    if let Ok(arr) = target.extract::<PyReadonlyArray1<'_, bool>>() {
+        return Ok(arr.as_slice().map_or_else(
+            |_| arr.as_array().iter().copied().collect(),
+            <[bool]>::to_vec,
+        ));
+    }
+    if target.extract::<PyReadonlyArray1<'_, i64>>().is_ok()
+        || target.extract::<PyReadonlyArray1<'_, i32>>().is_ok()
+        || target.extract::<PyReadonlyArray1<'_, f64>>().is_ok()
+        || target.extract::<PyReadonlyArray1<'_, f32>>().is_ok()
+    {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must contain strict booleans (dtype=bool), not numeric values"
+        ))));
+    }
+
+    let iter = target.try_iter().map_err(|_| {
+        so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must be a 1D non-missing boolean sequence or array"
+        )))
+    })?;
+    let mut out = Vec::new();
+    for (idx, item_res) in iter.enumerate() {
+        let item = item_res?;
+        reject_numpy_masked(&item, name)?;
+        if item.is_none() {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name}[{idx}] is missing (None)"
+            ))));
+        }
+        if item.is_instance_of::<PyBool>() {
+            out.push(item.extract::<bool>()?);
+            continue;
+        }
+        let ty_name = item
+            .get_type()
+            .name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if ty_name == "bool" || ty_name == "bool_" {
+            out.push(item.extract::<bool>()?);
+        } else {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name}[{idx}] must be a non-missing bool, got {ty_name}"
+            ))));
+        }
+    }
+    Ok(out)
+}
+
+/// Extract a non-boolean scalar float constant from a Python object, returning `Ok(None)`
+/// for unsupported non-numeric types (so Python operator dunders return `NotImplemented`)
+/// and rejecting NumPy masked scalars explicitly.
+fn extract_scalar_const_opt(obj: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    reject_numpy_masked(obj, "scalar")?;
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(None);
+    }
+    if obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>() {
+        return Ok(Some(obj.extract::<f64>()?));
+    }
+    let ty_name = obj
+        .get_type()
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if ty_name == "bool_" {
+        return Ok(None);
+    }
+    if (ty_name.starts_with("float") || ty_name.starts_with("int") || ty_name.starts_with("uint"))
+        && let Ok(v) = obj.extract::<f64>()
+    {
+        return Ok(Some(v));
+    }
+    Ok(None)
+}
+
+/// Extract a required scalar float constant rejecting `bool`, `np.bool_`, `MaskedConstant`,
+/// `None`, and non-numeric types explicitly.
+fn extract_strict_scalar_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
+    reject_numpy_masked(obj, name)?;
+    extract_scalar_const_opt(obj)?.ok_or_else(|| {
+        PyTypeError::new_err(format!(
+            "{name} must be a numeric float or int, not bool or non-numeric"
+        ))
+    })
+}
+
+/// Extract a required non-negative 0-based integer index rejecting `bool`, `np.bool_`,
+/// floats, `MaskedConstant`, `None`, and negative integers.
+fn extract_strict_nonneg_usize(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
+    reject_numpy_masked(obj, name)?;
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a non-negative integer, not bool"
+        )));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a non-negative integer, not float"
+        )));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        let raw = obj.extract::<isize>().map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} integer value out of range"
+            )))
+        })?;
+        return usize::try_from(raw).map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} must be a non-negative 0-based integer, got {raw}"
+            )))
+        });
+    }
+    let ty_name = obj
+        .get_type()
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if ty_name == "bool_" {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a non-negative integer, not bool_"
+        )));
+    }
+    if ty_name.starts_with("int") || ty_name.starts_with("uint") {
+        let raw = obj.extract::<isize>().map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} integer value out of range"
+            )))
+        })?;
+        return usize::try_from(raw).map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} must be a non-negative 0-based integer, got {raw}"
+            )))
+        });
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a non-negative integer, got {ty_name}"
+    )))
+}
+
+/// Strict `f64` PyO3 parameter extractor that rejects `bool`, `np.bool_`, `None`, and
+/// `MaskedConstant` while accepting Python `float`/`int` and NumPy numeric scalars.
+#[derive(Clone, Copy)]
+struct StrictF64(f64);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictF64 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        extract_strict_scalar_f64(&obj, "numeric parameter").map(Self)
+    }
+}
+
+fn is_py_or_np_bool(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyBool>()
+        || obj
+            .get_type()
+            .name()
+            .is_ok_and(|n| n == "bool" || n == "bool_")
+}
+
+/// Reject masked arrays and boolean 1D/2D inputs before delegating to `Array1F64` / `Array2F64`.
+///
+/// Ordinary dense numeric `numpy.ndarray` objects (`dtype.kind` in `f`, `i`, `u`) exit in O(1)
+/// without iterating elements in Python.
+fn validate_numeric_py_input(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    reject_numpy_masked(obj, name)?;
+    if obj.get_type().name().is_ok_and(|n| n == "ndarray")
+        && let Ok(dtype) = obj.getattr("dtype")
+        && let Ok(kind) = dtype.getattr("kind")
+        && let Ok(s) = kind.extract::<String>()
+    {
+        if s == "b" {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name} must be a numeric array, not boolean"
+            ))));
+        }
+        if s == "f" || s == "i" || s == "u" {
+            return Ok(());
+        }
+    }
+    if obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok() {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must be a numeric array, not boolean"
+        ))));
+    }
+    if let Ok(iter) = obj.try_iter() {
+        for item in iter {
+            let elem = item?;
+            reject_numpy_masked(&elem, name)?;
+            if is_py_or_np_bool(&elem) {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "{name} must contain numeric values, not booleans"
+                ))));
+            }
+            if !elem.is_instance_of::<PyString>()
+                && let Ok(inner_iter) = elem.try_iter()
+            {
+                for sub in inner_iter {
+                    let sub_elem = sub?;
+                    reject_numpy_masked(&sub_elem, name)?;
+                    if is_py_or_np_bool(&sub_elem) {
+                        return Err(so_err_to_py(SoError::InvalidInput(format!(
+                            "{name} must contain numeric values, not booleans"
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Slice every column of `table` according to `indices` (which may reorder or subset rows).
+fn slice_table_rows(table: &Table, indices: &[usize]) -> SoResult<Table> {
+    let nrows = table.nrows();
+    for &idx in indices {
+        if idx >= nrows {
+            return Err(SoError::InvalidInput(format!(
+                "row subset index {idx} out of bounds for table with {nrows} row(s)"
+            )));
+        }
+    }
+    let mut out = Table::new();
+    for (name, col) in table.as_view().iter() {
+        let sliced = match col {
+            ColumnView::F64(s) => OwnedColumn::F64(indices.iter().map(|&i| s[i]).collect()),
+            ColumnView::I64(s) => OwnedColumn::I64(indices.iter().map(|&i| s[i]).collect()),
+            ColumnView::Bool(s) => OwnedColumn::Bool(indices.iter().map(|&i| s[i]).collect()),
+            ColumnView::Categorical { codes, levels } => OwnedColumn::Categorical {
+                codes: indices.iter().map(|&i| codes[i]).collect(),
+                levels: levels.to_vec(),
+            },
+        };
+        out.insert(name.to_owned(), sliced)?;
+    }
+    Ok(out)
+}
+
+fn require_i64_column<'a>(table: &'a Table, col_name: &str, role: &str) -> SoResult<&'a [i64]> {
+    let view = table.as_view();
+    let col = view.column(col_name)?;
+    match col {
+        ColumnView::I64(ids) => Ok(ids),
+        other => Err(SoError::InvalidInput(format!(
+            "{role} column `{col_name}` must be a non-missing integer column (i64), got {}",
+            other.dtype_name()
+        ))),
+    }
+}
+
+fn require_bool_column<'a>(table: &'a Table, col_name: &str) -> SoResult<&'a [bool]> {
+    let view = table.as_view();
+    let col = view.column(col_name)?;
+    match col {
+        ColumnView::Bool(mask) => Ok(mask),
+        other => Err(SoError::InvalidInput(format!(
+            "where column `{col_name}` must be a non-missing boolean column, got {}",
+            other.dtype_name()
+        ))),
+    }
+}
+
+fn extract_numeric_column(table: &Table, col_name: &str) -> SoResult<Vec<f64>> {
+    let view = table.as_view();
+    let col = view.column(col_name)?;
+    match col {
+        ColumnView::F64(vals) => Ok(vals.to_vec()),
+        ColumnView::I64(vals) => {
+            let mut out = Vec::with_capacity(vals.len());
+            for (idx, &v) in vals.iter().enumerate() {
+                if v.unsigned_abs() > (MAX_EXACT_F64_INT as u64) {
+                    return Err(SoError::InvalidInput(format!(
+                        "column `{col_name}` integer value {v} at row {idx} exceeds lossless f64 integer range ±2^53"
+                    )));
+                }
+                out.push(v as f64);
+            }
+            Ok(out)
+        }
+        other => Err(SoError::InvalidInput(format!(
+            "column `{col_name}` must be numeric (f64 or lossless i64), got {}",
+            other.dtype_name()
+        ))),
+    }
+}
+
+/// Optional `where` clause parsed under the GIL before entering `py.detach`.
+enum WhereSpec {
+    None,
+    Column(String),
+    Mask(Vec<bool>),
+}
+
+fn parse_where_spec(where_obj: Option<&Bound<'_, PyAny>>) -> PyResult<WhereSpec> {
+    let Some(obj) = where_obj else {
+        return Ok(WhereSpec::None);
+    };
+    if obj.is_none() {
+        return Ok(WhereSpec::None);
+    }
+    if let Ok(col) = obj.extract::<String>() {
+        return Ok(WhereSpec::Column(col));
+    }
+    let mask = extract_strict_bool_vec(obj, "where")?;
+    Ok(WhereSpec::Mask(mask))
+}
+
+/// Apply `row_subset` (if any), verify `unit_col` IDs against `rows`, and apply `where_spec`
+/// (re-verifying IDs on the filtered table) purely in Rust without holding the GIL.
+fn prepare_verified_table(
+    rows: &Rows,
+    raw_table: Table,
+    row_subset: Option<&[usize]>,
+    unit_col: &str,
+    where_spec: &WhereSpec,
+) -> SoResult<(Rows, Table)> {
+    let base_table = match row_subset {
+        Some(indices) => slice_table_rows(&raw_table, indices)?,
+        None => raw_table,
+    };
+    rows.verify_table_ids(&base_table.as_view(), unit_col)?;
+
+    let mask_owned: Option<Vec<bool>> = match where_spec {
+        WhereSpec::None => None,
+        WhereSpec::Column(col_name) => Some(require_bool_column(&base_table, col_name)?.to_vec()),
+        WhereSpec::Mask(mask) => Some(mask.clone()),
+    };
+
+    if let Some(mask) = mask_owned {
+        let filtered_rows = rows.filter(&mask)?;
+        let kept_local: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &keep)| keep.then_some(i))
+            .collect();
+        let filtered_table = slice_table_rows(&base_table, &kept_local)?;
+        filtered_rows.verify_table_ids(&filtered_table.as_view(), unit_col)?;
+        Ok((filtered_rows, filtered_table))
+    } else {
+        Ok((rows.clone(), base_table))
+    }
+}
+
+// ============================================================================
+// Typed Python result classes (zero recomputation of Rust fields)
+// ============================================================================
+
+/// Pointwise two-sided normal confidence interval returned by `Estimate.infer`.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "ConfInt",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyConfInt {
+    inner: ConfInt,
+}
+
+#[pymethods]
+impl PyConfInt {
+    #[getter]
+    fn lower(&self) -> f64 {
+        self.inner.lower
+    }
+
+    #[getter]
+    fn upper(&self) -> f64 {
+        self.inner.upper
+    }
+
+    #[getter]
+    fn level(&self) -> f64 {
+        self.inner.level
+    }
+
+    fn as_tuple(&self) -> (f64, f64) {
+        (self.inner.lower, self.inner.upper)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ConfInt(lower={:?}, upper={:?}, level={:?})",
+            self.inner.lower, self.inner.upper, self.inner.level
+        )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// Stability diagnostic for a single deduplicated random denominator under `(vcov, alpha)`.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "DenominatorCheck",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyDenominatorCheck {
+    inner: DenominatorCheck,
+}
+
+#[pymethods]
+impl PyDenominatorCheck {
+    #[getter]
+    fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    #[getter]
+    fn value(&self) -> f64 {
+        self.inner.value
+    }
+
+    #[getter]
+    fn std_error(&self) -> f64 {
+        self.inner.std_error
+    }
+
+    #[getter]
+    fn threshold(&self) -> f64 {
+        self.inner.threshold
+    }
+
+    #[getter]
+    fn stable(&self) -> bool {
+        self.inner.stable
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DenominatorCheck(label={:?}, value={:?}, std_error={:?}, threshold={:?}, stable={})",
+            self.inner.label,
+            self.inner.value,
+            self.inner.std_error,
+            self.inner.threshold,
+            self.inner.stable
+        )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// Immutable provenance metadata for a participating leaf estimator.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "LeafInfo",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyLeafInfo {
+    inner: LeafInfo,
+}
+
+#[pymethods]
+impl PyLeafInfo {
+    #[getter]
+    fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    #[getter]
+    fn selected_count(&self) -> usize {
+        self.inner.selected_count
+    }
+
+    #[getter]
+    fn centering_residual(&self) -> f64 {
+        self.inner.centering_residual
+    }
+
+    #[getter]
+    fn relative_centering_residual(&self) -> Option<f64> {
+        self.inner.relative_centering_residual
+    }
+
+    #[getter]
+    fn all_zero_contributions(&self) -> bool {
+        self.inner.all_zero_contributions
+    }
+
+    #[getter]
+    fn active_clusters(&self) -> Option<usize> {
+        self.inner.active_clusters
+    }
+
+    #[getter]
+    fn cr0_restriction_reason(&self) -> Option<&str> {
+        self.inner
+            .cr0_restriction
+            .as_ref()
+            .map(|r| r.reason.as_str())
+    }
+
+    #[getter]
+    fn cr0_restriction_kind(&self) -> Option<&'static str> {
+        self.inner.cr0_restriction.as_ref().map(|r| match r.kind {
+            Cr0RestrictionKind::InsufficientIndependentClusters { .. } => {
+                "insufficient_independent_clusters"
+            }
+            Cr0RestrictionKind::NumericalUncertainty => "numerical_uncertainty",
+        })
+    }
+
+    #[getter]
+    fn cr0_effective_clusters(&self) -> Option<usize> {
+        self.inner
+            .cr0_restriction
+            .as_ref()
+            .and_then(|r| r.effective_clusters())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LeafInfo(label={:?}, selected_count={}, active_clusters={:?})",
+            self.inner.label, self.inner.selected_count, self.inner.active_clusters
+        )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// Pointwise first-order asymptotic normal inference result.
+///
+/// Forwards all native fields verbatim without recomputing `statistic`, `p_value`,
+/// `conf_int`, or `diagnostics`. Absent fields are `None` (never `NaN`).
+#[pyclass(frozen, name = "Inference", module = "statoxide.infer")]
+struct PyInference {
+    inner: Inference,
+}
+
+#[pymethods]
+impl PyInference {
+    #[getter]
+    fn estimate(&self) -> f64 {
+        self.inner.estimate
+    }
+
+    #[getter]
+    fn std_error(&self) -> Option<f64> {
+        self.inner.std_error
+    }
+
+    #[getter]
+    fn conf_int(&self) -> Option<PyConfInt> {
+        self.inner.conf_int.map(|inner| PyConfInt { inner })
+    }
+
+    #[getter]
+    fn half_width(&self) -> Option<f64> {
+        self.inner.half_width
+    }
+
+    #[getter]
+    fn ci_resolution_loss(&self) -> bool {
+        self.inner.ci_resolution_loss
+    }
+
+    #[getter]
+    fn statistic(&self) -> Option<f64> {
+        self.inner.statistic
+    }
+
+    #[getter]
+    fn p_value(&self) -> Option<f64> {
+        self.inner.p_value
+    }
+
+    #[getter]
+    fn log_p_value(&self) -> Option<f64> {
+        self.inner.log_p_value
+    }
+
+    #[getter]
+    fn p_value_underflow(&self) -> bool {
+        self.inner.p_value_underflow
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        status_str(self.inner.status)
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn null(&self) -> f64 {
+        self.inner.null
+    }
+
+    #[getter]
+    fn vcov(&self) -> &'static str {
+        vcov_str(self.inner.vcov)
+    }
+
+    #[getter]
+    fn reference_law(&self) -> &'static str {
+        self.inner.reference_law
+    }
+
+    #[getter]
+    fn denominator_checks(&self) -> Vec<PyDenominatorCheck> {
+        self.inner
+            .denominator_checks
+            .iter()
+            .cloned()
+            .map(|inner| PyDenominatorCheck { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn diagnostics(&self) -> Vec<String> {
+        self.inner.diagnostics.clone()
+    }
+
+    /// Return a detached Python dictionary containing the exact raw inference fields.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("estimate", self.inner.estimate)?;
+        out.set_item("std_error", self.inner.std_error)?;
+        match self.inner.conf_int {
+            Some(ci) => {
+                let ci_dict = PyDict::new(py);
+                ci_dict.set_item("lower", ci.lower)?;
+                ci_dict.set_item("upper", ci.upper)?;
+                ci_dict.set_item("level", ci.level)?;
+                out.set_item("conf_int", ci_dict)?;
+            }
+            None => out.set_item("conf_int", py.None())?,
+        }
+        out.set_item("half_width", self.inner.half_width)?;
+        out.set_item("ci_resolution_loss", self.inner.ci_resolution_loss)?;
+        out.set_item("statistic", self.inner.statistic)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        out.set_item("log_p_value", self.inner.log_p_value)?;
+        out.set_item("p_value_underflow", self.inner.p_value_underflow)?;
+        out.set_item("status", status_str(self.inner.status))?;
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("null", self.inner.null)?;
+        out.set_item("vcov", vcov_str(self.inner.vcov))?;
+        out.set_item("reference_law", self.inner.reference_law)?;
+        out.set_item("denominator_checks", self.denominator_checks())?;
+        out.set_item("diagnostics", self.inner.diagnostics.clone())?;
+        Ok(out)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Inference(status={:?}, estimate={:?}, std_error={:?}, vcov={:?}, alpha={:?}, null={:?})",
+            status_str(self.inner.status),
+            self.inner.estimate,
+            self.inner.std_error,
+            vcov_str(self.inner.vcov),
+            self.inner.alpha,
+            self.inner.null
+        )
+    }
+}
+
+/// Structured audit trail produced by `Estimate.explain` without refitting or exposing raw IDs.
+#[pyclass(frozen, name = "Explanation", module = "statoxide.infer")]
+struct PyExplanation {
+    inner: Explanation,
+}
+
+#[pymethods]
+impl PyExplanation {
+    #[getter]
+    fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    #[getter]
+    fn estimate(&self) -> f64 {
+        self.inner.estimate
+    }
+
+    #[getter]
+    fn vcov(&self) -> &'static str {
+        vcov_str(self.inner.vcov)
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn null(&self) -> f64 {
+        self.inner.null
+    }
+
+    #[getter]
+    fn leaves(&self) -> Vec<PyLeafInfo> {
+        self.inner
+            .leaves
+            .iter()
+            .cloned()
+            .map(|inner| PyLeafInfo { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn n_root(&self) -> usize {
+        self.inner.n_root
+    }
+
+    #[getter]
+    fn union_support_len(&self) -> usize {
+        self.inner.union_support_len
+    }
+
+    #[getter]
+    fn union_active_clusters(&self) -> Option<usize> {
+        self.inner.union_active_clusters
+    }
+
+    #[getter]
+    fn correction_policy(&self) -> &'static str {
+        self.inner.correction_policy
+    }
+
+    #[getter]
+    fn reference_law(&self) -> &'static str {
+        self.inner.reference_law
+    }
+
+    #[getter]
+    fn denominator_checks(&self) -> Vec<PyDenominatorCheck> {
+        self.inner
+            .denominator_checks
+            .iter()
+            .cloned()
+            .map(|inner| PyDenominatorCheck { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn checked_inputs(&self) -> Vec<String> {
+        self.inner.checked_inputs.clone()
+    }
+
+    #[getter]
+    fn assumptions(&self) -> Vec<String> {
+        self.inner.assumptions.clone()
+    }
+
+    #[getter]
+    fn diagnostics(&self) -> Vec<String> {
+        self.inner.diagnostics.clone()
+    }
+
+    /// Return a detached Python dictionary containing the exact audit fields.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("label", &self.inner.label)?;
+        out.set_item("estimate", self.inner.estimate)?;
+        out.set_item("vcov", vcov_str(self.inner.vcov))?;
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("null", self.inner.null)?;
+        out.set_item("leaves", self.leaves())?;
+        out.set_item("n_root", self.inner.n_root)?;
+        out.set_item("union_support_len", self.inner.union_support_len)?;
+        out.set_item("union_active_clusters", self.inner.union_active_clusters)?;
+        out.set_item("correction_policy", self.inner.correction_policy)?;
+        out.set_item("reference_law", self.inner.reference_law)?;
+        out.set_item("denominator_checks", self.denominator_checks())?;
+        out.set_item("checked_inputs", self.inner.checked_inputs.clone())?;
+        out.set_item("assumptions", self.inner.assumptions.clone())?;
+        out.set_item("diagnostics", self.inner.diagnostics.clone())?;
+        Ok(out)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Explanation(label={:?}, estimate={:?}, vcov={:?}, n_leaves={}, union_support_len={})",
+            self.inner.label,
+            self.inner.estimate,
+            vcov_str(self.inner.vcov),
+            self.inner.leaves.len(),
+            self.inner.union_support_len
+        )
+    }
+}
+
+// ============================================================================
+// Core handles: Sample and Estimate
+// ============================================================================
+
+/// Root sample or row selection handle carrying private root identity, optional cluster
+/// codes, and (for tabular workflows) a retained reference to the Python table owner.
+///
+/// Extracted [`Estimate`] objects hold purely Rust-owned state and remain valid after
+/// dropping both the source table and this `Sample` handle.
+#[pyclass(frozen, name = "Sample", module = "statoxide.infer")]
+struct PySample {
+    root: Sample,
+    rows: Rows,
+    table_owner: Option<Py<PyAny>>,
+    unit_col: Option<String>,
+    row_subset: Option<Vec<usize>>,
+}
+
+impl PySample {
+    fn resolve_table_source<'py>(
+        &self,
+        py: Python<'py>,
+        data: Option<&Bound<'py, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<(Table, Option<Vec<usize>>, String)> {
+        if let Some(df) = data {
+            let ucol = unit
+                .map(str::to_owned)
+                .or_else(|| self.unit_col.clone())
+                .ok_or_else(|| {
+                    so_err_to_py(SoError::InvalidInput(
+                        "table-backed estimation requires a `unit` column name to verify ID alignment against Sample"
+                            .to_owned(),
+                    ))
+                })?;
+            let table = extract_table(py, df)?;
+            Ok((table, None, ucol))
+        } else {
+            let owner = self.table_owner.as_ref().ok_or_else(|| {
+                so_err_to_py(SoError::InvalidInput(
+                    "Sample has no attached table; pass `data=` explicitly or construct with `so.infer.sample(df, unit=...)`"
+                        .to_owned(),
+                ))
+            })?;
+            let ucol = unit
+                .map(str::to_owned)
+                .or_else(|| self.unit_col.clone())
+                .ok_or_else(|| {
+                    so_err_to_py(SoError::InvalidInput(
+                        "Sample has no unit column name; pass `unit=` explicitly".to_owned(),
+                    ))
+                })?;
+            let table = extract_table(py, owner.bind(py))?;
+            Ok((table, self.row_subset.clone(), ucol))
+        }
+    }
+}
+
+#[pymethods]
+impl PySample {
+    /// Create a table-backed `Sample` with unique integer `unit` IDs and optional `cluster` IDs.
+    #[staticmethod]
+    #[pyo3(signature = (data, unit, cluster = None))]
+    fn from_table(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        unit: &str,
+        cluster: Option<&str>,
+    ) -> PyResult<Self> {
+        sample(py, data, unit, cluster)
+    }
+
+    /// Create an array-only `Sample` directly from unique integer `unit_ids` and optional
+    /// `cluster_ids` without attaching a Python table.
+    #[staticmethod]
+    #[pyo3(signature = (unit_ids, cluster_ids = None))]
+    fn from_ids(
+        py: Python<'_>,
+        unit_ids: &Bound<'_, PyAny>,
+        cluster_ids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        sample_from_ids(py, unit_ids, cluster_ids)
+    }
+
+    #[getter]
+    fn n_root(&self) -> usize {
+        self.rows.n_root()
+    }
+
+    #[getter]
+    fn n_selected(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[getter]
+    fn has_clusters(&self) -> bool {
+        self.rows.root_n_clusters().is_some()
+    }
+
+    #[getter]
+    fn n_clusters(&self) -> Option<usize> {
+        self.rows.root_n_clusters()
+    }
+
+    fn __len__(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Sample(n_root={}, n_selected={}, n_clusters={:?})",
+            self.rows.n_root(),
+            self.rows.len(),
+            self.rows.root_n_clusters()
+        )
+    }
+
+    /// Derive a row selection by explicit unique root unit `ids` (preserving input order).
+    ///
+    /// If `data` is supplied, validates `data[unit]` against the selected IDs via
+    /// `Rows::verify_table_ids` immediately and attaches `data` as the child's table owner.
+    #[pyo3(signature = (ids, *, data = None, unit = None))]
+    fn select(
+        &self,
+        py: Python<'_>,
+        ids: &Bound<'_, PyAny>,
+        data: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<Self> {
+        let ids_vec = extract_strict_i64_vec(ids, "ids")?;
+        let child_rows = py
+            .detach(|| self.root.select(&ids_vec))
+            .map_err(so_err_to_py)?;
+
+        if let Some(df) = data {
+            let ucol = unit
+                .map(str::to_owned)
+                .or_else(|| self.unit_col.clone())
+                .ok_or_else(|| {
+                    so_err_to_py(SoError::InvalidInput(
+                        "Sample.select(..., data=...) requires a `unit` column name".to_owned(),
+                    ))
+                })?;
+            let table = extract_table(py, df)?;
+            py.detach(|| child_rows.verify_table_ids(&table.as_view(), &ucol))
+                .map_err(so_err_to_py)?;
+            return Ok(Self {
+                root: self.root.clone(),
+                rows: child_rows,
+                table_owner: Some(df.clone().unbind()),
+                unit_col: Some(ucol),
+                row_subset: None,
+            });
+        }
+
+        let (child_owner, child_ucol, child_subset) =
+            if let (Some(owner), Some(ucol)) = (&self.table_owner, &self.unit_col) {
+                let table = extract_table(py, owner.bind(py))?;
+                let id_slice = require_i64_column(&table, ucol, "unit").map_err(so_err_to_py)?;
+                let mut pos_by_id = HashMap::with_capacity(id_slice.len());
+                for (pos, &id) in id_slice.iter().enumerate() {
+                    if pos_by_id.insert(id, pos).is_some() {
+                        return Err(so_err_to_py(SoError::InvalidInput(format!(
+                            "duplicate unit ID {id} detected in attached table column `{ucol}`"
+                        ))));
+                    }
+                }
+                let mut positions = Vec::with_capacity(ids_vec.len());
+                let mut all_found = true;
+                for &id in &ids_vec {
+                    if let Some(&pos) = pos_by_id.get(&id) {
+                        positions.push(pos);
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                if all_found {
+                    (
+                        Some(owner.clone_ref(py)),
+                        Some(ucol.clone()),
+                        Some(positions),
+                    )
+                } else {
+                    (None, Some(ucol.clone()), None)
+                }
+            } else {
+                (None, self.unit_col.clone(), None)
+            };
+
+        Ok(Self {
+            root: self.root.clone(),
+            rows: child_rows,
+            table_owner: child_owner,
+            unit_col: child_ucol,
+            row_subset: child_subset,
+        })
+    }
+
+    /// Filter the current selection by a boolean column name or 1D non-missing boolean mask.
+    fn filter(&self, py: Python<'_>, mask: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let bool_mask = if let Ok(col_name) = mask.extract::<String>() {
+            let (raw_table, subset, ucol) = self.resolve_table_source(py, None, None)?;
+            py.detach(|| {
+                let base_table = match subset.as_deref() {
+                    Some(indices) => slice_table_rows(&raw_table, indices)?,
+                    None => raw_table,
+                };
+                self.rows.verify_table_ids(&base_table.as_view(), &ucol)?;
+                Ok::<Vec<bool>, SoError>(require_bool_column(&base_table, &col_name)?.to_vec())
+            })
+            .map_err(so_err_to_py)?
+        } else {
+            extract_strict_bool_vec(mask, "mask")?
+        };
+
+        let child_rows = py
+            .detach(|| self.rows.filter(&bool_mask))
+            .map_err(so_err_to_py)?;
+
+        let child_subset = if self.table_owner.is_some() {
+            let kept_local: Vec<usize> = bool_mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &keep)| keep.then_some(i))
+                .collect();
+            Some(match &self.row_subset {
+                None => kept_local,
+                Some(prev) => kept_local.iter().map(|&i| prev[i]).collect(),
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            root: self.root.clone(),
+            rows: child_rows,
+            table_owner: self.table_owner.as_ref().map(|o| o.clone_ref(py)),
+            unit_col: self.unit_col.clone(),
+            row_subset: child_subset,
+        })
+    }
+
+    /// Fit full-rank OLS via formula and extract the composable [`Estimate`] for `term`.
+    ///
+    /// Reborrows the table owner (or `data` if supplied), validates ID alignment via
+    /// `Rows::verify_table_ids` before fitting, rejects missing values (`MissingPolicy::Raise`)
+    /// and unsupported formula features, and runs native OLS with the GIL released.
+    #[pyo3(signature = (formula, term, *, data = None, r#where = None, unit = None))]
+    fn ols(
+        &self,
+        py: Python<'_>,
+        formula: &str,
+        term: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &self.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                OlsModel::estimate_formula(&active_rows, &active_table.as_view(), formula, term)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit full-rank OLS directly on design matrix `x` and response vector `y` aligned with
+    /// this `Sample`'s selected rows, extracting the 0-based `term_index` coefficient.
+    #[pyo3(signature = (x, y, term_index))]
+    fn ols_xy(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        term_index: &Bound<'_, PyAny>,
+    ) -> PyResult<PyEstimate> {
+        let col_idx = extract_strict_nonneg_usize(term_index, "term_index")?;
+        validate_numeric_py_input(x, "x")?;
+        validate_numeric_py_input(y, "y")?;
+        let x_arr = Array2F64::extract(x)?;
+        let y_arr = Array1F64::extract(y)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let y_slice = y_arr.as_slice()?;
+        let est = py
+            .detach(|| OlsModel::estimate(&self.rows, x_ref, y_slice, col_idx))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Compute the sample mean [`Estimate`] of numeric `column` (optionally filtered by
+    /// boolean column name or 1D boolean mask `where`).
+    #[pyo3(signature = (column, r#where = None, *, data = None, unit = None))]
+    fn mean(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        r#where: Option<&Bound<'_, PyAny>>,
+        data: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &self.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                let vals = extract_numeric_column(&active_table, column)?;
+                mean_estimate(&active_rows, &vals)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Compute the sample mean [`Estimate`] directly from a 1D numeric array `y` aligned with
+    /// this `Sample`'s selected rows.
+    fn mean_values(&self, py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        let y_arr = Array1F64::extract(y)?;
+        let y_slice = y_arr.as_slice()?;
+        let est = py
+            .detach(|| mean_estimate(&self.rows, y_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Construct a custom leaf [`Estimate`] from already-scaled signed unit contributions
+    /// aligned to this `Sample`'s selected rows.
+    #[pyo3(name = "from_contributions", signature = (value, signed, label = "custom"))]
+    fn make_from_contributions(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        signed: &Bound<'_, PyAny>,
+        label: &str,
+    ) -> PyResult<PyEstimate> {
+        let val = extract_strict_scalar_f64(value, "value")?;
+        validate_numeric_py_input(signed, "signed")?;
+        let c_arr = Array1F64::extract(signed)?;
+        let c_slice = c_arr.as_slice()?;
+        let est = py
+            .detach(|| Estimate::from_contributions(&self.rows, val, c_slice, label))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+}
+
+/// Composable scalar statistical estimate backed exclusively by immutable Rust state.
+///
+/// Supports arithmetic with other `Estimate` instances on the same root `Sample` as well
+/// as finite scalar constants (including reverse operators `k - e`, `k / e`, `k + e`, `k * e`).
+/// Dropping the source DataFrame and `Sample` leaves this `Estimate` fully usable.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "Estimate",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyEstimate {
+    inner: Estimate,
+}
+
+#[pymethods]
+impl PyEstimate {
+    /// Construct a custom leaf `Estimate` from already-scaled signed unit contributions
+    /// aligned to `sample`.
+    #[staticmethod]
+    #[pyo3(signature = (sample, value, signed, label = "custom"))]
+    fn from_contributions(
+        py: Python<'_>,
+        sample: &PySample,
+        value: &Bound<'_, PyAny>,
+        signed: &Bound<'_, PyAny>,
+        label: &str,
+    ) -> PyResult<Self> {
+        sample.make_from_contributions(py, value, signed, label)
+    }
+
+    #[getter]
+    fn value(&self) -> f64 {
+        self.inner.value()
+    }
+
+    #[getter]
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    #[getter]
+    fn n_root(&self) -> usize {
+        self.inner.n_root()
+    }
+
+    #[getter]
+    fn support_len(&self) -> usize {
+        self.inner.support_len()
+    }
+
+    #[getter]
+    fn active_clusters(&self) -> Option<usize> {
+        self.inner.active_clusters()
+    }
+
+    #[getter]
+    fn leaves(&self) -> Vec<PyLeafInfo> {
+        self.inner
+            .leaves()
+            .cloned()
+            .map(|inner| PyLeafInfo { inner })
+            .collect()
+    }
+
+    /// Return `True` if `self` and `other` share the exact same immutable native node identity.
+    fn same_identity(&self, other: &Self) -> bool {
+        self.inner.same_identity(&other.inner)
+    }
+
+    /// Attach a producer-declared structural one-way CR0 restriction (`effective_clusters < 2`).
+    fn with_cr0_restriction(
+        &self,
+        reason: &str,
+        effective_clusters: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let k = extract_strict_nonneg_usize(effective_clusters, "effective_clusters")?;
+        let inner = self
+            .inner
+            .with_cr0_restriction(reason, k)
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Attach a deferred CR0 numerical-uncertainty restriction on a single leaf estimate.
+    fn with_cr0_numerical_uncertainty(&self, reason: &str) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .with_cr0_numerical_uncertainty(reason)
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Compute pointwise first-order asymptotic normal inference under explicit `vcov`
+    /// (`"hc0"` or `"cr0"`), without refitting.
+    #[pyo3(
+        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0)),
+        text_signature = "($self, vcov, alpha=0.05, null=0.0)"
+    )]
+    fn infer(
+        &self,
+        py: Python<'_>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+    ) -> PyResult<PyInference> {
+        let design = parse_infer_vcov(vcov)?;
+        let req = InferenceRequest::new(design)
+            .with_alpha(alpha.0)
+            .with_null(null.0);
+        let out = py.detach(|| self.inner.infer(&req)).map_err(so_err_to_py)?;
+        Ok(PyInference { inner: out })
+    }
+
+    /// Produce a structured audit trail under explicit `vcov` (`"hc0"` or `"cr0"`),
+    /// matching `infer` validation and numerical refusal semantics without refitting.
+    #[pyo3(
+        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0)),
+        text_signature = "($self, vcov, alpha=0.05, null=0.0)"
+    )]
+    fn explain(
+        &self,
+        py: Python<'_>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+    ) -> PyResult<PyExplanation> {
+        let design = parse_infer_vcov(vcov)?;
+        let req = InferenceRequest::new(design)
+            .with_alpha(alpha.0)
+            .with_null(null.0);
+        let out = py
+            .detach(|| self.inner.explain(&req))
+            .map_err(so_err_to_py)?;
+        Ok(PyExplanation { inner: out })
+    }
+
+    fn __neg__(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.try_neg()).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    fn __pos__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let res = py
+                .detach(|| self.inner.try_add(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let res = py
+                .detach(|| self.inner.try_add_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let res = py
+                .detach(|| self.inner.try_add_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __sub__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let res = py
+                .detach(|| self.inner.try_sub(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let res = py
+                .detach(|| self.inner.try_sub_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rsub__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let res = py
+                .detach(|| self.inner.try_rsub_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let res = py
+                .detach(|| self.inner.try_mul(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let res = py
+                .detach(|| self.inner.try_mul_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let res = py
+                .detach(|| self.inner.try_mul_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __truediv__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let res = py
+                .detach(|| self.inner.try_div(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let res = py
+                .detach(|| self.inner.try_div_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rtruediv__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let res = py
+                .detach(|| self.inner.try_rdiv_const(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner: res })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Estimate(label={:?}, value={:?}, support_len={})",
+            self.inner.label(),
+            self.inner.value(),
+            self.inner.support_len()
+        )
+    }
+}
+
+// ============================================================================
+// Module-level constructors & registration
+// ============================================================================
+
+/// Construct a table-backed root [`Sample`] from a Polars/PyArrow/Pandas DataFrame or
+/// column dict with unique non-missing integer `unit` IDs and optional one-way `cluster` IDs.
+#[pyfunction]
+#[pyo3(signature = (data, unit, cluster = None))]
+fn sample(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    unit: &str,
+    cluster: Option<&str>,
+) -> PyResult<PySample> {
+    let table = extract_table(py, data)?;
+    let root = py
+        .detach(|| {
+            let unit_ids = require_i64_column(&table, unit, "unit")?;
+            let cluster_ids = match cluster {
+                Some(col) => Some(require_i64_column(&table, col, "cluster")?),
+                None => None,
+            };
+            Sample::new(unit_ids, cluster_ids)
+        })
+        .map_err(so_err_to_py)?;
+    let rows = root.rows();
+    Ok(PySample {
+        root,
+        rows,
+        table_owner: Some(data.clone().unbind()),
+        unit_col: Some(unit.to_owned()),
+        row_subset: None,
+    })
+}
+
+/// Construct an array-only root [`Sample`] directly from unique non-missing integer
+/// `unit_ids` and optional one-way `cluster_ids`.
+#[pyfunction]
+#[pyo3(signature = (unit_ids, cluster_ids = None))]
+fn sample_from_ids(
+    py: Python<'_>,
+    unit_ids: &Bound<'_, PyAny>,
+    cluster_ids: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PySample> {
+    let ids = extract_strict_i64_vec(unit_ids, "unit_ids")?;
+    let clusters = match cluster_ids {
+        Some(obj) if !obj.is_none() => Some(extract_strict_i64_vec(obj, "cluster_ids")?),
+        _ => None,
+    };
+    let root = py
+        .detach(|| Sample::new(&ids, clusters.as_deref()))
+        .map_err(so_err_to_py)?;
+    let rows = root.rows();
+    Ok(PySample {
+        root,
+        rows,
+        table_owner: None,
+        unit_col: None,
+        row_subset: None,
+    })
+}
+
+pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let sub = PyModule::new(py, "infer")?;
+    sub.add_class::<PySample>()?;
+    sub.add_class::<PyEstimate>()?;
+    sub.add_class::<PyConfInt>()?;
+    sub.add_class::<PyDenominatorCheck>()?;
+    sub.add_class::<PyLeafInfo>()?;
+    sub.add_class::<PyInference>()?;
+    sub.add_class::<PyExplanation>()?;
+    sub.add_function(wrap_pyfunction!(sample, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_from_ids, &sub)?)?;
+    parent.add_submodule(&sub)?;
+    Ok(())
+}

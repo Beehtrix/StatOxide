@@ -5,6 +5,8 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, ColRef, Mat, MatRef};
 use so_core::{SoError, SoResult, validate_finite_slice};
 
+use crate::group::ExactAccumulator;
+
 /// Validate that every entry of matrix `m` is finite (`!is_nan() && !is_infinite()`).
 ///
 /// Elements are scanned column-major for cache locality; the returned `index` in
@@ -234,10 +236,125 @@ pub(crate) fn dot_unchecked(a: &[f64], b: &[f64]) -> f64 {
     ((s0 + s1) + (s2 + s3)) + rem
 }
 
-/// Overflow- and underflow-safe Euclidean ($\ell_2$) norm $\|x\|_2$.
+const fn pow2_f64(exp: i32) -> f64 {
+    f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+/// Exact `TwoProd` verification near `f64::MAX` so finite representable norms never
+/// spuriously overflow while genuinely overflowing norms still return `+inf`.
+fn verify_large_l2_norm_boundary(x: &[f64]) -> f64 {
+    const SCALE_DOWN: f64 = pow2_f64(-600);
+    const SCALE_UP: f64 = pow2_f64(600);
+    // Exact half-ULP of f64::MAX (2^970) scaled by 2^-600 = 2^370.
+    const HALF_ULP_MAX_SCALED: f64 = pow2_f64(370);
+
+    let mut sum_sq = ExactAccumulator::default();
+    for &v in x {
+        let a = v * SCALE_DOWN;
+        let hi = a * a;
+        let lo = a.mul_add(a, -hi);
+        sum_sq.add(hi);
+        sum_sq.add(lo);
+    }
+
+    let m_s = f64::MAX * SCALE_DOWN;
+    let mm_hi = m_s * m_s;
+    let mm_lo = m_s.mul_add(m_s, -mm_hi);
+    // Exact IEEE-754 overflow cutoff T_s^2 = (m_s + half_ulp)^2 = m_s^2 + 2*m_s*h + h^2.
+    let two_mh = (2.0 * m_s) * HALF_ULP_MAX_SCALED;
+    let hh = HALF_ULP_MAX_SCALED * HALF_ULP_MAX_SCALED;
+
+    let mut diff_cutoff = sum_sq.clone();
+    diff_cutoff.add(-mm_hi);
+    diff_cutoff.add(-mm_lo);
+    diff_cutoff.add(-two_mh);
+    diff_cutoff.add(-hh);
+    if diff_cutoff.finalize_checked().is_none_or(|d| d >= 0.0) {
+        return f64::INFINITY;
+    }
+
+    // Norm is provably strictly below the IEEE-754 overflow threshold T.
+    let mut diff_max = sum_sq.clone();
+    diff_max.add(-mm_hi);
+    diff_max.add(-mm_lo);
+    if diff_max.finalize_checked().is_some_and(|d| d >= 0.0) {
+        return f64::MAX;
+    }
+
+    match sum_sq.finalize_checked() {
+        Some(s) => (s.sqrt() * SCALE_UP).min(f64::MAX),
+        None => f64::INFINITY,
+    }
+}
+
+/// Overflow- and underflow-safe Euclidean ($\ell_2$) norm $\|x\|_2$ with exact power-of-2
+/// scaling, deterministic Neumaier compensated accumulation of squares, and exact `TwoProd`
+/// boundary verification near `f64::MAX`.
+///
+/// Exact power-of-2 scaling avoids mantissa rounding on scale/unscale, preserves subnormal
+/// precision down to `f64::from_bits(1)`, and avoids spurious overflow for representable
+/// norms close to `f64::MAX` without clamping genuine overflows.
 #[must_use]
 pub fn l2_norm(x: &[f64]) -> f64 {
-    ColRef::from_slice(x).norm_l2()
+    const HI_THRESH: f64 = pow2_f64(450);
+    const LO_THRESH: f64 = pow2_f64(-450);
+    const SCALE_DOWN: f64 = pow2_f64(-600);
+    const SCALE_UP: f64 = pow2_f64(600);
+
+    let mut max_abs = 0.0_f64;
+    for &v in x {
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0.0 || max_abs.is_infinite() {
+        return max_abs;
+    }
+
+    let (scale, unscale, check_large_boundary) = if max_abs >= HI_THRESH {
+        (SCALE_DOWN, SCALE_UP, true)
+    } else if max_abs <= LO_THRESH {
+        (SCALE_UP, SCALE_DOWN, false)
+    } else {
+        (1.0, 1.0, false)
+    };
+
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
+    if scale == 1.0 {
+        for &v in x {
+            let sq = v * v;
+            let t = sum + sq;
+            if sum >= sq {
+                comp += (sum - t) + sq;
+            } else {
+                comp += (sq - t) + sum;
+            }
+            sum = t;
+        }
+    } else {
+        for &v in x {
+            let s = v * scale;
+            let sq = s * s;
+            let t = sum + sq;
+            if sum >= sq {
+                comp += (sum - t) + sq;
+            } else {
+                comp += (sq - t) + sum;
+            }
+            sum = t;
+        }
+    }
+
+    let res = (sum + comp).sqrt() * unscale;
+    if check_large_boundary && (!res.is_finite() || res >= f64::MAX * (1.0 - 1e-12)) {
+        return verify_large_l2_norm_boundary(x);
+    }
+    res
 }
 
 /// Compute the rank-1 outer product $a b^\top$.
@@ -338,6 +455,29 @@ mod tests {
                 < 1e-12
         );
         assert!((l2_norm(&[3.0, 4.0]) - 5.0).abs() < 1e-14);
+        assert_eq!(l2_norm(&[]), 0.0);
+        assert_eq!(l2_norm(&[0.0, -0.0]), 0.0);
+        assert!((l2_norm(&[1e200, -1e200]) / (2.0_f64.sqrt() * 1e200) - 1.0).abs() < 1e-14);
+        assert!((l2_norm(&[1e-200, -1e-200]) / (2.0_f64.sqrt() * 1e-200) - 1.0).abs() < 1e-14);
+        assert!((l2_norm(&[1e-320, -1e-320]) / (2.0_f64.sqrt() * 1e-320) - 1.0).abs() < 1e-3);
+        // Minimum positive subnormal matches `f64::hypot` bit-for-bit.
+        let min_sub = f64::from_bits(1);
+        assert_eq!(l2_norm(&[min_sub, min_sub]), min_sub.hypot(min_sub));
+        assert_eq!(l2_norm(&[min_sub, min_sub, min_sub]), f64::from_bits(2));
+        // Exact boundary near f64::MAX: representable norm matches `f64::hypot` (f64::MAX)
+        // without spurious overflow, while genuine overflows still return +inf.
+        let bx = 1.447_252_578_929_594e308_f64;
+        let by = 1.066_377_315_921_873_6e308_f64;
+        assert_eq!(l2_norm(&[bx, by]), f64::MAX);
+        assert_eq!(l2_norm(&[bx, by]), bx.hypot(by));
+        let b_below = pow2_f64(997);
+        let b_above = pow2_f64(998);
+        assert_eq!(l2_norm(&[f64::MAX, b_below]), f64::MAX.hypot(b_below));
+        assert!(l2_norm(&[f64::MAX, b_above]).is_infinite());
+        assert!((l2_norm(&[1e308, 1e308]) / (2.0_f64.sqrt() * 1e308) - 1.0).abs() < 1e-14);
+        assert!(l2_norm(&[1.5e308, 1.5e308]).is_infinite());
+        assert!(l2_norm(&[1.0, f64::NAN]).is_nan());
+        assert!(l2_norm(&[1.0, f64::NEG_INFINITY]).is_infinite());
         assert!((frobenius_norm(x.as_ref()) - 91.0_f64.sqrt()).abs() < 1e-13);
 
         let a = Col::from_fn(2, |i| (i + 1) as f64);
