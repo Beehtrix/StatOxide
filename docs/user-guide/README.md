@@ -57,8 +57,8 @@ git clone https://github.com/EthanNOV56/StatOxide.git
 cd StatOxide
 
 # Sync Python dev environment (`uv` + `maturin`) and build `--release` extension
-make sync
-make build
+just sync
+just build
 ```
 
 Optional extras in `py-statoxide/pyproject.toml` (for DataFrame interop and live oracle verification):
@@ -307,17 +307,15 @@ lam_max = so.optim.compute_lambda_max(X_en, y_en, alpha=0.5)
 path = so.optim.solve_elastic_net_path(X_en, y_en, lambdas=np.geomspace(lam_max, lam_max * 0.01, 20), alpha=0.5)
 ```
 
-### 4.6 Composable First-Order Inference (`infer`, Implemented &amp; Verified, Unreleased)
+### 4.6 Composable Three-Paradigm Inference (`infer`, Verified `0.5.0`-Candidate)
 
-`so-infer` propagates per-unit first-order signed influence contributions across shared, subsetted, or partially overlapping samples linked by unique integer unit IDs. Fit each leaf estimator once, combine scalars algebraically (`+`, `-`, `*`, `/`, including constants), and switch between raw heteroskedasticity-robust (`hc0`) and uncorrected one-way cluster-robust (`cr0`) variance designs **without refitting** or computing full joint parameter covariance matrices.
+`so-infer` unifies **first-order influence-function propagation** (single-stage, multi-stage `UpstreamPullback` for `OlsStage`/`LogitStage`/external plugins, streaming `infer_contrasts`/`infer_coefs`, and `HC0`/`CR0`/`HAC`/`DriscollKraay` without refitting), **$O(m)$-scratch paired nonparametric resampling** (`ResamplingPlan`, pole-guarded BCa with centered `jackknife_deltas`), and **joint Bayesian posterior pairing** (`PosteriorDrawPlan`, `PosteriorEstimate`) behind one machine-readable `EvidenceReport` (`schema_version = 1`).
 
 **Rust (`statoxide::infer`):**
 ```rust
-use statoxide::infer::{InferenceRequest, InferenceVcov, Sample};
-use statoxide::reg::OlsModel;
-use statoxide::stats::mean_estimate;
+use statoxide::prelude::*;
 
-let sample = Sample::new(&unit_ids, Some(&cluster_ids))?;
+let sample = Sample::new(&unit_ids, Some(&cluster_ids))?.with_time_axis(&timestamps)?;
 let rows = sample.rows();
 let a = OlsModel::estimate_formula(&rows, &table.as_view(), "y7 ~ t", "t")?;
 let b = OlsModel::estimate_formula(&rows, &table.as_view(), "y30 ~ t", "t")?;
@@ -327,7 +325,14 @@ let m = mean_estimate(&ctrl_rows, &late_control)?;
 let lift = b.try_sub(&a)?.try_div(&m)?;
 let hc0 = lift.infer(&InferenceRequest::new(InferenceVcov::Hc0))?;
 let cr0 = lift.infer(&InferenceRequest::new(InferenceVcov::Cr0))?;
-let audit = lift.explain(&InferenceRequest::new(InferenceVcov::Cr0))?;
+let hac = lift.infer(&InferenceRequest::new(InferenceVcov::Hac(HacSpec::newey_west(3))))?;
+let report = lift.evidence(&InferenceRequest::new(InferenceVcov::Cr0))?;
+
+// Paired O(m)-scratch cross-domain bootstrap sharing one nominal ResamplingPlan
+let plan = ResamplingPlan::new(&rows, ResamplingScheme::IidUnits, 1000, 42)?;
+let b_slope = OlsModel::bootstrap_with_plan(x_mat.as_ref(), &y30, &plan)?.component(1)?;
+let b_mean = bootstrap_mean_with_plan(&plan, &y30)?;
+let b_ci = b_slope.try_div(&b_mean)?.ci(BootstrapCiMethod::Bca, 0.95)?;
 ```
 
 **Python (`statoxide.infer`):**
@@ -335,18 +340,23 @@ let audit = lift.explain(&InferenceRequest::new(InferenceVcov::Cr0))?;
 import statoxide as so
 
 # df may be a Polars DataFrame, PyArrow Table, Pandas DataFrame, or dict[str, array]
-s = so.infer.sample(df, unit="id", cluster="site")
+s = so.infer.sample(df, unit="id", cluster="site", time="day")
 a = s.ols("y7 ~ t", term="t")
 b = s.ols("y30 ~ t", term="t")
 m = s.mean("late", where="control")
 
 lift = (b - a) / m
-hc0 = lift.infer(vcov="hc0")             # raw HC0 normal inference (no refit)
-cr0 = lift.infer(vcov="cr0")             # uncorrected one-way CR0 (no refit)
-audit = lift.explain(vcov="cr0")         # support, leaves, denominator checks, diagnostics
+hc0 = lift.infer(vcov="hc0")                                # raw HC0 normal inference (no refit)
+cr0 = lift.infer(vcov="cr0")                                # uncorrected one-way CR0 (no refit)
+hac = lift.infer(vcov="hac", kernel="bartlett", lags=3)     # Bartlett HAC on calendar time axis
+ev = lift.evidence(vcov="cr0")                              # schema_version == 1 audit dict
 
-# External producer escape hatch (already-scaled signed unit contributions):
-custom = s.from_contributions(value=r_hat, signed=signed_contrib, label="custom_ratio")
+# Multi-stage Logit counterfactuals + paired ResamplingPlan BCa + joint PosteriorEstimate
+stage = s.fit_logit("converted ~ t + x")
+rd = stage.predict_table(s, data=df_t1).mean() - stage.predict_table(s, data=df_t0).mean()
+plan = s.resampling_plan("iid", n_replicates=1000, seed=42)
+boot_ratio = plan.ols("y30 ~ t", term="t") / plan.mean("late", where="control")
+ci = boot_ratio.ci(method="bca", conf_level=0.95)
 ```
 
 **R (`so$infer` &amp; `so_infer_*()`):**
@@ -365,14 +375,14 @@ audit <- so$infer$explain(lift, vcov = "cr0")
 ```
 
 > [!IMPORTANT]
-> **Scope, Statistical Assumptions &amp; Limitations (`so-infer` first slice):**
-> 1. **Inference contract:** Explicit `vcov` is always required (`"hc0"` or `"cr0"` only). Outputs are **pointwise two-sided first-order asymptotic normal** intervals and tests with **zero finite-sample corrections** (no `HC1`–`HC4`, no `CR1`/`CR2`/Satterthwaite $t$, no `G/(G-1)` cluster adjustment, no HAC, no simultaneous/post-selection coverage, and no automatic causal identification claim).
-> 2. **Built-in producers:** First-slice native producers are full-rank OLS (`ols` / `ols_xy`; raw numeric formula subset without `.`, interactions, transforms, FE, IV, or categorical predictors) and sample means (`mean` / `mean_values`), plus `from_contributions` for custom external producers.
-> 3. **Missingness &amp; strict boundary checks:** `so-infer` enforces strict `MissingPolicy::Raise` on selected rows of referenced columns (applied *after* full table shape, unit ID order, and non-missing logical `where` validation, matching explicit `filter`). NumPy `MaskedArray`, ragged R named lists, and boolean-as-numeric coercions are explicitly rejected.
-> 4. **Typed non-regular outcomes &amp; numerical diagnostics:** Exact cancellation returns `status = "degenerate"` (`std_error = 0.0`, absent CI/statistic/p-value as `None`/`NULL`); random denominators whose $(1-\alpha)$ normal CI crosses zero return `status = "unstable_denominator"`; single-cluster arms fail `cr0` with `InsufficientObservations` while keeping `hc0` available. Always read `statistic`, `p_value`, `log_p_value`, `half_width`, `ci_resolution_loss`, `p_value_underflow`, and `diagnostics` verbatim (do not recompute $z$ from the rounded `f64` point estimate when two-part center diagnostics are present).
-> 5. **Indexing &amp; memory model:** Array `ols_xy(..., term_index)` is **0-based** in Rust/Python and **1-based** in R. Extracted `Estimate` handles own purely Rust state and survive dropping source tables and `Sample` handles. Dense `float64` NumPy arrays on `mean_values`/`ols_xy` borrow without copying; tabular Arrow/dict paths perform chunk-wise `f64` copies during ingestion and per-column collection on row selection.
+> **Scope, Statistical Assumptions &amp; Limitations (`so-infer`):**
+> 1. **Explicit variance design:** `Estimate::infer` always requires an explicit `vcov` (`"hc0"`, `"cr0"`, `"hac"`, or `"driscoll_kraay"`). First-order intervals are pointwise two-sided asymptotic normal with zero unannounced finite-sample adjustments; every `EvidenceReport` separates runtime-verified checks (`verified_checks`) from untestable sampling/identification assumptions (`unverified_assumptions`).
+> 2. **Nominal identity across all three paradigms:** `Sample`, `ResamplingPlan`, and `PosteriorDrawPlan` enforce private `Arc::ptr_eq` identity so independently created objects—even with identical `seed = 42`—cannot be accidentally paired.
+> 3. **Missingness &amp; strict boundary checks:** `so-infer` enforces `MissingPolicy::Raise` on selected rows of referenced columns, explicitly rejects `MaskedArray` / ragged lists / boolean-as-numeric coercions, guards `QuadraticSpectral` Bochner PSD and small-argument cancellation, and pads filtered `where` subgroups along calendar time axes before HAC lag accumulation.
+> 4. **Typed non-regular outcomes &amp; numerical diagnostics:** Exact cancellation returns `status = "degenerate"`; zero-straddling random denominators return `status = "unstable_denominator"` (across first-order, bootstrap, and Bayesian ratios); BCa pole crossings ($1 - \hat a(\hat z_0 + z) \le 0$) and outside-hull $p_0 \in \{0, 1\}$ fail loudly with `NumericalInstability`.
+> 5. **Indexing &amp; memory model:** Array `ols_xy(..., term_index)` is **0-based** in Rust/Python and **1-based** in R. Extracted handles own purely Rust state and survive dropping source tables and `Sample` handles; `ResamplingPlan` uses $O(m)$ per-thread scratch memory (`624 KiB` $\Delta\mathrm{VmHWM}$ at $m=10\text{k}, B=2\text{k}$).
 
-See [ADR-003](../developer/decisions/ADR-003-composable-inference.md), [so-infer Specification](../developer/specifications/kernel/so-infer.md), and [Influence Functions Derivation](../developer/algorithms/kernel/influence-functions.md) for mathematical details.
+See [ADR-003](../developer/decisions/ADR-003-composable-inference.md), [so-infer Specification](../developer/specifications/kernel/so-infer.md), [Composable Inference Verification](../verification/composable-inference-and-resampling.md), and [Influence Functions Derivation](../developer/algorithms/kernel/influence-functions.md).
 
 ---
 
@@ -759,23 +769,23 @@ See the [r-statoxide Surface Specification](../developer/specifications/surface/
 
 ### 6.2 Translating R Estimators with `so-r2`
 
-`so-r2` converts unmodified numerical R scripts paired with a runnable example into panic-free StatOxide Rust (`SoResult<T>`, zero `unwrap()` / `unsafe`), automatically lowering unannotated `optim(..., gr = NULL)` calls into analytical `so-autodiff` (`ReverseGraph` or `ForwardDual`) gradients and generating standalone offline R-oracle parity tests:
+`so-r2` converts unmodified numerical R scripts paired with a runnable example into panic-free StatOxide Rust (`SoResult<T>`, zero `unwrap()` / `unsafe`), automatically lowering unannotated `optim(..., gr = NULL)` calls into analytical `so-autodiff` (`ReverseGraph` or `ForwardDual`) gradients, optionally emitting composable `so-infer` `Estimate` / `ResamplingPlan` adapters (`--infer-adapter`), and generating standalone offline R-oracle parity tests:
 
 ```bash
 # 1. Capture runtime types, dimensions & 17-digit golden outputs via sandboxed Rscript
 so-r2 trace estimator.R --example example.R -o trace.json
 
-# 2. Translate completely offline from trace.json (auto ReverseGraph / ForwardDual AD)
+# 2. Translate completely offline from trace.json (auto AD + optional so-infer adapters)
 so-r2 translate estimator.R --trace trace.json \
   -o estimator.rs --test-out estimator_oracle_test.rs \
-  --ad-mode auto --require-ad --rustfmt
+  --ad-mode auto --require-ad --infer-adapter --rustfmt
 
 # 3. Contributor absorb workflow or end-to-end hygiene verification
-so-r2 absorb estimator.R --example example.R --target-crate so-reg --module my_estimator
-so-r2 verify estimator.R --example example.R --ad-mode auto --require-ad
+so-r2 absorb estimator.R --example example.R --target-crate so-reg --module my_estimator --infer-adapter
+so-r2 verify estimator.R --example example.R --ad-mode auto --require-ad --infer-adapter
 ```
 
-See the [so-r2 Compiler Specification](../developer/specifications/surface/so-r2.md) for the complete R &rarr; StatOxide primitive lowering table, `--override name=type` flags, and diagnostics (`E001`–`E006`, `W001`–`W002`).
+See the [so-r2 Compiler Specification](../developer/specifications/surface/so-r2.md) for the complete R &rarr; StatOxide primitive lowering table, `--override name=type` and `--infer-obs-param <name>` flags, and diagnostics (`E001`–`E006`, `W001`–`W002`).
 
 ---
 
@@ -789,8 +799,9 @@ See the [so-r2 Compiler Specification](../developer/specifications/surface/so-r2
 
 ## Related Reading
 
-- [Project Overview, Capability Matrix & Benchmarks](../../README.md)
+- [Project Overview, Capability Matrix &amp; Benchmarks](../../README.md)
 - [Documentation Hub](../README.md)
+- [Public Verification Corpus (V1–V10)](../verification/README.md)
 - [Architecture Overview](../developer/architecture/overview.md)
 - [ADR-002: Native R Surface & `so-r2` Compiler](../developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md)
 - [ADR-003: Composable First-Order Inference (`so-infer`)](../developer/decisions/ADR-003-composable-inference.md)

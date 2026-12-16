@@ -377,7 +377,7 @@ fn cmd_absorb(args: &[String]) -> Result<(), SoR2Error> {
     }
     if let Some(krate) = target_crate {
         out_println(&format!(
-            "Next steps: register `pub mod {};`, then run `CARGO_BUILD_JOBS=4 cargo test -p {krate}` and `make check`.",
+            "Next steps: register `pub mod {};`, then run `CARGO_BUILD_JOBS=4 cargo test -p {krate}` and `just check`.",
             cfg.module_name
         ));
     }

@@ -1,6 +1,6 @@
 """Wave 3 panel & time-series speed benchmarks: StatOxide (`--release`) vs linearmodels / statsmodels / arch.
 
-Run after `make build` (`maturin develop --release`):
+Run after `just build` (`maturin develop --release`):
     cd py-statoxide && uv run --no-sync python benches/bench_wave3_panel_tsa.py
 
 Workloads:

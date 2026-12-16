@@ -1,6 +1,6 @@
 """Wave 5 speed benchmarks: StatOxide (`--release`) vs lifelines / scikit-learn / PyMC / ArviZ.
 
-Run after `make build` (`maturin develop --release`):
+Run after `just build` (`maturin develop --release`):
     cd py-statoxide && RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \\
         uv run --no-sync python benches/bench_wave5.py
 

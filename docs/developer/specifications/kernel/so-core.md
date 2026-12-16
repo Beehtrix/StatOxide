@@ -124,7 +124,7 @@ Because `so-core` provides foundational contracts rather than asymptotic statist
    - Plain-text `Display` alignment and Markdown pipe-escaping in `SummaryTable`.
    - Lossless `serde_json` roundtrips for `Table`, `OwnedColumn`, `Weights`, `Alternative`, `ConfInt`, `HypothesisTest`, `HacKernel`, `VcovKind`, `CoefficientRow`, `FitDiagnostics`, and `SummaryTable`.
 4. **Policy & Supply-Chain Gates:**
-   - Must pass `make check` (`rustfmt`, `clippy --lib -D warnings`, `cargo deny`, `python3 tools/check_policy.py`) and `make test-rust`.
+   - Must pass `just check` (`rustfmt`, `clippy --lib -D warnings`, `cargo deny`, `python3 tools/check_policy.py`) and `just test-rust`.
 
 ---
 

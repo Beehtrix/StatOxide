@@ -101,11 +101,11 @@ cargo test -p so-stats
 cargo test -p so-reg
 cargo check -p statoxide --no-default-features --features infer
 cargo check -p statoxide --no-default-features --features infer,stats,reg
-make check
-make test-rust
-make build-dev
-make test-py
-make oracle
+just check
+just test-rust
+just build-dev
+just test-py
+just oracle
 ```
 
 Run the new benchmark on a release build. In the companion repository run the package's `testthat` suite and `R CMD check` on the built source package. Include an explicit check for stub coverage and locked module registration. Report blocked checks and pending publication separately. No registry publication is part of this plan.

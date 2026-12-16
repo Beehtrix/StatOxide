@@ -1,5 +1,5 @@
 # Production supply-chain, dependency security & license policy for StatOxide (`MIT OR Apache-2.0`).
-# Enforced via `cargo deny check advisories bans sources licenses` in Makefile and CI.
+# Enforced via `cargo deny check advisories bans sources licenses` in justfile and CI.
 
 [graph]
 all-features = false
@@ -36,7 +36,7 @@ ignore = true
 # ---------------------------------------------------------------------------
 [advisories]
 yanked = "deny"
-# Keep exceptions strictly minimal and audited. Any new advisory fails `make deny`.
+# Keep exceptions strictly minimal and audited. Any new advisory fails `just deny`.
 ignore = [
     { id = "RUSTSEC-2026-0176", reason = "Pinned `pyo3 0.28.3` (constrained by `numpy 0.28.0`); `so-py` never calls `PyList`/`PyTuple` `Iterator::nth`/`nth_back`; upgrade once `rust-numpy` supports `pyo3 0.29+`." },
     { id = "RUSTSEC-2026-0177", reason = "Pinned `pyo3 0.28.3` (constrained by `numpy 0.28.0`); `so-py` never calls `PyCFunction::new_closure`; upgrade once `rust-numpy` supports `pyo3 0.29+`." },

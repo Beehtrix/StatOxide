@@ -9,7 +9,7 @@
 //! absolute magnitude sum $\sum |x_i|$ and element count per group. Whenever a group
 //! exhibits high cancellation risk (including any nonzero input summing to zero,
 //! near-cancellation where Neumaier's second-order error bound is no longer negligible,
-//! or intermediate overflow), that group is re-evaluated with [`ExactAccumulator`]: a
+//! or intermediate overflow), that group is re-evaluated with an internal `ExactAccumulator`: a
 //! 2176-bit fixed-point exact integer superaccumulator (34 `u64` words each for positive
 //! and negative sums, exact in units of $2^{-1074}$) followed by a single correctly rounded
 //! IEEE-754 round-to-nearest-even conversion. This eliminates all cross-bucket cancellation

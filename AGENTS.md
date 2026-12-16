@@ -153,21 +153,23 @@ When executing multi-crate or cross-cutting waves with subagents:
 
 ## 10. Verification Commands
 
-Run all gates sequentially (never concurrently) before completing a slice or opening a PR. Prefer the unified targets in [Makefile](Makefile) (which export `CARGO_BUILD_JOBS ?= 4`):
+Run all gates sequentially (never concurrently) before completing a slice or opening a PR. Prefer the unified recipes in [justfile](justfile) (which export `CARGO_BUILD_JOBS=4` and `RAYON_NUM_THREADS=4`):
 
 ```bash
 # 1. Full static verification (fmt, clippy + ruff lint, cargo-deny, policy, cargo check)
-make check
+just check
 
 # 2. Individual gates
-make policy        # python3 tools/check_policy.py (tier DAG, forbidden deps, OSS hygiene)
-make fmt           # cargo fmt --all -- --check
-make lint          # cargo clippy --workspace --lib --no-deps -- -D warnings + ruff check
-make deny          # cargo deny check advisories bans sources licenses
+just policy        # python3 tools/check_policy.py (tier DAG, forbidden deps, OSS hygiene)
+just fmt           # cargo fmt --all -- --check
+just lint          # cargo clippy --workspace --lib --no-deps -- -D warnings + ruff check
+just deny          # cargo deny check advisories bans sources licenses
+just doc-check     # RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude so-py --no-deps
+just docs-site     # python3 tools/build_docs_site.py --verify (target/docs-site/)
 
 # 3. Rust & Python test suites (note: Rust tests exclude the PyO3 cdylib `so-py`)
-make test-rust     # CARGO_BUILD_JOBS=4 cargo test --workspace --exclude so-py
-make build-dev     # build `so-py` extension module via maturin
-make test-py       # pytest suite (non-oracle unit/integration tests)
-make oracle        # external oracle parity test suite (`pytest -m oracle`)
+just test-rust     # CARGO_BUILD_JOBS=4 cargo test --workspace --exclude so-py
+just build-dev     # build `so-py` extension module via maturin
+just test-py       # pytest suite (non-oracle unit/integration tests)
+just oracle        # external oracle parity test suite (`pytest -m oracle`)
 ```

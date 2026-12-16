@@ -1,7 +1,7 @@
 """Wave 4 ML learners & causal inference speed benchmarks: StatOxide (`--release`) vs
 scikit-learn / LightGBM / DoubleML / EconML.
 
-Run after `make build` (`maturin develop --release`) under an apples-to-apples 4-thread budget:
+Run after `just build` (`maturin develop --release`) under an apples-to-apples 4-thread budget:
     cd py-statoxide && \\
       RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \\
       uv run --no-sync python benches/bench_wave4.py

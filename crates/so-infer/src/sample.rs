@@ -639,7 +639,7 @@ impl Rows {
         })
     }
 
-    /// Compose an explicit local index list (such as [`so_formula::DesignMatrix::kept_rows`])
+    /// Compose an explicit local index list (such as `so_formula::DesignMatrix::kept_rows`)
     /// onto this selection, preserving exact row lineage and rejecting out-of-bounds or
     /// duplicate local indices.
     ///

@@ -1,6 +1,6 @@
 """Wave 1 kernel speed benchmarks: StatOxide (`--release`) vs SciPy / pyhdfe / statsmodels / sklearn.
 
-Run after `make build` (`maturin develop --release`):
+Run after `just build` (`maturin develop --release`):
     cd py-statoxide && uv run --no-sync python benches/bench_wave1_kernel.py
 
 Workloads:

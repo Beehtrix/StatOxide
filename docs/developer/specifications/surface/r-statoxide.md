@@ -1,25 +1,25 @@
 # Surface Specification: `r-statoxide` (Native R Package)
 
 > [!NOTE]
-> **Implemented &amp; Verified (`14/14` Domains — Launching via R-universe &amp; GitHub Releases):** The companion R package repository [`https://github.com/EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) implements all **14/14** StatOxide domains over `savvy` + `{nanoarrow}`, passing **545/545** `testthat` tests and `R CMD check` (`0` errors / `0` warnings / `0` notes). It is launching via `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static archives; `https://community.r-multiverse.org` staging and optional CRAN submission remain planned next steps.
+> **Shipped `0.4.0` (`14/14` Domains on R-universe) + Verified `15/15` Domains in Dev Tree (`1,218` `testthat` Tests):** The companion R package repository [`https://github.com/EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) ships `0.4.0` (`14/14` domains) via `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static archives, and extends to **15/15** locked domains (adding `so$infer`) in the development tree, passing **1,218** `testthat` assertions and `R CMD check` (`0` errors / `0` warnings / `0` notes). `https://community.r-multiverse.org` staging and optional CRAN submission remain planned next steps.
 
 - **Tier:** `surface` (External Companion R Package Repository)
-- **Status:** Implemented &amp; Verified (`14/14` domains; launching via R-universe &amp; GitHub Releases; `R-multiverse` planned)
+- **Status:** Shipped `0.4.0` (`14/14` domains on R-universe) + Verified `15/15` domains (`so$infer`) in dev tree; `R-multiverse` planned
 - **Repository:** `https://github.com/EthanNOV56/r-statoxide` (R package name: `statoxide`)
-- **Distribution:** `https://ethannov56.r-universe.dev` &amp; GitHub Releases Prebuilt Static Archives *(launching)* &bull; `https://community.r-multiverse.org` *(planned)*
+- **Distribution:** `https://ethannov56.r-universe.dev` &amp; GitHub Releases Prebuilt Static Archives *(active for `0.4.0`)* &bull; `https://community.r-multiverse.org` *(planned)*
 - **Related Design:** [ADR-002](../../decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Architecture Overview](../../architecture/overview.md) &bull; [Verification & Oracles](../../architecture/verification-and-oracles.md)
 
 ---
 
 ## 1. Scope, Topology & Non-Goals
 
-`r-statoxide` delivers an ultra-thin, zero-copy native R surface over StatOxide's 16 pure-Rust `kernel` and `domain` crates using `savvy` and `{nanoarrow}`.
+`r-statoxide` delivers an ultra-thin, zero-copy native R surface over StatOxide's pure-Rust `kernel` and `domain` crates (**16** crates shipped in `0.4.0`; **17** including `so-infer` in the `0.5.0`-candidate dev tree) using `savvy` and `{nanoarrow}`.
 
 ### In Scope
 1. **Zero-Copy R Memory & Arrow Ingestion:** Direct borrowing of R `numeric` vectors, natively column-major R `matrix` objects (`faer::MatRef`), `data.frame`/`tibble`/`data.table` columns, and `{nanoarrow}` Arrow C Data Interface tables/streams into `so_core::TableView` and `so_linalg::MatRef`.
 2. **Strict Missing-Sentinel Hygiene:** Explicit detection and translation of R's `NA_real_`, `NA_integer_`, `NA_logical_`, `NA_character_`, `NaN`, and `±Inf` into `so_core::MissingPolicy`.
 3. **Single Formula Truth:** Routing R `formula` objects directly into `so-formula` (Wilkinson–Rogers, splines, contrasts, `fixest`-style HDFE/IV, `lme4` random effects, and stateful `FormulaEncoding`), paired with direct matrix escape hatches (`*_fit(X, y)`).
-4. **Dual-Layer R API:** Idiomatic top-level `so_*()` functions returning typed S3 objects (`summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `{broom}` `tidy`/`glance`) alongside the complete 14-module `so$<module>$<fn>()` namespace mirroring `so-py` and `statoxide`.
+4. **Dual-Layer R API:** Idiomatic top-level `so_*()` functions returning typed S3 objects (`summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `{broom}` `tidy`/`glance`) alongside the locked **15-module** `so$<module>$<fn>()` namespace (`14` shipped in `0.4.0` + `so$infer` in dev tree) mirroring `so-py` and `statoxide`.
 5. **Polars-Style Prebuilt Distribution:** Cross-compiled static Rust archives verified by SHA-256 (`tools/lib-sums.tsv`), distributed through R-universe and R-multiverse with automatic local Cargo fallback.
 
 ### Explicit Non-Goals
@@ -61,11 +61,11 @@ r-statoxide/
 │           ├── arrow_bridge.rs     # Sole audited unsafe file: nanoarrow C Data Interface import
 │           ├── convert.rs          # Zero-copy RealSexp/Matrix/data.frame -> TableView/MatRef/SummaryTable
 │           ├── handles.rs          # ExternalPtr wrappers for fitted models & FormulaEncoding
-│           └── modules/            # 14 thin submodule adapters (special..bayes)
+│           └── modules/            # 15 thin submodule adapters (special..bayes + infer)
 ├── R/
 │   ├── 000-wrappers.R              # Generated by savvy-cli (never hand-edited)
 │   ├── zzz.R                       # .onLoad(): lazy broom S3 registration & thread option wiring
-│   ├── namespace.R                 # Locked `so` environment wiring all 14 submodules
+│   ├── namespace.R                 # Locked `so` environment wiring all 15 submodules
 │   ├── formula.R                   # R formula -> canonical UTF-8 string helper
 │   ├── arrow.R                     # nanoarrow stream/array ingestion helper
 │   ├── s3-fit.R                    # Base `so_fit` S3 methods (print/summary/coef/vcov/confint/predict/...)
@@ -178,9 +178,9 @@ Every high-level estimator returns an S3 object wrapping its `ExternalPtr` handl
 | `broom::tidy` | `tidy.so_fit(x, conf.int = FALSE, conf.level = 0.95, ...)` | Lazily registered in `.onLoad()`; returns `data.frame`/`tibble` with columns `term`, `estimate`, `std.error`, `statistic`, `p.value` (+ `conf.low`, `conf.high`) |
 | `broom::glance` | `glance.so_fit(x, ...)` | Lazily registered in `.onLoad()`; returns 1-row `data.frame`/`tibble` from `so_core::FitDiagnostics` (`nobs`, `df`, `df.residual`, `r.squared`, `adj.r.squared`, `logLik`, `AIC`, `BIC`, `converged`) |
 
-### 4.3 Layer 2: Complete 14-Module Namespace (`so$<module>$<fn>()`)
+### 4.3 Layer 2: Complete 15-Module Namespace (`so$<module>$<fn>()`)
 
-Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment `so` whose 14 child environments match the exact 14 submodules of `so-py` (`crates/so-py/src/lib.rs`):
+Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment `so` whose **15** child environments (**14** shipped in `0.4.0` + `so$infer` in dev tree) mirror the **15** native submodules of `so-py` (`crates/so-py/src/lib.rs`):
 
 | Namespace Path | Backing Rust Crate | Representative Functions | Representative Top-Level Aliases |
 | :--- | :--- | :--- | :--- |
@@ -189,6 +189,7 @@ Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment
 | `so$linalg` | `so-linalg` | `col_piv_qr_ls`, `svd`, `cholesky_solve`, `sym_eig`, `solve_discrete_lyapunov`, `hdfe_demean` | — *(namespace-primary)* |
 | `so$formula` | `so-formula` | `materialize_formula`, `fit_formula`, `bspline_basis`, `natural_spline_basis`, `contrast_matrix` | — *(namespace-primary)* |
 | `so$optim` | `so-optim` | `brent_root`, `brent_min`, `minimize_bfgs`, `minimize_lbfgs_b`, `solve_elastic_net_cd`, `solve_lp`, `solve_qp` | `so_optim()` |
+| `so$infer` *(dev / `0.5.0`)* | `so-infer` | `sample`, `ols`, `mean`, `fit_ols`, `fit_logit`, `predict_table`, `mean_generated`, `ols_columns`, `infer`, `explain` | `so_infer_sample()`, `so_infer_infer()`, `Ops` |
 | `so$stats` | `so-stats` | `t_test`, `mann_whitney_u`, `anova_oneway`, `cuped`, `msprt`, `p_adjust`, `kde_fft`, `conformal_split` | `so_t_test()`, `so_cuped()` |
 | `so$reg` | `so-reg` | `ols`, `wls`, `glm`, `gee`, `quantreg`, `rlm`, `mixedlm`, `gam`, `elastic_net`, `debiased_lasso` | `so_ols()`, `so_glm()`, `so_quantreg()`, `so_mixedlm()` |
 | `so$panel` | `so-panel` | `feols`, `iv_2sls`, `iv_gmm`, `panel_re`, `did_cs`, `did_sa`, `sdid`, `rdd_sharp`, `event_study` | `so_feols()`, `so_iv()`, `so_did()`, `so_rdd()` |
@@ -234,9 +235,9 @@ version	target	filename	sha256	url
 3. **Prebuilt Binary Auto-Download (`NOT_CRAN=true` or non-empty `MY_UNIVERSE`):** Detect host `(os, arch)` → locate exact row in `tools/lib-sums.tsv` → download via `curl` / R `download.file` → compute SHA-256 and assert exact equality (aborting immediately on mismatch!) → unpack `libstatoxide_r.a` into `src/rust/target/release/` → generate `src/Makevars` / `src/Makevars.win`.
 4. **Local Cargo Fallback:** If neither `NOT_CRAN=true` nor `MY_UNIVERSE` is set—or if the host architecture has no prebuilt entry—invoke local `cargo` (verifying `rustc >= 1.97`), otherwise fail cleanly with an actionable message pointing users to `install.packages("statoxide", repos = "https://ethannov56.r-universe.dev")`.
 
-### 5.3 R-universe (Launching) &amp; R-multiverse (Planned) Distribution
+### 5.3 R-universe (Active for `0.4.0`) &amp; R-multiverse (Planned) Distribution
 
-- **R-universe (`https://ethannov56.r-universe.dev`, launching):** Managed via a `packages.json` entry referencing `https://github.com/EthanNOV56/r-statoxide`:
+- **R-universe (`https://ethannov56.r-universe.dev`, active for `0.4.0`):** Managed via a `packages.json` entry referencing `https://github.com/EthanNOV56/r-statoxide`:
   ```json
   [
     {
@@ -251,9 +252,9 @@ version	target	filename	sha256	url
 
 ---
 
-## 6. Verification & Live R Oracle Gates (`545/545` `testthat`, `R CMD check` `0/0/0`)
+## 6. Verification &amp; Live R Oracle Gates (`1,218` `testthat`, `R CMD check` `0/0/0`)
 
-`EthanNOV56/r-statoxide` implements all **14/14** domains and passes **545/545** `testthat` tests plus clean `R CMD check` (`0` errors, `0` warnings, `0` notes) across five verification gates:
+`EthanNOV56/r-statoxide` ships **14/14** domains in `0.4.0` (`545` baseline tests) and extends to **15/15** locked domains (including `so$infer`) in the dev tree, passing **1,218** `testthat` assertions plus clean `R CMD check` (`0` errors, `0` warnings, `0` notes) across five verification gates:
 
 | Gate | Command / Mechanism | Acceptance Criteria |
 | :--- | :--- | :--- |

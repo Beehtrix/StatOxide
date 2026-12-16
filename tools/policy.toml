@@ -1,5 +1,5 @@
 # Workspace policy guard configuration for `tools/check_policy.py`.
-# Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via Makefile and CI.
+# Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via justfile and CI.
 # This file covers workspace-specific invariants that standard tools do not enforce out of the box.
 
 [architecture]

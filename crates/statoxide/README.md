@@ -4,9 +4,9 @@
 [![docs.rs](https://docs.rs/statoxide/badge.svg)](https://docs.rs/statoxide)
 [![License](https://img.shields.io/crates/l/statoxide.svg)](https://github.com/EthanNOV56/StatOxide#license)
 
-**StatOxide** is a first-principles pure-Rust statistical computing ecosystem covering foundational numerical kernels, classical & modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and full-featured Bayesian probabilistic programming.
+**StatOxide** is a first-principles pure-Rust statistical computing ecosystem covering foundational numerical kernels, composable multi-paradigm inference, classical and modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and Bayesian probabilistic programming.
 
-`statoxide` is the pure-Rust umbrella crate re-exporting all 16 `kernel` and `domain` workspace crates behind granular Cargo feature flags together with a curated `statoxide::prelude`.
+`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**807** symbols in the `0.5.0`-candidate workspace; 16 crates / 753 symbols in shipped `0.4.0`).
 
 ## Quickstart
 
@@ -17,14 +17,14 @@ Add `statoxide` to your `Cargo.toml`:
 statoxide = "0.4.0"
 ```
 
-Or select only the domains you need:
+Or compile only the crates you need (`so-core` is always enabled):
 
 ```toml
 [dependencies]
 statoxide = { version = "0.4.0", default-features = false, features = ["reg", "stats"] }
 ```
 
-### Formula OLS & Descriptive Inference
+### 1. Formula OLS on Zero-Copy `TableView`
 
 ```rust
 use statoxide::prelude::*;
@@ -36,7 +36,54 @@ fn main() -> SoResult<()> {
     ])?;
 
     let fit = OlsModel::fit_formula("y ~ x", &table.as_view(), MissingPolicy::Raise)?;
-    println!("{}", fit.summary());
+    println!("{}", fit.summary().to_markdown());
+    Ok(())
+}
+```
+
+### 2. Composable Multi-Stage Inference, HAC, Paired Bootstrap &amp; `EvidenceReport` (`infer`, `0.5.0`-Candidate)
+
+```rust
+use statoxide::prelude::*;
+
+fn main() -> SoResult<()> {
+    let n = 24usize;
+    let ids: Vec<i64> = (1..=n as i64).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i / 4) as i64).collect();
+    let times: Vec<i64> = (0..n as i64).collect();
+
+    let x_vec: Vec<f64> = (0..n).map(|i| ((i % 7) as f64 - 3.0) * 0.5).collect();
+    let t_vec: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+    let y_vec: Vec<f64> = (0..n)
+        .map(|i| 1.2 + 0.8 * t_vec[i] + 0.5 * x_vec[i] + 0.1 * ((i % 5) as f64 - 2.0))
+        .collect();
+
+    let sample = Sample::new(&ids, Some(&clusters))?.with_time_axis(&times)?;
+    let rows = sample.rows();
+
+    // Stage 1: fit OLS once and evaluate observed & counterfactual predictions
+    let x_mat = Mat::from_fn(n, 3, |i, j| match j { 0 => 1.0, 1 => t_vec[i], _ => x_vec[i] });
+    let x_t1 = Mat::from_fn(n, 3, |i, j| match j { 0 => 1.0, 1 => 1.0, _ => x_vec[i] });
+    let x_t0 = Mat::from_fn(n, 3, |i, j| match j { 0 => 1.0, 1 => 0.0, _ => x_vec[i] });
+
+    let stage = OlsModel::fit_stage(&rows, x_mat.as_ref(), &y_vec, "ols_s1")?;
+    let mu1 = mean_generated(&stage.predict(&rows, x_t1.as_ref())?)?;
+    let mu0 = mean_generated(&stage.predict(&rows, x_t0.as_ref())?)?;
+    let diff = mu1.try_sub(&mu0)?;
+
+    // Switch variance designs without refitting (HC0, CR0, Bartlett HAC) + audit report
+    let _hc0 = diff.infer(&InferenceRequest::new(InferenceVcov::Hc0))?;
+    let _cr0 = diff.infer(&InferenceRequest::new(InferenceVcov::Cr0))?;
+    let hac_req = InferenceRequest::new(InferenceVcov::Hac(HacSpec::newey_west(2)));
+    let report = diff.evidence(&hac_req)?;
+    assert_eq!(report.schema_version, EVIDENCE_SCHEMA_VERSION);
+
+    // Paired O(m)-scratch cross-domain bootstrap sharing one nominal ResamplingPlan
+    let plan = ResamplingPlan::new(&rows, ResamplingScheme::IidUnits, 400, 42)?;
+    let b_slope = OlsModel::bootstrap_with_plan(x_mat.as_ref(), &y_vec, &plan)?.component(1)?;
+    let b_mean = bootstrap_mean_with_plan(&plan, &y_vec)?;
+    let b_ratio = b_slope.try_div(&b_mean)?;
+    let _ci = b_ratio.ci(BootstrapCiMethod::Bca, 0.95)?;
     Ok(())
 }
 ```
@@ -45,31 +92,35 @@ fn main() -> SoResult<()> {
 
 | Feature | Default | Crate / Scope | Capabilities |
 | :--- | :---: | :--- | :--- |
-| `full` | Yes | `kernel` + `domain` | Enables all 16 kernel and domain crates |
-| `kernel` | via `full` | 7 kernel crates | `so-core` (always on), `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula` |
+| `full` | Yes | `kernel` + `domain` | Enables all 17 kernel and domain crates |
+| `kernel` | via `full` | 8 kernel crates | `so-core` (always on), `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` |
 | `domain` | via `full` | 9 domain crates | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` |
 | `special` | via `kernel` | [`so-special`](https://docs.rs/so-special) | Pure-Rust special functions, tail-accurate inverses, quadrature, FFT |
 | `linalg` | via `kernel` | [`so-linalg`](https://docs.rs/so-linalg) | Dense/sparse/banded linear algebra (`faer`), Lyapunov/Sylvester, HDFE demeaning |
-| `autodiff` | via `kernel` | [`so-autodiff`](https://docs.rs/so-autodiff) | Forward dual/hyper-dual numbers & compiled static reverse-mode autodiff graph |
+| `autodiff` | via `kernel` | [`so-autodiff`](https://docs.rs/so-autodiff) | Forward `Dual`/`HyperDual`, static compiled reverse `CompiledGraph`, Cholesky pullback, exact HVP |
 | `optim` | via `kernel` | [`so-optim`](https://docs.rs/so-optim) | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, FISTA, IPM LP/QP |
-| `dist` | via `kernel` | [`so-dist`](https://docs.rs/so-dist) | Continuous, discrete, multivariate distributions, bijectors, AD log-densities |
-| `formula` | via `kernel` | [`so-formula`](https://docs.rs/so-formula) | Wilkinson-Rogers formula parser, contrasts, B-spline/natural spline bases |
-| `stats` | via `domain` | [`so-stats`](https://docs.rs/so-stats) | Descriptive stats, hypothesis tests, multiple testing, FFT KDE, resampling, conformal |
-| `reg` | via `domain` | [`so-reg`](https://docs.rs/so-reg) | OLS/WLS/GLS, HC0-HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
-| `panel` | via `domain` | [`so-panel`](https://docs.rs/so-panel) | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
-| `tsa` | via `domain` | [`so-tsa`](https://docs.rs/so-tsa) | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC |
+| `dist` | via `kernel` | [`so-dist`](https://docs.rs/so-dist) | 55 continuous, discrete, and multivariate distributions, bijectors, AD log-densities |
+| `formula` | via `kernel` | [`so-formula`](https://docs.rs/so-formula) | Wilkinson-Rogers, `fixest` HDFE/IV &amp; `lme4` formula compiler, contrasts, spline bases |
+| `infer` | via `kernel` | `so-infer` *(0.5.0-candidate)* | Composable multi-stage pullbacks, HC0/CR0/HAC/Driscoll–Kraay, paired `ResamplingPlan` BCa, `PosteriorEstimate`, `EvidenceReport` |
+| `stats` | via `domain` | [`so-stats`](https://docs.rs/so-stats) | Descriptive stats, hypothesis tests, multiple testing, FFT KDE, resampling, A/B, conformal |
+| `reg` | via `domain` | [`so-reg`](https://docs.rs/so-reg) | OLS/WLS/GLS, Rolling/Recursive LS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
+| `panel` | via `domain` | [`so-panel`](https://docs.rs/so-panel) | HDFE FE (`PreparedFeOls`)/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
+| `tsa` | via `domain` | [`so-tsa`](https://docs.rs/so-tsa) | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC, block bootstrap |
 | `learners` | via `domain` | [`so-learners`](https://docs.rs/so-learners) | Pure-Rust CART, Honest RF, GRF (Causal/Quantile/IV), 256-bin Histogram GBDT |
 | `causal` | via `domain` | [`so-causal`](https://docs.rs/so-causal) | SCM/ADMG Shpitser-Pearl ID, DoWhy refuters, IPW/AIPW/TMLE, DoubleML, CATE, PolicyTree |
-| `survival` | via `domain` | [`so-survival`](https://docs.rs/so-survival) | Kaplan-Meier, Nelson-Aalen, Cox PH & time-varying, AFT, Royston-Parmar, Fine-Gray |
+| `survival` | via `domain` | [`so-survival`](https://docs.rs/so-survival) | Kaplan-Meier, Nelson-Aalen, Cox PH &amp; time-varying, AFT, Royston-Parmar, Fine-Gray |
 | `multivar` | via `domain` | [`so-multivar`](https://docs.rs/so-multivar) | PCA/PPCA/SparsePCA, EFA, CCA, lavaan-style SEM, MANOVA, GMM, glasso, copulas, EVT |
-| `bayes` | via `domain` | [`so-bayes`](https://docs.rs/so-bayes) | PPL, NUTS/HMC/Slice/MH, ADVI, Pathfinder, Laplace, SMC, ArviZ diagnostics & PSIS-LOO |
+| `bayes` | via `domain` | [`so-bayes`](https://docs.rs/so-bayes) | PPL, NUTS/HMC/Slice/MH, ADVI, Pathfinder, Laplace, SMC, ArviZ diagnostics &amp; PSIS-LOO |
 
-## Documentation & Links
+## Documentation &amp; Links
 
+- **Documentation Site:** <https://statoxide.ethannov56.dev>
 - **API Documentation:** <https://docs.rs/statoxide>
-- **Repository & User Guides:** <https://github.com/EthanNOV56/StatOxide>
+- **Verification Corpus (V1–V10):** <https://github.com/EthanNOV56/StatOxide/tree/main/docs/verification>
+- **Repository &amp; User Guides:** <https://github.com/EthanNOV56/StatOxide>
 - **Changelog:** <https://github.com/EthanNOV56/StatOxide/blob/main/CHANGELOG.md>
 - **Python Bindings (`pip install statoxide`):** <https://pypi.org/project/statoxide/>
+- **Companion Native R Package (`r-statoxide`):** <https://github.com/EthanNOV56/r-statoxide>
 
 ## License
 

@@ -40,7 +40,7 @@ flowchart TD
         optim["so-optim: L-BFGS-B, TR, IRLS, CD, IPM LP/QP"]
         dist["so-dist: Distributions & Bijector Supports"]
         formula["so-formula: R/Wilkinson Formula & Design Matrix"]
-        infer["so-infer: Composable First-Order Inference (Dev)"]
+        infer["so-infer: Composable 3-Paradigm Inference"]
 
         core --> special
         core --> linalg
@@ -84,6 +84,7 @@ flowchart TD
         optim --> tsa
         dist --> tsa
         stats --> tsa
+        infer --> tsa
 
         formula --> survival
         optim --> survival
@@ -106,6 +107,7 @@ flowchart TD
         dist --> bayes
         optim --> bayes
         stats --> bayes
+        infer --> bayes
     end
 
     subgraph S["Tier 3: Surfaces (surface — independent siblings + companion R repo)"]
@@ -158,14 +160,14 @@ flowchart TD
 
 | Tier | Crate / Repo | Primary Responsibilities | Wave / Status |
 | :--- | :--- | :--- | :---: |
-| `kernel` | `so-core` | `SoError`/`SoResult`, zero-copy `ColumnView`/`TableView` & `Weights`, `MissingPolicy`, deterministic stream-splittable `SoRng`, unified inference/covariance/summary contracts | W1 |
+| `kernel` | `so-core` | `SoError`/`SoResult`, zero-copy `ColumnView`/`TableView` &amp; `Weights`, `MissingPolicy`, pure-Rust zero-`rand` RFC-8439 ChaCha8 `SoRng`, unified inference/covariance/summary contracts | W1 / P4A |
 | `kernel` | `so-special` | Audited pure-Rust `libm`-backed special functions (gamma/beta/polygamma/erf/Bessel/Lambert $W$/Wright $\omega$/zeta/non-central tail CDFs & inverses, Gauss–Kronrod quadrature, Bluestein FFT); zero `statrs` | W1 |
 | `kernel` | `so-linalg` | Single authoritative `faer` dense & sparse linalg backend (pivoted QR, SVD, Cholesky, LU, symmetric eigen, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, CG-accelerated weighted HDFE) | W1 |
 | `kernel` | `so-autodiff` | Pure-Rust forward-mode `Dual`/`HyperDual` and static compiled reverse-mode `CompiledGraph` with fused likelihood nodes, Cholesky pullback, exact Forward-over-Reverse HVP, zero-alloc `EvalWorkspace`, and `ComputeBackend` trait | W1 |
 | `kernel` | `so-optim` | Brent/Golden 1D solvers, Strong Wolfe/Armijo line search, Nelder–Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Steihaug–Toint Trust-Region Newton-CG, QR Levenberg–Marquardt, QR-IRLS, Strong-Rules ElasticNet CD, FISTA, Mehrotra Interior-Point LP/Quantile LP/QP | W1 |
 | `kernel` | `so-dist` | 55 probability distributions (33 continuous, 14 discrete, 8 multivariate/matrix-variate) with tail-preserving log-PDF/PMF, CDF/SF/PPF/ISF, moments, entropy, exact samplers, 9 unconstrained `Bijector` transforms, and `so-autodiff` log-density lowering | W1 |
 | `kernel` | `so-formula` | R/Wilkinson formula AST, categorical contrasts (`Treatment`/`Sum`/`Helmert`/`Poly`), clamped B-splines & QR-projected natural cubic splines, HDFE blocks (`\| fe1 + fe2`), IV blocks (`\| (endo ~ inst)`), `lme4` mixed-effects random terms, and zero-leakage stateful `FormulaEncoding` | W1 |
-| `kernel` | `so-infer` | Composable first-order joint inference protocol (`Sample`, `Rows`, `Support`, `Estimate`, HC0/one-way CR0 reductions, denominator guards, `explain`, and Phase 2 multi-stage `UpstreamPullback`/`GeneratedColumn`/`StageIdentity` Rust-first extension) | ADR-003 (**Dev / Unreleased**) |
+| `kernel` | `so-infer` | Composable 3-paradigm inference kernel (`Sample`, `Rows`, `Rows::validate_regular_time_axis`, `Estimate`, `UpstreamPullback`/`GeneratedColumn`, `HC0`/`CR0`/`HAC`/`DriscollKraay`, $O(m)$-scratch paired `ResamplingPlan`/`BootstrapEstimate`, nominal `PosteriorDrawPlan`/`PosteriorEstimate`, single-source MCMC diagnostics, `EvidenceReport` `schema_version = 1`) | ADR-003 (**`0.5.0`-Candidate**) |
 | `domain` | `so-stats` | Descriptive & robust stats (`R1`–`R9`, $S_n$/$Q_n$, Huber), Box–Cox/Yeo–Johnson, entropy, correlation (Pearson/Spearman/Kendall/Somers' $D$/Chatterjee $\xi$/dCor/HSIC), parametric/normality/GoF/ANOVA & Tukey/Games–Howell/Dunnett, nonparametric/contingency/proportion/TOST tests, Cohen/Fleiss $\kappa$, meta-analysis, multiple testing (9 methods + Romano–Wolf), FFT-KDE, deterministic resampling, A/B experimentation (CUPED/Lin CUPAC/ratio/mSPRT/Lan–DeMets), Conformal Prediction | W2 |
 | `domain` | `so-reg` | OLS/WLS/GLS/GLSAR/RLS/Rolling/Recursive LS, GLM (9 families, AME/MEM), GEE (QIC) & Beta Regression, Discrete/Count/Tobit/Heckman, Robust M/MM, QuantReg (interior-point LP), `lme4`-profiled MixedLM & AGQ GLMM, Ridge/ElasticNet/Debiased Lasso, LOWESS/KernelReg/Reinsch Splines/P-Spline GAM, unified HC0–HC4/HAC/Driscoll–Kraay/CGM multi-way Cluster/CR2/Wild Cluster Bootstrap SEs | W2 |
 | `domain` | `so-panel` | Multi-way weighted HDFE Panel OLS/WLS (`fixest`-style formulas & nested-FE cluster DOF), Panel RE/FD/Between/Pooled, Hausman & Pesaran CD, Dynamic Panel GMM (Arellano–Bond/Blundell–Bond + Windmeijer SEs), IV (2SLS/LIML/Fuller/GMM/CUE/JIVE/UJIVE + CD/KP/AR/GMM $C$-statistics), Fama–MacBeth, SUR/3SLS, Staggered DiD (Callaway–Sant'Anna, Sun–Abraham, Borusyak–Jaravel–Spiess + HonestDiD), Synthetic Control/SDID/ASCM, Sharp/Fuzzy CCT RDD & CJM density test, Event Study | W3 |
@@ -175,10 +177,10 @@ flowchart TD
 | `domain` | `so-survival` | Kaplan–Meier (Greenwood/log-log CI, Brookmeyer–Crowley median, RMST), Nelson–Aalen, Fleming–Harrington, weighted/stratified Log-Rank & Trend test, Cox PH (Breslow/Efron/Exact ties, strata, time-varying Andersen–Gill, penalized Cox, Lin–Wei SEs, Schoenfeld/martingale residuals, `cox_zph_test`), Parametric AFT (6 families) & Royston–Parmar splines, Aalen–Johansen CIF & Fine–Gray competing risks, Fenwick Harrell/Uno $C$-index, IPCW Brier/IBS & time-dependent AUC | W5 |
 | `domain` | `so-multivar` | PCA/RandomizedPCA/PPCA/SparsePCA, FastICA, NIPALS PLS, EFA (ML/PAF/MinRes + rotations), regularized CCA, `lavaan`-syntax Structural Equation Modeling (RAM analytic gradients, Satorra–Bentler robust SEs, MIs), Hotelling $T^2$/MANOVA/Box's $M$/Mardia/HZ, LDA/QDA, parallel GMM-EM, Ledoit–Wolf/OAS/Graphical Lasso, Elliptical/Archimedean/Vine Copulas, Extreme Value Theory (GEV/GPD/return levels/MRL/Hill/Pickands) | W5 |
 | `domain` | `so-bayes` | Pure-Rust first-class PPL DSL (`ModelBuilder` &rarr; 3-tape `CompiledBayesModel`), Bijectors, Rayon-parallel dynamic multinomial NUTS/HMC/Slice/MH/SMC, Mean-Field & Full-Rank ADVI, multi-path Pathfinder, exact-HVP Laplace, rank-normalized $\hat{R}$, Bulk/Tail ESS, MCSE, HDI/ETI, BFMI, PSIS-LOO, WAIC, Stacking, Bayes Factors & Posterior Predictive Checks (PPC) | W5 |
-| `surface` | `statoxide` | Pure-Rust first-class umbrella crate re-exporting all 16 shipped `0.4.0` kernel/domain crates &amp; **753** curated `prelude` symbols (`0.4.0` on crates.io), plus unreleased `infer` (`so-infer`) feature in development | W1–W5 (**Shipped `0.4.0`**) + ADR-003 (Dev) |
-| `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) exposing **535** shipped `0.4.0` symbols across **14** submodules + `statoxide.bayes_dsl.Model` (`so.bayes_dsl`), plus unreleased `statoxide.infer` (15th submodule) in dev state | W1–W5 (**Shipped `0.4.0`**) + ADR-003 (Dev) |
-| `surface` | `so-r2` | Independent pure-Rust R-to-Rust contributor compiler (`crates/so-r2/`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps): sandboxed `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual` incl. recurrent loops) lowering, panic-free Rust codegen &amp; R-oracle parity tests | ADR-002 (**Implemented &amp; Verified `0.4.0`**, ready for crates.io) |
-| `surface` *(external)* | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`): zero-copy column-major R matrix borrowing (`faer::MatRef`), explicit R `NA` sentinel validation, `so-formula` single truth, S3/`{broom}` generics, and complete **14/14**-domain `so$` namespace | ADR-002 (**Implemented &amp; Verified `14/14`**; launching via R-universe &amp; GitHub Releases) |
+| `surface` | `statoxide` | Pure-Rust umbrella crate re-exporting all 17 kernel/domain crates &amp; **807** curated `prelude` symbols (`0.5.0`-candidate; 16 crates / 753 symbols shipped in `0.4.0`) | W1–W5 (**Shipped `0.4.0`**) + P1–P5 (`0.5.0`-candidate) |
+| `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) exposing **552** unique symbols across **15** submodules + `statoxide.bayes_dsl.Model` (`0.5.0`-candidate; 535 across 14 shipped in `0.4.0`) | W1–W5 (**Shipped `0.4.0`**) + P1–P4C (`0.5.0`-candidate) |
+| `surface` | `so-r2` | Independent pure-Rust R-to-Rust compiler (`crates/so-r2/`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps): sandboxed `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual`) lowering, opt-in `--infer-adapter` bridge, panic-free Rust codegen &amp; R-oracle parity tests (**26/26** tests) | ADR-002 / P5A (**Verified `0.5.0`-candidate**) |
+| `surface` *(external)* | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`): zero-copy column-major R matrix borrowing (`faer::MatRef`), explicit R `NA` sentinel validation, `so-formula` single truth, S3/`{broom}` generics, and locked **15/15**-domain `so$` namespace (**1,218** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 / ADR-003 (**Shipped `0.4.0` on R-universe**; `so$infer` in dev) |
 
 Dependency boundaries and forbidden crates are checked automatically by [tools/check_policy.py](../../../tools/check_policy.py) against [tools/policy.toml](../../../tools/policy.toml), while license and advisory rules are gated by [deny.toml](../../../deny.toml).
 
@@ -258,12 +260,12 @@ Where linear tabular specs are unnatural, StatOxide provides first-class domain 
 - **Probabilistic Programming DSL (`so-bayes`)**: Declarative random-variable graph compiled onto `so-autodiff` with automatic support bijectors, prior/posterior predictive sampling, and ArviZ-grade trace diagnostics.
 
 ### Surface Synchronization Contract
-StatOxide enforces strict multi-surface parity across Rust, Python, and R:
+StatOxide enforces strict multi-surface parity across Rust, Python, and R (**137** external Cargo dependencies total, **0** `rand` ecosystem crates):
 1. Every kernel and domain crate ships with a first-class Rust API, rustdoc, unit tests, and offline integration/oracle tests.
-2. `statoxide` exposes all 16 kernel and domain crates cleanly behind granular Cargo feature flags alongside **753** curated `prelude` symbols (**shipped `0.4.0`**).
-3. `so-py` exposes **535** unique Python symbols across **14** submodules plus `statoxide.bayes_dsl.Model` (`so.bayes_dsl`) over zero-copy NumPy/Arrow inputs, verified by AST-checked `.pyi` stubs (`py.typed`), **597 live oracle tests (`0` xfail)**, and **5** `--release` benchmark scripts (**shipped `0.4.0`**).
-4. `so-r2` (`crates/so-r2/`) translates unmodified R estimators into panic-free StatOxide Rust with automatic `so-autodiff` lowering and standalone R-oracle parity tests (**21/21** tests incl. **10** mature-R 3-way triangulations; **implemented &amp; verified `0.4.0`**, ready for crates.io).
-5. [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) exposes all **14/14** domains via S3/`{broom}` generics and the locked `so$` namespace over zero-copy column-major matrices, `so-formula`, and `{nanoarrow}`, verified by **545/545** `testthat` tests and `R CMD check` `0/0/0` (launching via R-universe &amp; GitHub Releases; `R-multiverse` and future `so-capi` planned).
+2. `statoxide` exposes all **17** kernel and domain crates behind granular Cargo feature flags alongside **807** curated `prelude` symbols (`0.5.0`-candidate; 16 crates / 753 symbols shipped in `0.4.0`).
+3. `so-py` exposes **552** unique Python symbols across **15** submodules plus `statoxide.bayes_dsl.Model` over zero-copy NumPy/Arrow inputs, verified by AST-checked `.pyi` stubs (`py.typed`), **46** surface tests, **607** live oracle tests (`0` xfail), and **5** `--release` benchmark scripts (`0.5.0`-candidate; 535 symbols across 14 submodules shipped in `0.4.0`).
+4. `so-r2` (`crates/so-r2/`) translates unmodified R estimators into panic-free StatOxide Rust with automatic `so-autodiff` lowering, opt-in `--infer-adapter` `so-infer` wrappers, and standalone R-oracle parity tests (**26/26** tests incl. **10** mature-R 3-way triangulations).
+5. [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) exposes all **15/15** domains via S3/`{broom}` generics and the locked `so$` namespace over zero-copy column-major matrices, `so-formula`, and `{nanoarrow}`, verified by **1,218** `testthat` tests and `R CMD check` `0/0/0` (`14/14` shipped in `0.4.0` on R-universe; `so$infer` in development).
 6. Zero statistical algorithms are implemented exclusively in `so-py` or `r-statoxide`.
 
 ---

@@ -1,0 +1,81 @@
+# StatOxide Public Verification Corpus
+
+Statistical libraries earn trust through independent numerical verification, explicit failure contracts, and reproducible counterexamples—not marketing claims. This corpus catalogues the automated verification suites, numerical tolerance standards, and ten canonical adversarial boundary proofs (**V1–V10**) enforced continuously in StatOxide's test suite.
+
+Every claim in this directory corresponds to an executable test target in this repository (`so-dev`) or the companion R repository ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)), under a deterministic 4-thread execution budget (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`).
+
+---
+
+## Corpus Contents
+
+| Document | Focus |
+| :--- | :--- |
+| [Cross-Ecosystem Parity](cross-ecosystem-parity.md) | Live and offline parity against NIST StRD, SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoubleML, EconML, DoWhy, lifelines, PyMC/ArviZ, live R (`stats`, `MASS`, `sandwich`, `lmtest`, `survival`), and `so-r2` 3-way triangulation |
+| [Composable Inference &amp; Resampling](composable-inference-and-resampling.md) | Multi-stage pullbacks (`OlsStage`, `LogitStage`, kernel-only external `PoissonStage`), Monte Carlo CR0 coverage, 0-ULP paired `ResamplingPlan` BCa, asymmetric 2-stage HAC &amp; `DriscollKraay`, joint `PosteriorEstimate`, and `EvidenceReport` (`schema_version = 1`) |
+| [Adversarial Numerical Boundaries (V1–V10)](adversarial-numerical-boundaries.md) | Detailed mathematical hazards, verified counterexamples with pinned seeds and numbers, and StatOxide's explicit contracts and CI test targets |
+| [Reproducibility Manifest](reproducibility-manifest.md) | Exact `just`, `cargo test`, `pytest`, and `Rscript` commands, thread/memory budgets, and verified `--release` latency and peak-RAM measurements |
+
+---
+
+## Verification Scope Summary
+
+| Verification Layer | Verified Scope | Entry Point |
+| :--- | :--- | :--- |
+| **Rust Unit, Offline Ecosystem &amp; Integration Tests** | **439** passing tests across **19** Rust crates (excl. `so-py` cdylib): **16** offline `ecosystem_*.rs` suites (incl. NIST StRD), **8** composable inference / multi-stage / resampling / HAC / external-plugin integration suites, and **26** `so-r2` compiler + live-R triangulation tests | `just test-rust` |
+| **Python Surface, Arrow PyCapsule &amp; Policy Tests** | **46** passing tests covering zero-copy Polars/PyArrow/Pandas Arrow PyCapsule interop, 3-place AST `.pyi` stub parity across all **15** submodules, Phase 4 `statoxide.infer` / `PosteriorEstimate` / `EvidenceReport` bindings, and workspace policy invariants | `just test-py` |
+| **Live Cross-Ecosystem Oracle Suites** | **607** live oracle checks (`597` Wave 1–5 + `10` AutoInference/multi-stage) running side-by-side against SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, live R, and NIST StRD (`0` xfail) | `just oracle` |
+| **Companion Native R Package (`r-statoxide`)** | **1,218** passing `testthat` assertions across all **15/15** locked domains + clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | `Rscript -e "testthat::test_local()"` |
+| **Static Policy, Supply Chain &amp; Rustdoc Gates** | `rustfmt`, strict `clippy -D warnings`, `ruff`, `cargo-deny` (`137` external crates, **0** `rand` crates), `tools/check_policy.py` (`5/5` checks), `RUSTDOCFLAGS="-D warnings"`, and zero-Node HTML site link/hygiene verification | `just check`, `just doc-check`, `just docs-site` |
+
+---
+
+## Tolerance Tiers
+
+Tolerances follow problem conditioning and estimation class rather than ad-hoc loosening:
+
+| Problem Class | Target Tolerance | Reference Method |
+| :--- | :--- | :--- |
+| **Algebraic identities &amp; exact invariance** | Bit-exact (`0 ULP`) to $\le 10^{-14}$ | Exact rational arithmetic, row-permutation `to_bits()`, power-of-two scaling, score identities |
+| **Special functions &amp; linear algebra / AD** | $\le 10^{-12}$ to $\le 10^{-13}$ (interior), $\le 10^{-11}$ (extreme tails) | Extended precision, `scipy.special`, LAPACK/SciPy, `HyperDual`, central FD |
+| **Well-conditioned OLS, WLS, HDFE, 2SLS, HAC** | $\le 10^{-10}$ to $\le 10^{-13}$ (NIST certified digits on ill-conditioned sets) | NIST StRD, `statsmodels`, `linearmodels`, R `stats` / `sandwich` / `fixest` |
+| **Convex MLE (GLM, Logit, Cox PH, QuantReg LP)** | $\le 10^{-7}$ to $\le 10^{-10}$ (params/log-lik), $\le 10^{-6}$ (SEs) | R `stats::glm`, `survival::coxph`, `statsmodels`, stacked LU / weighted FD |
+| **Non-convex MLE / State-space (ARIMA, GARCH, SEM)** | $\le 10^{-6}$ (log-lik), $\le 10^{-4}$ to $\le 10^{-5}$ (params/SEs) | `statsmodels.tsa`, `arch`, `lavaan`, live R `stats::arima` |
+| **Stochastic resampling &amp; Bayesian MCMC** | Exact on matched plans/draws; $\|\hat\mu - \mu\| \le 3\cdot\mathrm{MCSE}$, $\hat R < 1.01$ | Conjugate posteriors, ArviZ on identical draws, R `boot`, SciPy `bootstrap` |
+
+---
+
+## Canonical Benchmark &amp; Boundary Matrix (V1–V10)
+
+| ID | Benchmark &amp; Crates | Mathematical / Numerical Hazard | Verified StatOxide Contract | Primary CI Target |
+| :-: | :--- | :--- | :--- | :--- |
+| **V1** | **Multi-Stage Pullback &amp; Score Identity** (`so-infer`, `so-reg`, `so-stats`) | Freezing Stage-1 $\hat\beta$ under-states counterfactual SEs by **2×–5.5×** and collapses CR0 coverage | Exact weighted-QR `UpstreamPullback` (`OlsStage`, `LogitStage`, external `PoissonStage`); score identity `< 1e-13`; matches stacked LU (`< 1e-12`) &amp; weighted FD (`< 1e-9`) | [`phase2_multistage.rs`](../../crates/statoxide/tests/phase2_multistage.rs), [`phase2c_logit_and_coverage.rs`](../../crates/statoxide/tests/phase2c_logit_and_coverage.rs), [`phase5_external_plugin.rs`](../../crates/statoxide/tests/phase5_external_plugin.rs) |
+| **V2** | **Multi-Contrast Streaming vs. Squared Meat** (`so-reg`, `so-infer`) | Forming $\Omega = S^\top S$ squares dynamic range (underflowing $10^{-170}$ to false `Degenerate` / overflowing $10^{170}$) | Row-tiled multi-RHS projection into `OnlineScaledHypot` (`dlassq`) HC0 &amp; 2176-bit sparse superaccumulator CR0; bit-exact / `< 1e-14` parity with `Estimate::infer` | [`phase3a_multi_query.rs`](../../crates/statoxide/tests/phase3a_multi_query.rs) |
+| **V3** | **HDFE Shared Preconditions &amp; Gram Inflation** (`so-linalg`, `so-panel`) | Demeaning $X$ once before per-outcome `NaN` / singleton filtering inflates $\tilde X_{S_m}^\top \tilde X_{S_m}$ by $\Delta_m \succeq 0$ | `PreparedFeOls` shares demeaned state strictly under identical `(rows, weights, FE levels, singleton mask)`; 0-ULP power-of-two weight scaling across $[10^{-200}, 10^{200}]$ | [`phase3b_hdfe_and_rolling.rs`](../../crates/statoxide/tests/phase3b_hdfe_and_rolling.rs), [`hdfe.rs`](../../crates/so-linalg/src/hdfe.rs), [`panel.rs`](../../crates/so-panel/src/panel.rs) |
+| **V4** | **Anchored Two-Stack Rolling QR &amp; Causal RLS** (`so-reg`) | Sliding $X^\top X$ permanently loses post-`1e300`-spike digits; global scaling leaks future shocks into $t < T$ | Hybrid `DirectLeanQr` + Anchored `TwoStackQr` (`< 1e-12` post-`1e300` recovery); strictly $\mathcal{F}_t$-causal Givens-QR `RecursiveLs` (**0-ULP `to_bits()` prefix invariance**) | [`phase3b_hdfe_and_rolling.rs`](../../crates/statoxide/tests/phase3b_hdfe_and_rolling.rs), [`tests.rs`](../../crates/so-reg/src/tests.rs) |
+| **V5** | **BCa Acceleration Bound &amp; Pole Crossing** (`so-core`, `so-infer`, `so-stats`) | Under heavy skew ($n = 60$), $1 - \hat a(\hat z_0 + z_\alpha) \le 0$ crosses the BCa pole, collapsing or inverting CIs | Bit-frozen pure-Rust RFC-8439 ChaCha8 `SoRng`; mid-rank $p_0$ rejecting $p_0 \in \{0, 1\}$ and pole guard $1 - \hat a(\hat z_0 + z) \le 0 \to$ `SoError::NumericalInstability` | [`rng.rs`](../../crates/so-core/src/rng.rs), [`resampling.rs`](../../crates/so-stats/src/resampling.rs), [`phase4a_paired_bootstrap.rs`](../../crates/statoxide/tests/phase4a_paired_bootstrap.rs) |
+| **V6** | **$O(m)$-Scratch Paired `ResamplingPlan` &amp; `jackknife_deltas`** (`so-infer`, `so-stats`, `so-reg`, `so-tsa`) | Materializing $B \times m$ indices costs `156.4 MiB`; storing LOO values `est + delta` swallows $O(m^{-1})$ shifts at `1e13` | Nominal `Arc::ptr_eq` `ResamplingPlan` (`624 KiB` $\Delta\mathrm{VmHWM}$); 0-ULP `law` ratio BCa; variable-$M^{*(b)}$ WLS multiplicity; centered `jackknife_deltas` (`1e13` &amp; `2^{1022}` safe) | [`phase4a_paired_bootstrap.rs`](../../crates/statoxide/tests/phase4a_paired_bootstrap.rs) |
+| **V7** | **Asymmetric 2-Stage HAC, Zero-Padding &amp; QS Bochner PSD** (`so-infer`, `so-reg`) | Compacting a `where` subgroup fabricates false lag adjacency; truncating QS breaks PSD; QS `(sin x/x - cos x)/x^2` cancels near 0 | Bilinear scalarization matching stacked HAC (`< 1e-14`); calendar zero-padding; full `1..=T-1` QS + 4-term Horner Taylor; `statsmodels` &amp; R `sandwich` parity `< 1e-13` | [`phase4b_hac_posterior_evidence.rs`](../../crates/statoxide/tests/phase4b_hac_posterior_evidence.rs) |
+| **V8** | **Joint Posterior Pairing, Stuck-Chain ESS &amp; Cauchy Ratios** (`so-infer`, `so-bayes`) | Pairing separate `seed=42` runs scrambles correlation; FFT 1-ULP residual inflates stuck-chain ESS (`8.51` vs `1.0`); zero-straddling ratios have undefined moments | Nominal `Arc::ptr_eq` `PosteriorDrawPlan`; constant half-chain short-circuit (`ess_bulk == 1.0`, `mcse_mean == sd`); exact-zero draw `Err`; `PosteriorStatus::UnstableDenominator` | [`phase4b_hac_posterior_evidence.rs`](../../crates/statoxide/tests/phase4b_hac_posterior_evidence.rs) |
+| **V9** | **Structured `EvidenceReport` Epistemic Split** (`so-infer`) | Conflating runtime checks with untestable causal/sampling assumptions or leaking raw unit IDs / draws into audit logs | Frozen `schema_version = 1` JSON schema with strictly disjoint `verified_checks` vs `unverified_assumptions`, finite floats, and zero raw-data leakage | [`phase4b_hac_posterior_evidence.rs`](../../crates/statoxide/tests/phase4b_hac_posterior_evidence.rs), [`phase5_external_plugin.rs`](../../crates/statoxide/tests/phase5_external_plugin.rs) |
+| **V10** | **`so-r2` 3-Way Mature-R Triangulation &amp; `--infer-adapter`** (`so-r2`, `so-py`, `r-statoxide`) | Hand-porting R estimators introduces indexing/parameterization bugs and FD gradient noise across language surfaces | Automatic `so-autodiff` `ReverseGraph`/`ForwardDual` gradient synthesis, 10-estimator mature-R 3-way triangulation, live-R Poisson QMLE `--infer-adapter` + `sandwich` dogfood | [`ecosystem_triangulation.rs`](../../crates/so-r2/tests/ecosystem_triangulation.rs), [`dogfood_e2e.rs`](../../crates/so-r2/tests/dogfood_e2e.rs) |
+
+---
+
+## Quick Reproduction
+
+```bash
+# 1. Static architecture, lint, supply-chain, rustdoc, and docs-site checks
+just check
+just doc-check
+just docs-site
+
+# 2. Full Rust verification suite (439 tests across 19 crates, incl. V1–V10 & so-r2)
+just test-rust
+
+# 3. Build so-py and run Python surface + live cross-ecosystem oracle suites
+just build-dev
+just test-py
+just oracle
+```
+
+See [Reproducibility Manifest](reproducibility-manifest.md) for single-benchmark commands (`cargo test -p statoxide --test ...`) and environment budgets, and [Verification &amp; Oracle Parity Framework](../developer/architecture/verification-and-oracles.md) for the full developer verification policy.

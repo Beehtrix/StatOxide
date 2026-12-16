@@ -42,7 +42,7 @@ Every vertical wave (**Waves 1–5**) must clear four independent verification g
 
 To guarantee fast, deterministic, offline Rust CI while maintaining continuous parity with external statistical ecosystems:
 
-1. **Offline Golden Fixtures:** Compact, version-pinned golden reference vectors (inputs + oracle package version + expected estimates, SEs, log-likelihoods, and diagnostics) are stored as structured test fixtures alongside crate integration tests so `make test-rust` (`cargo test --workspace --exclude so-py`) runs completely offline without requiring R, Stata, or heavy Python packages.
+1. **Offline Golden Fixtures:** Compact, version-pinned golden reference vectors (inputs + oracle package version + expected estimates, SEs, log-likelihoods, and diagnostics) are stored as structured test fixtures alongside crate integration tests so `just test-rust` (`cargo test --workspace --exclude so-py`) runs completely offline without requiring R, Stata, or heavy Python packages.
 2. **Reproducible Oracle Generation Scripts:** Every golden fixture is paired with a deterministic generator script documenting exact dataset seeds, oracle library versions, and degrees-of-freedom conventions (e.g., HC1 vs. HC3, Breslow vs. Efron, ML vs. REML).
 3. **Live Cross-Ecosystem Parity Suite:** End-to-end Python parity harnesses (`py-statoxide/tests/oracles/`) and R `testthat` parity suites (`r-statoxide/tests/testthat/`) execute StatOxide side-by-side against live Python and R oracles on shared datasets to verify both numerical fidelity and zero-copy boundary correctness.
 4. **`so-r2` 3-Way Mature-R Triangulation:** For the R-to-Rust contributor compiler (`crates/so-r2/`), unmodified R estimators are traced via live `Rscript --vanilla`, compiled to Rust (with automatic `so-autodiff` `ReverseGraph` / `ForwardDual` gradients for `optim(..., gr = NULL)`), compiled under `rustc --edition 2024 --test -D warnings`, and numerically triangulated simultaneously against live mature R (`stats`, `MASS`, `survival`) and native StatOxide domain crates (`so-reg`, `so-survival`, `so-multivar`, `so-tsa`).
@@ -91,33 +91,35 @@ Performance is measured at two levels in every wave:
 
 ---
 
-## 7. Automated Policy, Lint & Supply-Chain Gates
+## 7. Automated Policy, Lint &amp; Supply-Chain Gates
 
-Every commit and pull request must pass automated repository-wide checks (orchestrated via [Makefile](../../../Makefile)):
+Every commit and pull request must pass automated repository-wide checks (orchestrated via [justfile](../../../justfile)):
 
-- **Architecture & Hygiene Gate:** `make policy` (`python3 tools/check_policy.py`) validates the declarative rules in [tools/policy.toml](../../../tools/policy.toml) (strict 3-tier dependency DAG, forbidden dependencies such as `statrs` / system BLAS / C++ ML FFI, and OSS-clean repository hygiene).
-- **Strict Lint Ratchet:** `make fmt` and `make lint` (`cargo clippy --workspace --lib --no-deps -- -D warnings` + `ruff check`) enforce zero warnings, no panics/unwraps in library code, and documented `unsafe` boundaries.
-- **Supply-Chain & License Gate:** `make deny` (`cargo deny check advisories bans sources licenses`) validates [deny.toml](../../../deny.toml) for `MIT OR Apache-2.0`-compatible licenses, security advisories, and banned crates.
-- **Test & Oracle Gates:** `make test-rust` (`cargo test --workspace --exclude so-py`), `make test-py`, and `make oracle` (`pytest -m oracle`) run offline golden vectors and live cross-ecosystem oracle parity checks.
+- **Architecture &amp; Hygiene Gate:** `just policy` (`python3 tools/check_policy.py`) validates the declarative rules in [tools/policy.toml](../../../tools/policy.toml) (strict 3-tier dependency DAG, forbidden dependencies such as `statrs` / system BLAS / C++ ML FFI, and OSS-clean repository hygiene).
+- **Strict Lint Ratchet:** `just fmt` and `just lint` (`cargo clippy --workspace --lib --no-deps -- -D warnings` + `ruff check`) enforce zero warnings, no panics/unwraps in library code, and documented `unsafe` boundaries.
+- **Rustdoc &amp; Static Docs Site Gates:** `just doc-check` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude so-py --no-deps`) and `just docs-site` (`python3 tools/build_docs_site.py --verify`) enforce zero broken intra-doc links, zero broken HTML links/assets, and zero OSS leaks.
+- **Supply-Chain &amp; License Gate:** `just deny` (`cargo deny check advisories bans sources licenses`) validates [deny.toml](../../../deny.toml) for `MIT OR Apache-2.0`-compatible licenses, security advisories, and banned crates (`137` external crates, `0` `rand` crates).
+- **Test &amp; Oracle Gates:** `just test-rust` (`cargo test --workspace --exclude so-py`), `just test-py`, and `just oracle` (`pytest -m oracle`) run offline golden vectors, V1–V10 adversarial boundary suites, and live cross-ecosystem oracle parity checks.
 
 ---
 
-## 8. Verified Cross-Ecosystem Inventory (`0.4.0` Core + `so-r2` + `r-statoxide`)
+## 8. Verified Cross-Ecosystem Inventory (`0.4.0` Core + `0.5.0`-Candidate Workspace + `r-statoxide`)
 
-Across the **19-crate** `StatOxide` workspace and the companion **`EthanNOV56/r-statoxide`** R repository, verification spans **300 Rust tests**, **26 Python unit/Arrow/surface tests**, **597 live Python/R ecosystem oracles (`0` failed, `0` xfailed, `0` skipped)**, and **545 R `testthat` tests** (`R CMD check` `0/0/0`), paired with five reproducible `--release` benchmark suites:
+Across the **20-crate** `StatOxide` workspace and the companion **`EthanNOV56/r-statoxide`** R repository, verification spans **439 Rust tests**, **46 Python unit/Arrow/surface tests**, **607 live Python/R ecosystem oracles (`0` failed, `0` xfailed, `0` skipped)**, and **1,218 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V10)](../../verification/README.md)**:
 
-| Verification Layer | Suite Count & Scope | Verified Count | Location |
+| Verification Layer | Suite Count &amp; Scope | Verified Count | Location |
 | :--- | :--- | :---: | :--- |
-| **Live External Oracle Suites (Python &amp; R)** | **13** cross-ecosystem suites running side-by-side against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `DoWhy`, `DoubleML`, `EconML`, `lifelines`, `PyMC`, `ArviZ`, live `R` (`stats`, `MASS`, `sandwich`, `survival`), and NIST StRD | **597** (`0 xfail`) | `py-statoxide/tests/oracles/test_*.py` |
-| **Rust Unit, Offline Ecosystem &amp; `so-r2` Triangulation Tests** | Core unit tests + **15** offline `ecosystem_*.rs` suites (including NIST StRD univariate, ANOVA, and linear/nonlinear regression benchmarks across every kernel &amp; domain crate) + **21** `so-r2` tests (**6** compiler unit/diagnostic/hardening + **4** live-R dogfood E2E + **11** tests covering **10** mature-R 3-way triangulations against `stats`/`MASS`/`survival`) | **300** | `crates/*/src/**`, `crates/*/tests/ecosystem_*.rs`, `crates/so-r2/tests/*.rs` |
-| **Python Surface, Arrow &amp; Policy Tests** | Zero-copy Arrow PyCapsule interop (Polars, PyArrow, Pandas), AST-verified `.pyi` stub parity, and workspace policy guard checks | **26** | `py-statoxide/tests/{test_surface.py, test_arrow_interop.py, test_policy_guard.py}` |
-| **Companion R Package (`r-statoxide`) Verification** | **14/14** domains verified across memory/`NA` sentinel hygiene, `{nanoarrow}` zero-copy interop, `so-formula` parity, S3/`{broom}` contracts, and live R parity tests, plus clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | **545** (`R CMD check` `0/0/0`) | `https://github.com/EthanNOV56/r-statoxide` (`tests/testthat/`) |
-| **`--release` Benchmark Suites** | **5** end-to-end Wave 1–5 benchmark scripts comparing StatOxide against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `doubleml`, `econml`, `lifelines`, and `pymc` under a 4-thread budget | **5 scripts** | `py-statoxide/benches/bench_wave*.py` |
+| **Live External Oracle Suites (Python &amp; R)** | **14** cross-ecosystem suites running side-by-side against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `DoWhy`, `DoubleML`, `EconML`, `lifelines`, `PyMC`, `ArviZ`, live `R` (`stats`, `MASS`, `sandwich`, `lmtest`, `survival`), and NIST StRD | **607** (`0 xfail`) | `py-statoxide/tests/oracles/test_*.py` |
+| **Rust Unit, Offline Ecosystem, V1–V10 &amp; `so-r2` Tests** | Core unit tests + **16** offline `ecosystem_*.rs` suites (incl. NIST StRD) + **8** `statoxide` composable-inference / multi-stage / HDFE-rolling / resampling / HAC-posterior-evidence / external-plugin suites + **26** `so-r2` compiler, live-R dogfood (`--infer-adapter`), and 10-estimator mature-R 3-way triangulation tests | **439** | `crates/*/src/**`, `crates/*/tests/*.rs` |
+| **Python Surface, Arrow &amp; Policy Tests** | Zero-copy Arrow PyCapsule interop (Polars, PyArrow, Pandas), AST-verified `.pyi` stub parity across all 15 submodules, Phase 4 `statoxide.infer` / `PosteriorEstimate` / `EvidenceReport` bindings, and workspace policy guard checks | **46** | `py-statoxide/tests/{test_surface.py, test_arrow_interop.py, test_policy_guard.py}` |
+| **Companion R Package (`r-statoxide`) Verification** | **15/15** domains verified across memory/`NA` sentinel hygiene, `{nanoarrow}` zero-copy interop, `so-formula` parity, S3/`{broom}` contracts, `so$infer`, and live R parity tests, plus clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | **1,218** (`R CMD check` `0/0/0`) | `https://github.com/EthanNOV56/r-statoxide` (`tests/testthat/`) |
+| **`--release` Benchmark Suites** | **5** end-to-end Wave 1–5 Python benchmark scripts plus Phase 3–5 Rust kernel/memory measurements under a 4-thread budget | **5 scripts + V1–V10** | `py-statoxide/benches/bench_wave*.py`, [Reproducibility Manifest](../../verification/reproducibility-manifest.md) |
 
 ---
 
 ## Related Documentation
 
+- [Public Verification Corpus (V1–V10)](../../verification/README.md)
 - [Architecture Overview](overview.md)
 - [ADR-001: First-Principles Statistical Workspace](../decisions/ADR-001-first-principles-statistical-workspace.md)
 - [ADR-002: Native R Surface (`r-statoxide`) &amp; Pure-Rust R-to-Rust Compiler (`so-r2`)](../decisions/ADR-002-r-surface-and-so-r2-compiler.md)

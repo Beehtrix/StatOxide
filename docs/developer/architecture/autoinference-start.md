@@ -123,7 +123,7 @@ Run after the crate is registered. Keep Cargo invocations sequential.
 export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4
 cargo test -p so-infer
 cargo test -p so-reg
-make policy
+just policy
 git diff --check
 ```
 

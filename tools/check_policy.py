@@ -2,7 +2,7 @@
 """Workspace policy guard for StatOxide.
 
 Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
-Makefile and CI. This script enforces the five workspace-specific invariants
+justfile and CI. This script enforces the five workspace-specific invariants
 that standard tools do not provide out of the box:
 
   1. arch                - Acyclic 3-tier crate DAG (`kernel <= domain <= surface`),

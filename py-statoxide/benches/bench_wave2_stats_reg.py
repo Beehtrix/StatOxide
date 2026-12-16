@@ -1,6 +1,6 @@
 """Wave 2 stats & regression speed benchmarks: StatOxide (`--release`) vs SciPy / statsmodels / sklearn.
 
-Run after `make build` (`maturin develop --release`):
+Run after `just build` (`maturin develop --release`):
     cd py-statoxide && uv run --no-sync python benches/bench_wave2_stats_reg.py
 
 Workloads:
