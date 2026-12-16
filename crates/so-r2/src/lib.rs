@@ -77,6 +77,9 @@ pub fn compile_r_to_rust(
     let mut ir_mod = lower_to_ir(&ast, source, trace, &cfg.overrides)?;
     let ad_report = run_autodiff_pass(&mut ir_mod, source, cfg.ad_mode, cfg.require_ad)?;
     ir_mod.warnings.extend(ad_report.warnings);
+    if cfg.emit_infer_adapter {
+        codegen::validate_infer_adapters(&ir_mod, source, trace, cfg)?;
+    }
 
     let mut artifact = emit_rust_module(&ir_mod, trace, cfg, ad_report.strategy_used);
     if cfg.run_rustfmt {

@@ -530,31 +530,7 @@ impl ResamplingPlan {
                 (offsets, members)
             }
             ResamplingScheme::TimeBlock(kind) => {
-                let Some(ts) = rows.time_axis_values() else {
-                    return Err(SoError::InvalidInput(
-                        "TimeBlock resampling plan requires a Sample with an explicit TimeAxis; cross-sectional Sample rejected"
-                            .to_owned(),
-                    ));
-                };
-                let step = i128::from(ts[1]) - i128::from(ts[0]);
-                if step <= 0 {
-                    return Err(SoError::InvalidInput(format!(
-                        "TimeBlock resampling plan requires strictly increasing TimeAxis; scrambled or duplicate timestamp at local index 1 (step={step})"
-                    )));
-                }
-                for k in 2..m {
-                    let dk = i128::from(ts[k]) - i128::from(ts[k - 1]);
-                    if dk <= 0 {
-                        return Err(SoError::InvalidInput(format!(
-                            "TimeBlock resampling plan detected scrambled or duplicate TimeAxis at local index {k} (step={dk})"
-                        )));
-                    }
-                    if dk != step {
-                        return Err(SoError::InvalidInput(format!(
-                            "TimeBlock resampling plan detected gapped TimeAxis at local index {k}: expected regular step {step}, got {dk}"
-                        )));
-                    }
-                }
+                let _ = rows.validate_regular_time_axis()?;
                 validate_time_block_kind(kind, m)?;
                 (Vec::new(), Vec::new())
             }

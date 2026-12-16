@@ -22,6 +22,7 @@ thiserror.workspace = true
 [dev-dependencies]
 so-autodiff.workspace = true
 so-dist.workspace = true
+so-infer.workspace = true
 so-linalg.workspace = true
 so-multivar.workspace = true
 so-optim.workspace = true

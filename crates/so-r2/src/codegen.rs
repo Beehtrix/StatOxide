@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::autodiff_pass::{AutodiffMode, compute_active_vars, expr_is_active};
-use crate::error::SoR2Diagnostic;
+use crate::error::{DiagnosticCode, SoR2Diagnostic, Span};
 use crate::ir::{
     AdLoweringPlan, BinaryMathOp, DistEvalKind, DistFamily, IrBinOp, IrClosure, IrExpr, IrExprKind,
     IrFunction, IrModule, IrParam, IrStmt, IrStruct, IrType, LinAlgOp, OptimMethod, OptimOp,
@@ -36,6 +36,13 @@ pub struct CodegenConfig {
     pub atol: f64,
     /// Whether to run `rustfmt` on emitted Rust source if available on `PATH`.
     pub run_rustfmt: bool,
+    /// When `true` (`--infer-adapter`), emit `so-infer` composable inference and/or
+    /// `ResamplingPlan` bootstrap wrappers alongside compiled estimators and oracle tests.
+    pub emit_infer_adapter: bool,
+    /// Optional explicit list of formal R parameter names (`--infer-obs-param <name>`)
+    /// treated as row-indexed observation inputs (`len == m` / `nrows == m`) when
+    /// disambiguating $m == p$ traces for `so-infer` adapter generation.
+    pub infer_obs_params: Option<Vec<String>>,
 }
 
 impl Default for CodegenConfig {
@@ -48,6 +55,8 @@ impl Default for CodegenConfig {
             rtol: 1e-8,
             atol: 1e-10,
             run_rustfmt: false,
+            emit_infer_adapter: false,
+            infer_obs_params: None,
         }
     }
 }
@@ -160,13 +169,23 @@ pub fn emit_rust_module(
         let _ = writeln!(out);
     }
 
+    // Emit opt-in `so-infer` composable inference / paired resampling adapters.
+    let infer_plans = if cfg.emit_infer_adapter {
+        plan_infer_adapters(module, "", trace, cfg).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for plan in &infer_plans {
+        emit_infer_adapter(&mut out, module, cfg, plan);
+    }
+
     // Emit strictly needed private helpers.
     for helper in &helpers {
         emit_helper(&mut out, *helper);
         let _ = writeln!(out);
     }
 
-    let oracle_test_source = emit_oracle_tests(module, trace, cfg, ad_strategy_used);
+    let oracle_test_source = emit_oracle_tests(module, trace, cfg, ad_strategy_used, &infer_plans);
 
     GeneratedArtifact {
         rust_source: out,
@@ -3983,6 +4002,7 @@ fn emit_oracle_tests(
     trace: &TraceArtifact,
     cfg: &CodegenConfig,
     ad_strategy_used: Option<AutodiffMode>,
+    infer_plans: &[InferAdapterPlan],
 ) -> String {
     let mut out = String::with_capacity(2048);
     let rtol = if ad_strategy_used.is_some() {
@@ -4055,6 +4075,10 @@ fn emit_oracle_tests(
         let _ = writeln!(out, "    }}");
     }
 
+    if cfg.emit_infer_adapter {
+        emit_infer_adapter_smoke_tests(&mut out, module, trace, cfg, infer_plans);
+    }
+
     let _ = writeln!(out, "}}");
     out
 }
@@ -4078,7 +4102,7 @@ fn emit_single_oracle_test(
         if let Some(tv) = call.args.get(&param.r_name) {
             emit_traced_binding(out, &arg_var, &param.ty, tv);
         } else {
-            let _ = writeln!(out, "        let {arg_var} = 0.0_f64;");
+            emit_default_binding(out, &arg_var, &param.ty);
         }
         match param.ty {
             IrType::MatF64 => call_args.push(arg_var),
@@ -4113,8 +4137,73 @@ fn emit_single_oracle_test(
     let _ = writeln!(out);
 }
 
+fn emit_default_binding(out: &mut String, var: &str, ty: &IrType) {
+    match ty {
+        IrType::ScalarF64 => {
+            let _ = writeln!(out, "        let {var}: f64 = 0.0_f64;");
+        }
+        IrType::ScalarI64 => {
+            let _ = writeln!(out, "        let {var}: i64 = 0_i64;");
+        }
+        IrType::ScalarBool => {
+            let _ = writeln!(out, "        let {var}: bool = false;");
+        }
+        IrType::ScalarStr | IrType::Formula => {
+            let _ = writeln!(out, "        let {var}: String = String::new();");
+        }
+        IrType::VecF64 => {
+            let _ = writeln!(out, "        let {var}: Vec<f64> = Vec::new();");
+        }
+        IrType::VecI64 => {
+            let _ = writeln!(out, "        let {var}: Vec<i64> = Vec::new();");
+        }
+        IrType::VecBool => {
+            let _ = writeln!(out, "        let {var}: Vec<bool> = Vec::new();");
+        }
+        IrType::MatF64 => {
+            let _ = writeln!(
+                out,
+                "        let {var}_mat = so_linalg::Mat::<f64>::zeros(0, 0);"
+            );
+            let _ = writeln!(out, "        let {var} = {var}_mat.as_ref();");
+        }
+        IrType::Option(inner) => {
+            let _ = writeln!(
+                out,
+                "        let {var}: Option<{}> = None;",
+                rust_param_type(inner)
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "        let {var}: f64 = 0.0_f64;");
+        }
+    }
+}
+
 fn emit_traced_binding(out: &mut String, var: &str, ty: &IrType, val: &TracedValue) {
     match (ty, val) {
+        (IrType::Option(inner), TracedValue::Null) => {
+            let _ = writeln!(
+                out,
+                "        let {var}: Option<{}> = None;",
+                rust_param_type(inner)
+            );
+        }
+        (IrType::Option(inner), non_null) => {
+            let inner_var = format!("{var}_inner");
+            emit_traced_binding(out, &inner_var, inner, non_null);
+            match inner.as_ref() {
+                IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
+                    let _ = writeln!(out, "        let {var} = Some({inner_var}.as_slice());");
+                }
+                IrType::ScalarStr | IrType::Formula => {
+                    let _ = writeln!(out, "        let {var} = Some({inner_var}.as_str());");
+                }
+                _ => {
+                    let _ = writeln!(out, "        let {var} = Some({inner_var});");
+                }
+            }
+        }
         (IrType::ScalarF64, TracedValue::ScalarF64 { value }) => {
             let _ = writeln!(out, "        let {var}: f64 = {};", format_f64_lit(value.0));
         }
@@ -4141,6 +4230,9 @@ fn emit_traced_binding(out: &mut String, var: &str, ty: &IrType, val: &TracedVal
         (IrType::ScalarStr | IrType::Formula, TracedValue::ScalarStr { value }) => {
             let _ = writeln!(out, "        let {var}: String = {value:?}.to_owned();");
         }
+        (IrType::ScalarStr | IrType::Formula, TracedValue::Formula { text }) => {
+            let _ = writeln!(out, "        let {var}: String = {text:?}.to_owned();");
+        }
         (IrType::VecF64, TracedValue::VecF64 { values, .. }) => {
             let elems: Vec<String> = values.iter().map(|v| format_f64_lit(v.0)).collect();
             let _ = writeln!(
@@ -4154,6 +4246,13 @@ fn emit_traced_binding(out: &mut String, var: &str, ty: &IrType, val: &TracedVal
                 out,
                 "        let {var}: Vec<f64> = vec![{}];",
                 format_f64_lit(value.0)
+            );
+        }
+        (IrType::VecF64, TracedValue::ScalarI64 { value }) => {
+            let _ = writeln!(
+                out,
+                "        let {var}: Vec<f64> = vec![{}];",
+                format_f64_lit(*value as f64)
             );
         }
         (IrType::VecF64, TracedValue::VecI64 { values, .. }) => {
@@ -4172,6 +4271,27 @@ fn emit_traced_binding(out: &mut String, var: &str, ty: &IrType, val: &TracedVal
                 elems.join(", ")
             );
         }
+        (IrType::VecI64, TracedValue::VecF64 { values, .. }) => {
+            let elems: Vec<String> = values
+                .iter()
+                .map(|v| format!("{}_i64", v.0.round() as i64))
+                .collect();
+            let _ = writeln!(
+                out,
+                "        let {var}: Vec<i64> = vec![{}];",
+                elems.join(", ")
+            );
+        }
+        (IrType::VecI64, TracedValue::ScalarI64 { value }) => {
+            let _ = writeln!(out, "        let {var}: Vec<i64> = vec![{value}_i64];");
+        }
+        (IrType::VecI64, TracedValue::ScalarF64 { value }) => {
+            let _ = writeln!(
+                out,
+                "        let {var}: Vec<i64> = vec![{}_i64];",
+                value.0.round() as i64
+            );
+        }
         (IrType::VecBool, TracedValue::VecBool { values, .. }) => {
             let elems: Vec<String> = values.iter().map(ToString::to_string).collect();
             let _ = writeln!(
@@ -4179,6 +4299,9 @@ fn emit_traced_binding(out: &mut String, var: &str, ty: &IrType, val: &TracedVal
                 "        let {var}: Vec<bool> = vec![{}];",
                 elems.join(", ")
             );
+        }
+        (IrType::VecBool, TracedValue::ScalarBool { value }) => {
+            let _ = writeln!(out, "        let {var}: Vec<bool> = vec![{value}];");
         }
         (IrType::MatF64, TracedValue::MatF64 { nrow, ncol, data }) => {
             let elems: Vec<String> = data.iter().map(|v| format_f64_lit(v.0)).collect();
@@ -4192,9 +4315,7 @@ fn emit_traced_binding(out: &mut String, var: &str, ty: &IrType, val: &TracedVal
                 "        let {var} = so_linalg::mat_ref_col_major(&{var}_data, {nrow}, {ncol})?;"
             );
         }
-        _ => {
-            let _ = writeln!(out, "        let {var} = 0.0_f64;");
-        }
+        _ => emit_default_binding(out, var, ty),
     }
 }
 
@@ -4357,5 +4478,1538 @@ fn emit_traced_assertions(
             }
         }
         _ => {}
+    }
+}
+
+// =============================================================================
+// Opt-in `so-infer` Composable Inference & ResamplingPlan Adapter Codegen
+// =============================================================================
+
+#[derive(Debug, Clone)]
+enum InferPathA {
+    Scalar {
+        est_field: String,
+        contrib_field: String,
+    },
+    MultiCoef {
+        coef_field: String,
+        contrib_field: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum InferPathB {
+    DirectScalar,
+    StructScalar { est_field: String },
+    StructCoef { coef_field: String },
+}
+
+#[derive(Debug, Clone)]
+struct InferAdapterPlan {
+    func_idx: usize,
+    obs_param_indices: Vec<usize>,
+    obs_len: usize,
+    smoke_call_idx: usize,
+    path_a: Option<InferPathA>,
+    path_b: Option<InferPathB>,
+}
+
+fn is_obs_param_type(ty: &IrType) -> bool {
+    matches!(
+        ty,
+        IrType::MatF64 | IrType::VecF64 | IrType::VecI64 | IrType::VecBool
+    )
+}
+
+fn traced_obs_len(ty: &IrType, tv: &TracedValue) -> Option<usize> {
+    match (ty, tv) {
+        (IrType::MatF64, TracedValue::MatF64 { nrow, .. }) => Some(*nrow),
+        (IrType::VecF64 | IrType::VecI64, TracedValue::VecF64 { values, .. }) => Some(values.len()),
+        (IrType::VecF64 | IrType::VecI64, TracedValue::VecI64 { values, .. }) => Some(values.len()),
+        (IrType::VecBool, TracedValue::VecBool { values, .. }) => Some(values.len()),
+        (
+            IrType::VecF64 | IrType::VecI64,
+            TracedValue::ScalarF64 { .. } | TracedValue::ScalarI64 { .. },
+        )
+        | (IrType::VecBool, TracedValue::ScalarBool { .. }) => Some(1),
+        _ => None,
+    }
+}
+
+fn find_struct_field(st: &IrStruct, target_name: &str, expected_ty: &IrType) -> Option<String> {
+    st.fields.iter().find_map(|(rust_f, orig_f, fty)| {
+        if (orig_f == target_name || rust_f == target_name) && fty == expected_ty {
+            Some(rust_f.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn infer_call_obs_len(func: &IrFunction, call: &TracedCall) -> Option<usize> {
+    if func.params.iter().any(|p| p.ty == IrType::MatF64) {
+        for param in &func.params {
+            if param.ty == IrType::MatF64
+                && let Some(tv) = call.args.get(&param.r_name)
+                && let Some(nr) = traced_obs_len(&param.ty, tv)
+            {
+                return (nr >= 2).then_some(nr);
+            }
+        }
+        return None;
+    }
+    for param in &func.params {
+        if is_obs_param_type(&param.ty)
+            && let Some(tv) = call.args.get(&param.r_name)
+            && let Some(len) = traced_obs_len(&param.ty, tv)
+            && len >= 2
+        {
+            return Some(len);
+        }
+    }
+    None
+}
+
+struct ResolvedObsParams {
+    indices: Vec<usize>,
+    obs_len: usize,
+    smoke_call_idx: usize,
+}
+
+fn resolve_func_obs_params(
+    func: &IrFunction,
+    calls: &[&TracedCall],
+    explicit: Option<&[String]>,
+    filename: &str,
+    source: &str,
+) -> Result<Option<ResolvedObsParams>, Vec<SoR2Diagnostic>> {
+    // Reject nullable `Option<_>` parameters explicitly: resampling cannot safely guess whether
+    // an optional vector/matrix argument is row-indexed across `NULL` and non-`NULL` calls.
+    let mut option_errs = Vec::new();
+    for param in &func.params {
+        if matches!(param.ty, IrType::Option(_)) {
+            option_errs.push(SoR2Diagnostic::new(
+                DiagnosticCode::E004,
+                format!(
+                    "`--infer-adapter` does not support nullable `Option<_>` parameter `{}` on `{}`",
+                    param.r_name, func.r_name
+                ),
+                filename,
+                param.span,
+                source,
+                Some(
+                    "Use a non-nullable signature (pass explicit non-NULL inputs across traced calls) when enabling `--infer-adapter`."
+                        .to_owned(),
+                ),
+            ));
+        }
+    }
+    if !option_errs.is_empty() {
+        return Err(option_errs);
+    }
+
+    if let Some(names) = explicit {
+        if names.is_empty() {
+            return Err(vec![SoR2Diagnostic::new(
+                DiagnosticCode::E004,
+                "--infer-obs-param list cannot be empty when specified",
+                filename,
+                func.span,
+                source,
+                Some(
+                    "Provide at least one row-indexed parameter name or omit --infer-obs-param."
+                        .to_owned(),
+                ),
+            )]);
+        }
+        let mut indices = Vec::with_capacity(names.len());
+        let mut param_errs = Vec::new();
+        for raw_name in names {
+            let Some((p_idx, param)) = func
+                .params
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.r_name == *raw_name || p.rust_name == *raw_name)
+            else {
+                param_errs.push(SoR2Diagnostic::new(
+                    DiagnosticCode::E004,
+                    format!(
+                        "--infer-obs-param `{raw_name}` does not match any parameter of `{}`",
+                        func.r_name
+                    ),
+                    filename,
+                    func.span,
+                    source,
+                    Some(format!(
+                        "Available parameters on `{}`: {}",
+                        func.r_name,
+                        func.params
+                            .iter()
+                            .map(|p| p.r_name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                ));
+                continue;
+            };
+            if !is_obs_param_type(&param.ty) {
+                param_errs.push(SoR2Diagnostic::new(
+                    DiagnosticCode::E004,
+                    format!(
+                        "--infer-obs-param `{raw_name}` on `{}` has non-observation type `{:?}` (expected MatF64, VecF64, VecI64, or VecBool)",
+                        func.r_name, param.ty
+                    ),
+                    filename,
+                    param.span,
+                    source,
+                    Some("Specify only row-indexed matrix/vector inputs with --infer-obs-param.".to_owned()),
+                ));
+                continue;
+            }
+            if !indices.contains(&p_idx) {
+                indices.push(p_idx);
+            }
+        }
+        if !param_errs.is_empty() {
+            return Err(param_errs);
+        }
+
+        let mut best_call: Option<(usize, usize)> = None; // (obs_len, call_idx)
+        let mut last_errs: Vec<SoR2Diagnostic> = Vec::new();
+        for (call_idx, call) in calls.iter().enumerate() {
+            let mut common_m: Option<usize> = None;
+            let mut call_errs = Vec::new();
+            for &p_idx in &indices {
+                let param = &func.params[p_idx];
+                let obs_len = call
+                    .args
+                    .get(&param.r_name)
+                    .and_then(|tv| traced_obs_len(&param.ty, tv));
+                let Some(len) = obs_len else {
+                    call_errs.push(SoR2Diagnostic::new(
+                        DiagnosticCode::E004,
+                        format!(
+                            "--infer-obs-param `{}` on `{}` lacks a traced matrix/vector length in TraceArtifact",
+                            param.r_name, func.r_name
+                        ),
+                        filename,
+                        param.span,
+                        source,
+                        Some("Ensure the example trace passes an observation matrix or vector for this parameter.".to_owned()),
+                    ));
+                    continue;
+                };
+                if let Some(m) = common_m {
+                    if len != m {
+                        return Err(vec![SoR2Diagnostic::new(
+                            DiagnosticCode::E004,
+                            format!(
+                                "--infer-obs-param `{}` on `{}` has traced length {len}, mismatching earlier observation count {m}",
+                                param.r_name, func.r_name
+                            ),
+                            filename,
+                            param.span,
+                            source,
+                            Some("All --infer-obs-param inputs must share the same observation count m.".to_owned()),
+                        )]);
+                    }
+                } else {
+                    common_m = Some(len);
+                }
+            }
+            if call_errs.is_empty()
+                && let Some(m_k) = common_m
+            {
+                if m_k >= 2 {
+                    if best_call.is_none_or(|(best_m, _)| m_k > best_m) {
+                        best_call = Some((m_k, call_idx));
+                    }
+                } else {
+                    last_errs.push(SoR2Diagnostic::new(
+                        DiagnosticCode::E004,
+                        format!(
+                            "--infer-obs-param inputs on `{}` have traced observation count {m_k} < 2",
+                            func.r_name
+                        ),
+                        filename,
+                        func.span,
+                        source,
+                        Some("so-infer adapters require at least m >= 2 observations.".to_owned()),
+                    ));
+                }
+            } else {
+                last_errs = call_errs;
+            }
+        }
+        if let Some((obs_len, smoke_call_idx)) = best_call {
+            return Ok(Some(ResolvedObsParams {
+                indices,
+                obs_len,
+                smoke_call_idx,
+            }));
+        }
+        return Err(if last_errs.is_empty() {
+            vec![SoR2Diagnostic::new(
+                DiagnosticCode::E004,
+                format!(
+                    "--infer-obs-param inputs on `{}` had no traced call with m >= 2 observations",
+                    func.r_name
+                ),
+                filename,
+                func.span,
+                source,
+                Some("Provide a traced call with m >= 2 observations.".to_owned()),
+            )]
+        } else {
+            last_errs
+        });
+    }
+
+    // Automatic deterministic inference across ALL traced calls with `m_k >= 2`:
+    // intersect row-indexed parameters across multi-call traces (automatically disambiguating
+    // square `m == p` calls against larger `m > p` calls) and select the largest-`m` call for
+    // `smoke_call_idx` (ties broken by earliest call index).
+    let mut best_call: Option<(usize, usize)> = None;
+    let mut intersected: Option<Vec<usize>> = None;
+    for (call_idx, call) in calls.iter().enumerate() {
+        let Some(m_k) = infer_call_obs_len(func, call) else {
+            continue;
+        };
+        let call_indices: Vec<usize> = func
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, param)| {
+                if is_obs_param_type(&param.ty)
+                    && let Some(tv) = call.args.get(&param.r_name)
+                    && traced_obs_len(&param.ty, tv) == Some(m_k)
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if best_call.is_none_or(|(best_m, _)| m_k > best_m) {
+            best_call = Some((m_k, call_idx));
+        }
+        match &mut intersected {
+            None => intersected = Some(call_indices),
+            Some(acc) => acc.retain(|idx| call_indices.contains(idx)),
+        }
+    }
+
+    match (best_call, intersected) {
+        (Some((obs_len, smoke_call_idx)), Some(indices)) if !indices.is_empty() => {
+            Ok(Some(ResolvedObsParams {
+                indices,
+                obs_len,
+                smoke_call_idx,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn plan_infer_adapters(
+    module: &IrModule,
+    source: &str,
+    trace: &TraceArtifact,
+    cfg: &CodegenConfig,
+) -> Result<Vec<InferAdapterPlan>, Vec<SoR2Diagnostic>> {
+    let structs_map: HashMap<&str, &IrStruct> = module
+        .structs
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    let mut plans = Vec::new();
+    let mut explicit_errors = Vec::new();
+    let traced_fn_count = module
+        .functions
+        .iter()
+        .filter(|f| !trace.calls_for(&f.r_name).is_empty())
+        .count();
+
+    for (func_idx, func) in module.functions.iter().enumerate() {
+        let calls = trace.calls_for(&func.r_name);
+        if calls.is_empty() {
+            continue;
+        }
+        let obs_res = resolve_func_obs_params(
+            func,
+            &calls,
+            cfg.infer_obs_params.as_deref(),
+            &module.filename,
+            source,
+        );
+        let ResolvedObsParams {
+            indices: obs_param_indices,
+            obs_len,
+            smoke_call_idx,
+        } = match obs_res {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => continue,
+            Err(errs) => {
+                if traced_fn_count <= 1 {
+                    return Err(errs);
+                }
+                explicit_errors.extend(errs);
+                continue;
+            }
+        };
+
+        let path_a = match &func.return_ty {
+            IrType::Struct(sname) => structs_map.get(sname.as_str()).and_then(|st| {
+                if let (Some(est_field), Some(contrib_field)) = (
+                    find_struct_field(st, "estimate", &IrType::ScalarF64),
+                    find_struct_field(st, "contributions", &IrType::VecF64),
+                ) {
+                    Some(InferPathA::Scalar {
+                        est_field,
+                        contrib_field,
+                    })
+                } else if let (Some(coef_field), Some(contrib_field)) = (
+                    find_struct_field(st, "coef", &IrType::VecF64),
+                    find_struct_field(st, "contributions", &IrType::MatF64),
+                ) {
+                    Some(InferPathA::MultiCoef {
+                        coef_field,
+                        contrib_field,
+                    })
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+
+        let path_b = match &func.return_ty {
+            IrType::ScalarF64 => Some(InferPathB::DirectScalar),
+            IrType::Struct(sname) => structs_map.get(sname.as_str()).and_then(|st| {
+                find_struct_field(st, "estimate", &IrType::ScalarF64)
+                    .map(|est_field| InferPathB::StructScalar { est_field })
+                    .or_else(|| {
+                        find_struct_field(st, "coef", &IrType::VecF64)
+                            .map(|coef_field| InferPathB::StructCoef { coef_field })
+                    })
+            }),
+            _ => None,
+        };
+
+        if path_a.is_some() || path_b.is_some() {
+            plans.push(InferAdapterPlan {
+                func_idx,
+                obs_param_indices,
+                obs_len,
+                smoke_call_idx,
+                path_a,
+                path_b,
+            });
+        }
+    }
+
+    if !plans.is_empty() {
+        return Ok(plans);
+    }
+    if !explicit_errors.is_empty() {
+        return Err(explicit_errors);
+    }
+
+    let first_span = module
+        .functions
+        .first()
+        .map_or_else(Span::synthetic, |f| f.span);
+    Err(vec![SoR2Diagnostic::new(
+        DiagnosticCode::E004,
+        format!(
+            "`--infer-adapter` could not generate any `so-infer` adapter for `{}`: no traced function has both row-indexed observation inputs (m >= 2) and a supported return schema",
+            module.filename
+        ),
+        &module.filename,
+        first_span,
+        source,
+        Some(
+            "Provide a traced function with at least one MatF64/Vec* observation input (m >= 2) returning `f64`, `list(estimate = ..., [contributions = ...])`, or `list(coef = ..., [contributions = ...])`."
+                .to_owned(),
+        ),
+    )])
+}
+
+/// Validate `--infer-adapter` eligibility during [`crate::compile_r_to_rust`], returning
+/// structured [`SoR2Diagnostic`] errors if `--infer-obs-param` is invalid or zero functions qualify.
+pub(crate) fn validate_infer_adapters(
+    module: &IrModule,
+    source: &str,
+    trace: &TraceArtifact,
+    cfg: &CodegenConfig,
+) -> Result<(), Vec<SoR2Diagnostic>> {
+    let _ = plan_infer_adapters(module, source, trace, cfg)?;
+    Ok(())
+}
+
+fn non_colliding_name(func: &IrFunction, preferred: &str, fallback: &str) -> String {
+    if func.params.iter().any(|p| p.rust_name == preferred) {
+        fallback.to_owned()
+    } else {
+        preferred.to_owned()
+    }
+}
+
+fn emit_obs_len_checks(
+    out: &mut String,
+    func: &IrFunction,
+    obs_indices: &[usize],
+    len_var: &str,
+    ctx_prefix: &str,
+) {
+    for &idx in obs_indices {
+        let p = &func.params[idx];
+        match p.ty {
+            IrType::MatF64 => {
+                let _ = writeln!(out, "    if {}.nrows() != {len_var} {{", p.rust_name);
+                let _ = writeln!(
+                    out,
+                    "        return Err(so_core::SoError::DimensionMismatch {{ context: \"{ctx_prefix} {} rows\".to_owned(), expected: {len_var}, actual: {}.nrows() }});",
+                    p.rust_name, p.rust_name
+                );
+                let _ = writeln!(out, "    }}");
+            }
+            IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
+                let _ = writeln!(out, "    if {}.len() != {len_var} {{", p.rust_name);
+                let _ = writeln!(
+                    out,
+                    "        return Err(so_core::SoError::DimensionMismatch {{ context: \"{ctx_prefix} {} len\".to_owned(), expected: {len_var}, actual: {}.len() }});",
+                    p.rust_name, p.rust_name
+                );
+                let _ = writeln!(out, "    }}");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_gathered_call_args(
+    out: &mut String,
+    func: &IrFunction,
+    obs_set: &HashSet<usize>,
+    idx_vec_var: &str,
+    var_prefix: &str,
+    indent: &str,
+) -> String {
+    let mut args = Vec::with_capacity(func.params.len());
+    for (p_idx, p) in func.params.iter().enumerate() {
+        if obs_set.contains(&p_idx) {
+            let local_var = format!("{var_prefix}_{}", p.rust_name);
+            match p.ty {
+                IrType::MatF64 => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}let {local_var} = so_linalg::Mat::from_fn({idx_vec_var}.len(), {}.ncols(), |__r, __c| {}[({idx_vec_var}[__r], __c)]);",
+                        p.rust_name, p.rust_name
+                    );
+                    args.push(format!("{local_var}.as_ref()"));
+                }
+                IrType::VecF64 => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}let {local_var}: Vec<f64> = {idx_vec_var}.iter().map(|&__r| {}[__r]).collect();",
+                        p.rust_name
+                    );
+                    args.push(format!("&{local_var}"));
+                }
+                IrType::VecI64 => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}let {local_var}: Vec<i64> = {idx_vec_var}.iter().map(|&__r| {}[__r]).collect();",
+                        p.rust_name
+                    );
+                    args.push(format!("&{local_var}"));
+                }
+                IrType::VecBool => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}let {local_var}: Vec<bool> = {idx_vec_var}.iter().map(|&__r| {}[__r]).collect();",
+                        p.rust_name
+                    );
+                    args.push(format!("&{local_var}"));
+                }
+                _ => args.push(p.rust_name.clone()),
+            }
+        } else {
+            args.push(p.rust_name.clone());
+        }
+    }
+    args.join(", ")
+}
+
+fn emit_infer_adapter(
+    out: &mut String,
+    module: &IrModule,
+    cfg: &CodegenConfig,
+    plan: &InferAdapterPlan,
+) {
+    let func = &module.functions[plan.func_idx];
+    let params_sig: Vec<String> = func
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.rust_name, rust_param_type(&p.ty)))
+        .collect();
+    let params_fwd: Vec<String> = func.params.iter().map(|p| p.rust_name.clone()).collect();
+    let obs_set: HashSet<usize> = plan.obs_param_indices.iter().copied().collect();
+
+    // Path A: First-order composable `so_infer::Estimate` wrapper (only when explicit `contributions` exists).
+    if let Some(path_a) = &plan.path_a {
+        let rows_arg = non_colliding_name(func, "rows", "so_infer_rows");
+        match path_a {
+            InferPathA::Scalar {
+                est_field,
+                contrib_field,
+            } => {
+                let adapter_name = format!("{}_estimate", func.rust_name);
+                let _ = writeln!(
+                    out,
+                    "/// Composable `so-infer` [`so_infer::Estimate`] adapter for [`{}`].",
+                    func.rust_name
+                );
+                let _ = writeln!(out, "///");
+                let _ = writeln!(out, "/// # Errors");
+                let _ = writeln!(out, "///");
+                let _ = writeln!(
+                    out,
+                    "/// Returns [`so_core::SoError::DimensionMismatch`] on row-count mismatch or propagates estimator and [`so_infer::Estimate::from_contributions`] errors."
+                );
+                let _ = writeln!(
+                    out,
+                    "pub fn {adapter_name}({rows_arg}: &so_infer::Rows, {}) -> so_core::SoResult<so_infer::Estimate> {{",
+                    params_sig.join(", ")
+                );
+                let _ = writeln!(out, "    let __m = {rows_arg}.len();");
+                emit_obs_len_checks(out, func, &plan.obs_param_indices, "__m", &adapter_name);
+                let _ = writeln!(
+                    out,
+                    "    let __out = {}({})?;",
+                    func.rust_name,
+                    params_fwd.join(", ")
+                );
+                let _ = writeln!(
+                    out,
+                    "    so_infer::Estimate::from_contributions({rows_arg}, __out.{est_field}, &__out.{contrib_field}, \"{}:{}\")",
+                    cfg.module_name, func.rust_name
+                );
+                let _ = writeln!(out, "}}");
+                let _ = writeln!(out);
+            }
+            InferPathA::MultiCoef {
+                coef_field,
+                contrib_field,
+            } => {
+                let adapter_name = format!("{}_estimate_coef", func.rust_name);
+                let coef_idx_arg = non_colliding_name(func, "coef_index", "so_infer_coef_index");
+                let _ = writeln!(
+                    out,
+                    "/// Composable `so-infer` [`so_infer::Estimate`] adapter for coefficient `{coef_idx_arg}` of [`{}`].",
+                    func.rust_name
+                );
+                let _ = writeln!(out, "///");
+                let _ = writeln!(out, "/// # Errors");
+                let _ = writeln!(out, "///");
+                let _ = writeln!(
+                    out,
+                    "/// Returns [`so_core::SoError::InvalidInput`] if `{coef_idx_arg}` is out of bounds, [`so_core::SoError::DimensionMismatch`] on shape mismatch, or propagates estimator and [`so_infer::Estimate::from_contributions`] errors."
+                );
+                let _ = writeln!(
+                    out,
+                    "pub fn {adapter_name}({rows_arg}: &so_infer::Rows, {}, {coef_idx_arg}: usize) -> so_core::SoResult<so_infer::Estimate> {{",
+                    params_sig.join(", ")
+                );
+                let _ = writeln!(out, "    let __m = {rows_arg}.len();");
+                emit_obs_len_checks(out, func, &plan.obs_param_indices, "__m", &adapter_name);
+                let _ = writeln!(
+                    out,
+                    "    let __out = {}({})?;",
+                    func.rust_name,
+                    params_fwd.join(", ")
+                );
+                let _ = writeln!(out, "    let __p = __out.{coef_field}.len();");
+                let _ = writeln!(out, "    if {coef_idx_arg} >= __p {{");
+                let _ = writeln!(
+                    out,
+                    "        return Err(so_core::SoError::InvalidInput(format!(\"{adapter_name}: coef_index {{{coef_idx_arg}}} out of bounds for {{__p}} coefficient(s)\")));"
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(out, "    if __out.{contrib_field}.nrows() != __m {{");
+                let _ = writeln!(
+                    out,
+                    "        return Err(so_core::SoError::DimensionMismatch {{ context: \"{adapter_name} contributions rows\".to_owned(), expected: __m, actual: __out.{contrib_field}.nrows() }});"
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(out, "    if __out.{contrib_field}.ncols() != __p {{");
+                let _ = writeln!(
+                    out,
+                    "        return Err(so_core::SoError::DimensionMismatch {{ context: \"{adapter_name} contributions cols\".to_owned(), expected: __p, actual: __out.{contrib_field}.ncols() }});"
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(
+                    out,
+                    "    so_core::validate_finite_slice(\"{coef_field}\", &__out.{coef_field})?;"
+                );
+                let _ = writeln!(
+                    out,
+                    "    so_linalg::validate_finite_mat(\"{contrib_field}\", __out.{contrib_field}.as_ref())?;"
+                );
+                let _ = writeln!(out, "    let mut __signed = Vec::with_capacity(__m);");
+                let _ = writeln!(out, "    for __i in 0..__m {{");
+                let _ = writeln!(
+                    out,
+                    "        __signed.push(__out.{contrib_field}[(__i, {coef_idx_arg})]);"
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(
+                    out,
+                    "    so_infer::Estimate::from_contributions({rows_arg}, __out.{coef_field}[{coef_idx_arg}], &__signed, format!(\"{}:{}[{{{coef_idx_arg}}}]\") )",
+                    cfg.module_name, func.rust_name
+                );
+                let _ = writeln!(out, "}}");
+                let _ = writeln!(out);
+            }
+        }
+    }
+
+    // Path B: Paired `so_infer::ResamplingPlan` bootstrap wrapper with centered LOO/LOCO jackknife deltas.
+    if let Some(path_b) = &plan.path_b {
+        let adapter_name = format!("{}_bootstrap_with_plan", func.rust_name);
+        let plan_arg = non_colliding_name(func, "plan", "so_infer_plan");
+        let is_joint = matches!(path_b, InferPathB::StructCoef { .. });
+        let ret_ty = if is_joint {
+            "so_infer::BootstrapJointEstimate"
+        } else {
+            "so_infer::BootstrapEstimate"
+        };
+
+        let _ = writeln!(
+            out,
+            "/// Paired `so-infer` [`so_infer::ResamplingPlan`] bootstrap adapter for [`{}`].",
+            func.rust_name
+        );
+        let _ = writeln!(out, "///");
+        let _ = writeln!(out, "/// # Errors");
+        let _ = writeln!(out, "///");
+        let _ = writeln!(
+            out,
+            "/// Returns [`so_core::SoError::DimensionMismatch`] on row-count mismatch, or propagates the deterministic smallest-index failing replicate error."
+        );
+        let _ = writeln!(
+            out,
+            "pub fn {adapter_name}({plan_arg}: &so_infer::ResamplingPlan, {}) -> so_core::SoResult<{ret_ty}> {{",
+            params_sig.join(", ")
+        );
+        let _ = writeln!(out, "    let __m = {plan_arg}.n_units();");
+        emit_obs_len_checks(out, func, &plan.obs_param_indices, "__m", &adapter_name);
+
+        let extract_expr = |call_str: &str| -> String {
+            match path_b {
+                InferPathB::DirectScalar => call_str.to_owned(),
+                InferPathB::StructScalar { est_field } => format!("({call_str}).{est_field}"),
+                InferPathB::StructCoef { coef_field } => format!("({call_str}).{coef_field}"),
+            }
+        };
+
+        let full_call = format!("{}({})?", func.rust_name, params_fwd.join(", "));
+        let _ = writeln!(out, "    let __theta_hat = {};", extract_expr(&full_call));
+        if is_joint {
+            let _ = writeln!(out, "    let __p = __theta_hat.len();");
+            let _ = writeln!(out, "    if __p == 0 {{");
+            let _ = writeln!(
+                out,
+                "        return Err(so_core::SoError::InvalidInput(\"{adapter_name}: estimator returned empty coefficient vector\".to_owned()));"
+            );
+            let _ = writeln!(out, "    }}");
+        }
+
+        let _ = writeln!(out, "    let __n_boot = {plan_arg}.n_replicates();");
+        let _ = writeln!(
+            out,
+            "    let mut __idx_buf: Vec<usize> = Vec::with_capacity(__m);"
+        );
+        if is_joint {
+            let _ = writeln!(
+                out,
+                "    let mut __reps_flat: Vec<f64> = Vec::with_capacity(__n_boot * __p);"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    let mut __replicates: Vec<f64> = Vec::with_capacity(__n_boot);"
+            );
+        }
+
+        let _ = writeln!(out, "    for __b in 0..__n_boot {{");
+        let _ = writeln!(
+            out,
+            "        {plan_arg}.draw_replicate_indices(__b, &mut __idx_buf)?;"
+        );
+        let boot_args =
+            emit_gathered_call_args(out, func, &obs_set, "__idx_buf", "__boot", "        ");
+        let boot_call = format!("{}({boot_args})?", func.rust_name);
+        let _ = writeln!(out, "        let __rep = {};", extract_expr(&boot_call));
+        if is_joint {
+            let _ = writeln!(out, "        if __rep.len() != __p {{");
+            let _ = writeln!(
+                out,
+                "            return Err(so_core::SoError::DimensionMismatch {{ context: format!(\"{adapter_name} replicate {{__b}} coef len\"), expected: __p, actual: __rep.len() }});"
+            );
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        __reps_flat.extend_from_slice(&__rep);");
+        } else {
+            let _ = writeln!(out, "        __replicates.push(__rep);");
+        }
+        let _ = writeln!(out, "    }}");
+
+        // Centered LOO (`IidUnits`) / LOCO (`OneWayCluster`, G >= 3) jackknife deltas.
+        let _ = writeln!(
+            out,
+            "    let __jackknife_deltas = match {plan_arg}.scheme() {{"
+        );
+        let _ = writeln!(out, "        so_infer::ResamplingScheme::IidUnits => {{");
+        let cap_iid = if is_joint { "__m * __p" } else { "__m" };
+        let _ = writeln!(
+            out,
+            "            let mut __deltas = Vec::with_capacity({cap_iid});"
+        );
+        let _ = writeln!(
+            out,
+            "            let mut __sub_idx = Vec::with_capacity(__m.saturating_sub(1));"
+        );
+        let _ = writeln!(out, "            let mut __jk_ok = true;");
+        let _ = writeln!(out, "            for __drop_u in 0..__m {{");
+        let _ = writeln!(out, "                __sub_idx.clear();");
+        let _ = writeln!(out, "                for __r in 0..__m {{");
+        let _ = writeln!(out, "                    if __r != __drop_u {{");
+        let _ = writeln!(out, "                        __sub_idx.push(__r);");
+        let _ = writeln!(out, "                    }}");
+        let _ = writeln!(out, "                }}");
+        let jk_iid_args =
+            emit_gathered_call_args(out, func, &obs_set, "__sub_idx", "__jk", "                ");
+        emit_jk_delta_update(out, func, path_b, &jk_iid_args, "                ");
+        let _ = writeln!(out, "                if !__jk_ok {{ break; }}");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(
+            out,
+            "            if __jk_ok {{ Some(__deltas) }} else {{ None }}"
+        );
+        let _ = writeln!(out, "        }}");
+
+        let _ = writeln!(
+            out,
+            "        so_infer::ResamplingScheme::OneWayCluster => {{"
+        );
+        let _ = writeln!(
+            out,
+            "            if let Some(__g_cnt) = {plan_arg}.jackknife_units() {{"
+        );
+        let cap_loco = if is_joint { "__g_cnt * __p" } else { "__g_cnt" };
+        let _ = writeln!(
+            out,
+            "                let mut __deltas = Vec::with_capacity({cap_loco});"
+        );
+        let _ = writeln!(out, "                let mut __keep = vec![true; __m];");
+        let _ = writeln!(
+            out,
+            "                let mut __sub_idx = Vec::with_capacity(__m);"
+        );
+        let _ = writeln!(out, "                let mut __jk_ok = true;");
+        let _ = writeln!(out, "                for __drop_g in 0..__g_cnt {{");
+        let _ = writeln!(
+            out,
+            "                    let Some(__members) = {plan_arg}.cluster_members(__drop_g) else {{ __jk_ok = false; break; }};"
+        );
+        let _ = writeln!(
+            out,
+            "                    for &__r in __members {{ __keep[__r] = false; }}"
+        );
+        let _ = writeln!(out, "                    __sub_idx.clear();");
+        let _ = writeln!(
+            out,
+            "                    for (__r, &__kept) in __keep.iter().enumerate() {{ if __kept {{ __sub_idx.push(__r); }} }}"
+        );
+        let _ = writeln!(
+            out,
+            "                    for &__r in __members {{ __keep[__r] = true; }}"
+        );
+        let _ = writeln!(
+            out,
+            "                    if __sub_idx.is_empty() {{ __jk_ok = false; break; }}"
+        );
+        let jk_loco_args = emit_gathered_call_args(
+            out,
+            func,
+            &obs_set,
+            "__sub_idx",
+            "__jk",
+            "                    ",
+        );
+        emit_jk_delta_update(out, func, path_b, &jk_loco_args, "                    ");
+        let _ = writeln!(out, "                    if !__jk_ok {{ break; }}");
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(
+            out,
+            "                if __jk_ok {{ Some(__deltas) }} else {{ None }}"
+        );
+        let _ = writeln!(out, "            }} else {{");
+        let _ = writeln!(out, "                None");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(
+            out,
+            "        so_infer::ResamplingScheme::TimeBlock(_) => None,"
+        );
+        let _ = writeln!(out, "    }};");
+
+        if is_joint {
+            let _ = writeln!(
+                out,
+                "    so_infer::BootstrapJointEstimate::from_replicates_with_deltas({plan_arg}.clone(), __theta_hat, __reps_flat, __jackknife_deltas, None)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    so_infer::BootstrapEstimate::from_replicates_with_deltas({plan_arg}.clone(), __theta_hat, __replicates, __jackknife_deltas)"
+            );
+        }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+}
+
+fn emit_jk_delta_update(
+    out: &mut String,
+    func: &IrFunction,
+    path_b: &InferPathB,
+    jk_args: &str,
+    indent: &str,
+) {
+    let _ = writeln!(out, "{indent}match {}({jk_args}) {{", func.rust_name);
+    match path_b {
+        InferPathB::DirectScalar => {
+            let _ = writeln!(out, "{indent}    Ok(__v) => {{");
+            let _ = writeln!(out, "{indent}        let __d = __v - __theta_hat;");
+            let _ = writeln!(
+                out,
+                "{indent}        if __d.is_finite() {{ __deltas.push(__d); }} else {{ __jk_ok = false; }}"
+            );
+            let _ = writeln!(out, "{indent}    }}");
+        }
+        InferPathB::StructScalar { est_field } => {
+            let _ = writeln!(out, "{indent}    Ok(__out) => {{");
+            let _ = writeln!(
+                out,
+                "{indent}        let __d = __out.{est_field} - __theta_hat;"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}        if __d.is_finite() {{ __deltas.push(__d); }} else {{ __jk_ok = false; }}"
+            );
+            let _ = writeln!(out, "{indent}    }}");
+        }
+        InferPathB::StructCoef { coef_field } => {
+            let _ = writeln!(
+                out,
+                "{indent}    Ok(__out) if __out.{coef_field}.len() == __p => {{"
+            );
+            let _ = writeln!(out, "{indent}        for __j in 0..__p {{");
+            let _ = writeln!(
+                out,
+                "{indent}            let __d = __out.{coef_field}[__j] - __theta_hat[__j];"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}            if __d.is_finite() {{ __deltas.push(__d); }} else {{ __jk_ok = false; break; }}"
+            );
+            let _ = writeln!(out, "{indent}        }}");
+            let _ = writeln!(out, "{indent}    }}");
+        }
+    }
+    let _ = writeln!(out, "{indent}    _ => {{ __jk_ok = false; }}");
+    let _ = writeln!(out, "{indent}}}");
+}
+
+fn emit_infer_adapter_smoke_tests(
+    out: &mut String,
+    module: &IrModule,
+    trace: &TraceArtifact,
+    cfg: &CodegenConfig,
+    infer_plans: &[InferAdapterPlan],
+) {
+    for (plan_idx, plan) in infer_plans.iter().enumerate() {
+        let func = &module.functions[plan.func_idx];
+        let calls = trace.calls_for(&func.r_name);
+        let Some(smoke_call) = calls.get(plan.smoke_call_idx).copied() else {
+            continue;
+        };
+        let test_name = if plan_idx == 0 {
+            "oracle_so_infer_adapter_smoke".to_owned()
+        } else {
+            format!("oracle_so_infer_adapter_smoke_{}", func.rust_name)
+        };
+        let _ = writeln!(out, "    #[test]");
+        let _ = writeln!(out, "    fn {test_name}() -> so_core::SoResult<()> {{");
+        let mut call_args = Vec::with_capacity(func.params.len());
+        for param in &func.params {
+            let arg_var = format!("arg_{}", param.rust_name);
+            if let Some(tv) = smoke_call.args.get(&param.r_name) {
+                emit_traced_binding(out, &arg_var, &param.ty, tv);
+            } else {
+                emit_default_binding(out, &arg_var, &param.ty);
+            }
+            match param.ty {
+                IrType::MatF64 => call_args.push(arg_var),
+                IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
+                    call_args.push(format!("&{arg_var}"));
+                }
+                IrType::ScalarStr | IrType::Formula => {
+                    call_args.push(format!("{arg_var}.as_str()"));
+                }
+                _ => call_args.push(arg_var),
+            }
+        }
+        let args_str = call_args.join(", ");
+        let _ = writeln!(
+            out,
+            "        let __ids: Vec<i64> = (0..{} as i64).collect();",
+            plan.obs_len
+        );
+        let _ = writeln!(
+            out,
+            "        let __sample = so_infer::Sample::new(&__ids, None)?;"
+        );
+        let _ = writeln!(out, "        let __rows = __sample.rows();");
+
+        if let Some(path_a) = &plan.path_a {
+            let _ = writeln!(
+                out,
+                "        let __hc0 = so_infer::InferenceRequest::new(so_infer::InferenceVcov::Hc0);"
+            );
+            match path_a {
+                InferPathA::Scalar { .. } => {
+                    let _ = writeln!(
+                        out,
+                        "        let __est = {}_estimate(&__rows, {args_str})?;",
+                        func.rust_name
+                    );
+                }
+                InferPathA::MultiCoef { .. } => {
+                    let _ = writeln!(
+                        out,
+                        "        let __est = {}_estimate_coef(&__rows, {args_str}, 0)?;",
+                        func.rust_name
+                    );
+                }
+            }
+            let _ = writeln!(out, "        let __inf = __est.infer(&__hc0)?;");
+            let _ = writeln!(out, "        assert!(__inf.estimate.is_finite());");
+            let _ = writeln!(out, "        let __rep = __est.evidence(&__hc0)?;");
+            let _ = writeln!(
+                out,
+                "        assert_eq!(__rep.schema_version, so_infer::EVIDENCE_SCHEMA_VERSION);"
+            );
+        }
+
+        if let Some(path_b) = &plan.path_b {
+            let _ = writeln!(
+                out,
+                "        let __plan = so_infer::ResamplingPlan::iid(&__rows, 25, 202605)?;"
+            );
+            let _ = writeln!(
+                out,
+                "        let __bs_raw = {}_bootstrap_with_plan(&__plan, {args_str})?;",
+                func.rust_name
+            );
+            if matches!(path_b, InferPathB::StructCoef { .. }) {
+                let _ = writeln!(out, "        let __bs = __bs_raw.component(0)?;");
+            } else {
+                let _ = writeln!(out, "        let __bs = __bs_raw;");
+            }
+            let _ = writeln!(out, "        assert!(__bs.std_error().is_finite());");
+            let _ = writeln!(
+                out,
+                "        let __ci = __bs.ci(so_infer::BootstrapCiMethod::Percentile, 0.95)?;"
+            );
+            let _ = writeln!(
+                out,
+                "        if __bs.status() == so_infer::BootstrapStatus::Ok {{ assert!(__ci.is_some()); }}"
+            );
+            let _ = writeln!(
+                out,
+                "        let __rep_bs = __bs.evidence(\"{}:{}\", so_infer::BootstrapCiMethod::Percentile, 0.95)?;",
+                cfg.module_name, func.rust_name
+            );
+            let _ = writeln!(
+                out,
+                "        assert_eq!(__rep_bs.schema_version, so_infer::EVIDENCE_SCHEMA_VERSION);"
+            );
+        }
+
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+    }
+}
+
+#[cfg(test)]
+mod infer_adapter_tests {
+    use indexmap::IndexMap;
+
+    use crate::tracer::TracedFloat;
+    use crate::{
+        CodegenConfig, DiagnosticCode, TraceArtifact, TracedCall, TracedValue, compile_r_to_rust,
+    };
+
+    fn make_trace(
+        func: &str,
+        args: Vec<(&str, TracedValue)>,
+        result: TracedValue,
+    ) -> TraceArtifact {
+        let mut arg_map = IndexMap::new();
+        for (k, v) in args {
+            arg_map.insert(k.to_owned(), v);
+        }
+        let mut trace = TraceArtifact::empty("test.R", "offline-test");
+        trace.calls.push(TracedCall {
+            function: func.to_owned(),
+            args: arg_map,
+            result,
+        });
+        trace
+    }
+
+    #[test]
+    fn infer_adapter_rejects_unqualified_and_invalid_obs_params_with_e004() {
+        // 1. Scalar-only function with zero observation-indexed inputs -> hard E004.
+        let src_scalar = "add_one <- function(a) { a + 1.0 }\n";
+        let tr_scalar = make_trace(
+            "add_one",
+            vec![(
+                "a",
+                TracedValue::ScalarF64 {
+                    value: TracedFloat(2.0),
+                },
+            )],
+            TracedValue::ScalarF64 {
+                value: TracedFloat(3.0),
+            },
+        );
+        let cfg = CodegenConfig {
+            emit_infer_adapter: true,
+            ..CodegenConfig::default()
+        };
+        let diags = compile_r_to_rust(src_scalar, "add_one.R", &tr_scalar, &cfg)
+            .expect_err("scalar-only target must fail --infer-adapter loudly");
+        assert!(diags.iter().any(|d| d.code == DiagnosticCode::E004));
+
+        // 2. Invalid --infer-obs-param name -> hard E004.
+        let src_mean = "my_mean <- function(y) { sum(y) / length(y) }\n";
+        let tr_mean = make_trace(
+            "my_mean",
+            vec![(
+                "y",
+                TracedValue::VecF64 {
+                    len: 4,
+                    values: vec![
+                        TracedFloat(1.0),
+                        TracedFloat(2.0),
+                        TracedFloat(3.0),
+                        TracedFloat(4.0),
+                    ],
+                },
+            )],
+            TracedValue::ScalarF64 {
+                value: TracedFloat(2.5),
+            },
+        );
+        let cfg_bad_param = CodegenConfig {
+            emit_infer_adapter: true,
+            infer_obs_params: Some(vec!["missing_param".to_owned()]),
+            ..CodegenConfig::default()
+        };
+        let diags_bad = compile_r_to_rust(src_mean, "my_mean.R", &tr_mean, &cfg_bad_param)
+            .expect_err("unknown --infer-obs-param must fail loudly");
+        assert!(diags_bad.iter().any(|d| d.code == DiagnosticCode::E004));
+
+        // 3. Disambiguating m == p square trace via explicit --infer-obs-param:
+        //    `X` (3x3) and `y` (len 3) are observation-indexed, while `w` (len 3) is forwarded unchanged!
+        let src_sq = "sq_est <- function(X, y, w) {\n  sum(as.vector(X %*% w) * y)\n}\n";
+        let tr_sq = make_trace(
+            "sq_est",
+            vec![
+                (
+                    "X",
+                    TracedValue::MatF64 {
+                        nrow: 3,
+                        ncol: 3,
+                        data: vec![TracedFloat(1.0); 9],
+                    },
+                ),
+                (
+                    "y",
+                    TracedValue::VecF64 {
+                        len: 3,
+                        values: vec![TracedFloat(1.0), TracedFloat(2.0), TracedFloat(3.0)],
+                    },
+                ),
+                (
+                    "w",
+                    TracedValue::VecF64 {
+                        len: 3,
+                        values: vec![TracedFloat(0.2), TracedFloat(0.3), TracedFloat(0.5)],
+                    },
+                ),
+            ],
+            TracedValue::ScalarF64 {
+                value: TracedFloat(6.0),
+            },
+        );
+        let cfg_sq = CodegenConfig {
+            emit_infer_adapter: true,
+            infer_obs_params: Some(vec!["X".to_owned(), "y".to_owned()]),
+            ..CodegenConfig::default()
+        };
+        let art = compile_r_to_rust(src_sq, "sq_est.R", &tr_sq, &cfg_sq)
+            .expect("explicit --infer-obs-param must disambiguate m == p trace");
+        assert!(
+            art.rust_source
+                .contains("pub fn sq_est_bootstrap_with_plan")
+        );
+        assert!(art.rust_source.contains("let __boot_x ="));
+        assert!(art.rust_source.contains("let __boot_y: Vec<f64> ="));
+        assert!(
+            !art.rust_source.contains("__boot_w"),
+            "non-observation vector `w` must not be resampled when excluded from infer_obs_params"
+        );
+        // Never emits Path A Estimate wrapper when `contributions` is absent!
+        assert!(!art.rust_source.contains("sq_est_estimate"));
+        assert!(
+            art.oracle_test_source
+                .contains("fn oracle_so_infer_adapter_smoke")
+        );
+    }
+
+    #[test]
+    fn infer_adapter_path_a1_scalar_contributions_emits_estimate_and_bootstrap() {
+        let src = r#"
+mean_with_ic <- function(y) {
+  m <- sum(y) / length(y)
+  c_vec <- (y - m) / length(y)
+  list(estimate = m, contributions = c_vec)
+}
+"#;
+        let tr = make_trace(
+            "mean_with_ic",
+            vec![(
+                "y",
+                TracedValue::VecF64 {
+                    len: 4,
+                    values: vec![
+                        TracedFloat(1.0),
+                        TracedFloat(2.0),
+                        TracedFloat(4.0),
+                        TracedFloat(5.0),
+                    ],
+                },
+            )],
+            TracedValue::ListStruct {
+                fields: IndexMap::from([
+                    (
+                        "estimate".to_owned(),
+                        TracedValue::ScalarF64 {
+                            value: TracedFloat(3.0),
+                        },
+                    ),
+                    (
+                        "contributions".to_owned(),
+                        TracedValue::VecF64 {
+                            len: 4,
+                            values: vec![
+                                TracedFloat(-0.5),
+                                TracedFloat(-0.25),
+                                TracedFloat(0.25),
+                                TracedFloat(0.5),
+                            ],
+                        },
+                    ),
+                ]),
+            },
+        );
+        let cfg = CodegenConfig {
+            module_name: "mean_ic".to_owned(),
+            emit_infer_adapter: true,
+            ..CodegenConfig::default()
+        };
+        let art = compile_r_to_rust(src, "mean_with_ic.R", &tr, &cfg)
+            .expect("Path A1 + Path B2 compilation must succeed");
+        assert!(art.rust_source.contains("pub fn mean_with_ic_estimate("));
+        assert!(
+            art.rust_source
+                .contains("so_infer::Estimate::from_contributions(")
+        );
+        assert!(
+            art.rust_source
+                .contains("pub fn mean_with_ic_bootstrap_with_plan(")
+        );
+        assert!(
+            art.oracle_test_source
+                .contains("fn oracle_so_infer_adapter_smoke()")
+        );
+    }
+
+    #[test]
+    fn infer_adapter_round1_regressions_override_vec_i64_option_multicall_and_joint_nan() {
+        // 1. `--override grp=vec_i64` on R-traced VecF64 + Formula parameter:
+        //    `grp` must be resampled in BOTH auto and explicit `--infer-obs-param` modes,
+        //    and oracle test bindings must emit valid `Vec<i64>` and `String` (never `0.0_f64`).
+        let src_grp = r#"
+grp_mean <- function(y, grp, spec) {
+  s <- 0.0
+  for (i in seq_len(length(y))) {
+    if (grp[i] == 1L) {
+      s <- s + y[i]
+    }
+  }
+  s / length(y)
+}
+"#;
+        let tr_grp = make_trace(
+            "grp_mean",
+            vec![
+                (
+                    "y",
+                    TracedValue::VecF64 {
+                        len: 4,
+                        values: vec![
+                            TracedFloat(1.0),
+                            TracedFloat(2.0),
+                            TracedFloat(3.0),
+                            TracedFloat(4.0),
+                        ],
+                    },
+                ),
+                (
+                    "grp",
+                    TracedValue::VecF64 {
+                        len: 4,
+                        values: vec![
+                            TracedFloat(1.0),
+                            TracedFloat(1.0),
+                            TracedFloat(2.0),
+                            TracedFloat(2.0),
+                        ],
+                    },
+                ),
+                (
+                    "spec",
+                    TracedValue::Formula {
+                        text: "y ~ grp".to_owned(),
+                    },
+                ),
+            ],
+            TracedValue::ScalarF64 {
+                value: TracedFloat(0.75),
+            },
+        );
+        let mut overrides = crate::TypeOverrides::default();
+        overrides.insert_spec("grp=vec_i64").expect("override");
+
+        for explicit in [None, Some(vec!["y".to_owned(), "grp".to_owned()])] {
+            let cfg = CodegenConfig {
+                emit_infer_adapter: true,
+                overrides: overrides.clone(),
+                infer_obs_params: explicit,
+                ..CodegenConfig::default()
+            };
+            let art = compile_r_to_rust(src_grp, "grp_mean.R", &tr_grp, &cfg)
+                .expect("override vec_i64 + Formula must compile cleanly");
+            assert!(
+                art.rust_source.contains("let __boot_grp: Vec<i64> ="),
+                "grp must be resampled in Path B bootstrap"
+            );
+            assert!(
+                art.rust_source.contains("let __jk_grp: Vec<i64> ="),
+                "grp must be resampled in LOO/LOCO jackknife"
+            );
+            assert!(
+                art.oracle_test_source
+                    .contains("let arg_grp: Vec<i64> = vec![1_i64, 1_i64, 2_i64, 2_i64];")
+            );
+            assert!(
+                art.oracle_test_source
+                    .contains("let arg_spec: String = \"y ~ grp\".to_owned();")
+            );
+        }
+
+        // 2. Nullable `Option<_>` parameter (unified from NULL + VecF64) rejected with E004
+        //    under `--infer-adapter`, while normal oracle test emits valid `None`/`Some(...)`.
+        let src_opt = r#"
+w_mean <- function(y, w) {
+  sum(y) / length(y)
+}
+"#;
+        let mut tr_opt = TraceArtifact::empty("w_mean.R", "offline-test");
+        tr_opt.calls.push(TracedCall {
+            function: "w_mean".to_owned(),
+            args: IndexMap::from([
+                (
+                    "y".to_owned(),
+                    TracedValue::VecF64 {
+                        len: 4,
+                        values: vec![TracedFloat(1.0); 4],
+                    },
+                ),
+                ("w".to_owned(), TracedValue::Null),
+            ]),
+            result: TracedValue::ScalarF64 {
+                value: TracedFloat(1.0),
+            },
+        });
+        tr_opt.calls.push(TracedCall {
+            function: "w_mean".to_owned(),
+            args: IndexMap::from([
+                (
+                    "y".to_owned(),
+                    TracedValue::VecF64 {
+                        len: 4,
+                        values: vec![TracedFloat(1.0); 4],
+                    },
+                ),
+                (
+                    "w".to_owned(),
+                    TracedValue::VecF64 {
+                        len: 4,
+                        values: vec![TracedFloat(0.25); 4],
+                    },
+                ),
+            ]),
+            result: TracedValue::ScalarF64 {
+                value: TracedFloat(1.0),
+            },
+        });
+        let diags_opt = compile_r_to_rust(
+            src_opt,
+            "w_mean.R",
+            &tr_opt,
+            &CodegenConfig {
+                emit_infer_adapter: true,
+                ..CodegenConfig::default()
+            },
+        )
+        .expect_err("Option<_> param must fail --infer-adapter with E004");
+        assert!(diags_opt.iter().any(|d| d.code == DiagnosticCode::E004));
+
+        let art_opt_plain =
+            compile_r_to_rust(src_opt, "w_mean.R", &tr_opt, &CodegenConfig::default())
+                .expect("plain codegen with Option<_> must emit valid oracle bindings");
+        assert!(
+            art_opt_plain
+                .oracle_test_source
+                .contains("let arg_w: Option<&[f64]> = None;")
+        );
+        assert!(
+            art_opt_plain
+                .oracle_test_source
+                .contains("let arg_w = Some(arg_w_inner.as_slice());")
+        );
+
+        // 3a. Multi-call trace: calls[0] has m=1, calls[1] is square 3x3 (m==p with beta_init len 3),
+        //     calls[2] is 6x3 (beta_init still len 3). Automatic mode must:
+        //     - NOT fail on calls[0] (m=1),
+        //     - intersect obs_param_indices across m>=2 calls -> {X, y} ONLY (excluding beta_init!),
+        //     - select calls[2] (m=6) for `oracle_so_infer_adapter_smoke`.
+        // 3b. MultiCoef Path A must validate full `coef` and `contributions` finiteness up front!
+        let src_multi = r#"
+multi_est <- function(X, y, beta_init) {
+  n <- nrow(X)
+  p <- ncol(X)
+  C <- matrix(0.0, nrow = n, ncol = p)
+  list(coef = beta_init, contributions = C)
+}
+"#;
+        let mut tr_multi = TraceArtifact::empty("multi_est.R", "offline-test");
+        for nrows in [1usize, 3, 6] {
+            tr_multi.calls.push(TracedCall {
+                function: "multi_est".to_owned(),
+                args: IndexMap::from([
+                    (
+                        "X".to_owned(),
+                        TracedValue::MatF64 {
+                            nrow: nrows,
+                            ncol: 3,
+                            data: vec![TracedFloat(1.0); nrows * 3],
+                        },
+                    ),
+                    (
+                        "y".to_owned(),
+                        TracedValue::VecF64 {
+                            len: nrows,
+                            values: vec![TracedFloat(2.0); nrows],
+                        },
+                    ),
+                    (
+                        "beta_init".to_owned(),
+                        TracedValue::VecF64 {
+                            len: 3,
+                            values: vec![TracedFloat(0.1), TracedFloat(0.2), TracedFloat(0.3)],
+                        },
+                    ),
+                ]),
+                result: TracedValue::ListStruct {
+                    fields: IndexMap::from([
+                        (
+                            "coef".to_owned(),
+                            TracedValue::VecF64 {
+                                len: 3,
+                                values: vec![TracedFloat(0.1), TracedFloat(0.2), TracedFloat(0.3)],
+                            },
+                        ),
+                        (
+                            "contributions".to_owned(),
+                            TracedValue::MatF64 {
+                                nrow: nrows,
+                                ncol: 3,
+                                data: vec![TracedFloat(0.0); nrows * 3],
+                            },
+                        ),
+                    ]),
+                },
+            });
+        }
+        let art_multi = compile_r_to_rust(
+            src_multi,
+            "multi_est.R",
+            &tr_multi,
+            &CodegenConfig {
+                emit_infer_adapter: true,
+                ..CodegenConfig::default()
+            },
+        )
+        .expect("multi-call trace with m=1 first and m==p disambiguation must succeed");
+        assert!(art_multi.rust_source.contains("let __boot_x ="));
+        assert!(art_multi.rust_source.contains("let __boot_y: Vec<f64> ="));
+        assert!(
+            !art_multi.rust_source.contains("__boot_beta_init"),
+            "beta_init (fixed len 3 across m=3 and m=6) must not be resampled"
+        );
+        assert!(
+            art_multi
+                .oracle_test_source
+                .contains("let __ids: Vec<i64> = (0..6 as i64).collect();"),
+            "smoke test must select m=6 call, not m=1 or m=3"
+        );
+        assert!(
+            art_multi
+                .rust_source
+                .contains("so_core::validate_finite_slice(\"coef\", &__out.coef)?;")
+        );
+        assert!(art_multi.rust_source.contains(
+            "so_linalg::validate_finite_mat(\"contributions\", __out.contributions.as_ref())?;"
+        ));
     }
 }

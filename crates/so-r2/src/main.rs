@@ -35,10 +35,13 @@ USAGE:
   so-r2 translate <estimator.R> [--trace <trace.json> | --example <example.R>]
         [--override <name=type>]... [-o <out.rs>] [--test-out <test.rs>]
         [--ad-mode auto|forward|reverse|fd] [--require-ad] [--rtol <f64>] [--atol <f64>]
+        [--infer-adapter] [--infer-obs-param <name>]...
   so-r2 absorb <estimator.R> --example <example.R> --into <target.rs> [--test-into <test.rs>]
         [--override <name=type>]... [--ad-mode auto|forward|reverse|fd] [--require-ad] [--dry-run]
+        [--infer-adapter] [--infer-obs-param <name>]...
   so-r2 verify <estimator.R> [--example <example.R> | --trace <trace.json>]
-        [--override <name=type>]... [--ad-mode auto|forward|reverse|fd] [--require-ad]",
+        [--override <name=type>]... [--ad-mode auto|forward|reverse|fd] [--require-ad]
+        [--infer-adapter] [--infer-obs-param <name>]...",
     );
 }
 
@@ -169,6 +172,11 @@ fn cmd_translate(args: &[String]) -> Result<(), SoR2Error> {
                 })?;
             }
             "--require-ad" => cfg.require_ad = true,
+            "--infer-adapter" => cfg.emit_infer_adapter = true,
+            "--infer-obs-param" => {
+                let name = next_val(args, &mut i, "--infer-obs-param")?.to_owned();
+                cfg.infer_obs_params.get_or_insert_with(Vec::new).push(name);
+            }
             "--rustfmt" => cfg.run_rustfmt = true,
             "--rtol" => {
                 let raw = next_val(args, &mut i, "--rtol")?;
@@ -269,6 +277,11 @@ fn cmd_absorb(args: &[String]) -> Result<(), SoR2Error> {
                 })?;
             }
             "--require-ad" => cfg.require_ad = true,
+            "--infer-adapter" => cfg.emit_infer_adapter = true,
+            "--infer-obs-param" => {
+                let name = next_val(args, &mut i, "--infer-obs-param")?.to_owned();
+                cfg.infer_obs_params.get_or_insert_with(Vec::new).push(name);
+            }
             "--dry-run" => dry_run = true,
             flag if flag.starts_with('-') => {
                 return Err(SoR2Error::InvalidArgument(format!("unknown flag `{flag}`")));
@@ -392,6 +405,11 @@ fn cmd_verify(args: &[String]) -> Result<(), SoR2Error> {
                 })?;
             }
             "--require-ad" => cfg.require_ad = true,
+            "--infer-adapter" => cfg.emit_infer_adapter = true,
+            "--infer-obs-param" => {
+                let name = next_val(args, &mut i, "--infer-obs-param")?.to_owned();
+                cfg.infer_obs_params.get_or_insert_with(Vec::new).push(name);
+            }
             "--rtol" => {
                 let raw = next_val(args, &mut i, "--rtol")?;
                 cfg.rtol = raw

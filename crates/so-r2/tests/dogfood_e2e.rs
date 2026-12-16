@@ -457,5 +457,411 @@ fn cli_binary_smoke_trace_translate_absorb_and_verify() {
     let verify_stdout = String::from_utf8_lossy(&st.stdout);
     assert!(verify_stdout.contains("so-r2 verify PASS"));
 
+    // 5. translate + verify with `--infer-adapter --infer-obs-param X --infer-obs-param y`
+    let infer_out_rs = work_dir.join("ols_simple_infer.rs");
+    let infer_test_rs = work_dir.join("ols_simple_infer_test.rs");
+    let st = Command::new(bin)
+        .args([
+            "translate",
+            est_path.to_str().expect("utf8"),
+            "--trace",
+            trace_path.to_str().expect("utf8"),
+            "--infer-adapter",
+            "--infer-obs-param",
+            "X",
+            "--infer-obs-param",
+            "y",
+            "-o",
+            infer_out_rs.to_str().expect("utf8"),
+            "--test-out",
+            infer_test_rs.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run so-r2 translate --infer-adapter");
+    assert!(
+        st.status.success(),
+        "so-r2 translate --infer-adapter failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let infer_src = fs::read_to_string(&infer_out_rs).expect("read infer adapter output");
+    assert!(infer_src.contains("pub fn ols_simple_bootstrap_with_plan"));
+    assert!(!infer_src.contains("ols_simple_estimate"));
+
+    let st = Command::new(bin)
+        .args([
+            "verify",
+            est_path.to_str().expect("utf8"),
+            "--trace",
+            trace_path.to_str().expect("utf8"),
+            "--infer-adapter",
+            "--infer-obs-param",
+            "X",
+            "--infer-obs-param",
+            "y",
+        ])
+        .output()
+        .expect("run so-r2 verify --infer-adapter");
+    assert!(
+        st.status.success(),
+        "so-r2 verify --infer-adapter failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
     let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn dogfood_live_r_poisson_qmle_infer_adapter_sandwich_and_bootstrap_parity() {
+    let estimator_r = r#"
+# Canonical Poisson log-link QMLE returning explicit m x p signed contributions.
+poisson_qmle <- function(X, y) {
+  p <- ncol(X)
+  init_beta <- rep(0.0, p)
+  nll <- function(beta) {
+    eta <- as.vector(X %*% beta)
+    sum(exp(eta) - y * eta)
+  }
+  fit <- optim(par = init_beta, fn = nll, method = "BFGS", control = list(reltol = 1e-13))
+  beta <- fit$par
+  mu <- exp(as.vector(X %*% beta))
+  XtWX <- crossprod(X, sweep(X, 1, mu, "*"))
+  bread_inv <- solve(XtWX)
+  scores <- sweep(X, 1, y - mu, "*")
+  contributions <- scores %*% bread_inv
+  list(
+    coef = beta,
+    neg_loglik = fit$value,
+    contributions = contributions
+  )
+}
+"#;
+
+    let example_r = r#"
+set.seed(202605)
+n <- 48L
+x1 <- seq(-1.5, 1.5, length.out = n)
+x2 <- sin(seq(0.2, 4.8, length.out = n))
+X <- cbind(1.0, x1, x2)
+mu_true <- exp(0.4 + 0.65 * x1 - 0.45 * x2)
+y <- as.numeric(rpois(n, lambda = mu_true))
+res <- poisson_qmle(X, y)
+"#;
+
+    let trace = trace_r_sources(
+        estimator_r,
+        "poisson_qmle.R",
+        example_r,
+        "poisson_qmle_example.R",
+        &TracerConfig::default(),
+    )
+    .expect("live R trace of poisson_qmle must succeed");
+
+    assert_eq!(trace.calls.len(), 1);
+    assert_eq!(trace.calls[0].function, "poisson_qmle");
+
+    let cfg = CodegenConfig {
+        module_name: "poisson_qmle".to_owned(),
+        ad_mode: AutodiffMode::Auto,
+        require_ad: true,
+        rtol: 1e-5,
+        atol: 1e-6,
+        emit_infer_adapter: true,
+        ..CodegenConfig::default()
+    };
+    let artifact = compile_r_to_rust(estimator_r, "poisson_qmle.R", &trace, &cfg)
+        .expect("compile poisson_qmle.R with ReverseGraph AD and --infer-adapter");
+
+    assert_eq!(artifact.ad_strategy_used, Some(AutodiffMode::ReverseGraph));
+    assert!(artifact.diagnostics.is_empty());
+    assert!(artifact.rust_source.contains("#![forbid(unsafe_code)]"));
+    assert!(artifact.rust_source.contains("so_autodiff::GraphBuilder"));
+    assert!(
+        artifact
+            .rust_source
+            .contains("pub fn poisson_qmle_estimate_coef(")
+    );
+    assert!(
+        artifact
+            .rust_source
+            .contains("pub fn poisson_qmle_bootstrap_with_plan(")
+    );
+    assert!(
+        artifact
+            .oracle_test_source
+            .contains("fn oracle_so_infer_adapter_smoke()")
+    );
+    assert!(!artifact.rust_source.contains(".unwrap("));
+    assert!(!artifact.rust_source.contains(".expect("));
+    assert!(!artifact.rust_source.contains("panic!("));
+
+    // Query authoritative live R `stats::glm` + `sandwich::{vcovHC, NeweyWest}` on the exact same dataset.
+    let r_oracle_script = r#"
+set.seed(202605)
+n <- 48L
+x1 <- seq(-1.5, 1.5, length.out = n)
+x2 <- sin(seq(0.2, 4.8, length.out = n))
+X <- cbind(1.0, x1, x2)
+mu_true <- exp(0.4 + 0.65 * x1 - 0.45 * x2)
+y <- as.numeric(rpois(n, lambda = mu_true))
+g <- stats::glm(y ~ x1 + x2, family = stats::poisson(), control = stats::glm.control(epsilon = 1e-12))
+if (requireNamespace("sandwich", quietly = TRUE)) {
+  se_hc0 <- sqrt(diag(sandwich::vcovHC(g, type = "HC0")))[2]
+  se_hac3 <- sqrt(diag(sandwich::NeweyWest(g, lag = 3, prewhite = FALSE, adjust = FALSE)))[2]
+} else {
+  mu <- stats::fitted(g)
+  bread_inv <- solve(crossprod(X, sweep(X, 1, mu, "*")))
+  c1 <- (sweep(X, 1, y - mu, "*") %*% bread_inv)[, 2]
+  se_hc0 <- sqrt(sum(c1^2))
+  v_hac <- sum(c1^2)
+  for (l in 1:3) v_hac <- v_hac + 2 * (1 - l / 4) * sum(c1[(l + 1):n] * c1[1:(n - l)])
+  se_hac3 <- sqrt(v_hac)
+}
+cat(sprintf("%.17g %.17g %.17g\n", unname(stats::coef(g)[2]), unname(se_hc0), unname(se_hac3)))
+"#;
+    let r_out = Command::new("Rscript")
+        .args(["--vanilla", "-e", r_oracle_script])
+        .output()
+        .expect("run live R glm/sandwich oracle");
+    assert!(
+        r_out.status.success(),
+        "live R glm/sandwich oracle failed: {}",
+        String::from_utf8_lossy(&r_out.stderr)
+    );
+    let r_stdout = String::from_utf8_lossy(&r_out.stdout);
+    let nums: Vec<f64> = r_stdout
+        .split_whitespace()
+        .map(|tok| tok.parse::<f64>().expect("parse R oracle f64"))
+        .collect();
+    assert_eq!(nums.len(), 3, "unexpected R oracle output: {r_stdout}");
+    let (r_beta1, r_se_hc0, r_se_hac3) = (nums[0], nums[1], nums[2]);
+
+    let (x_nrow, x_ncol, x_vals) = match trace.calls[0].args.get("X") {
+        Some(so_r2::TracedValue::MatF64 { nrow, ncol, data }) => (
+            *nrow,
+            *ncol,
+            data.iter()
+                .map(|v| so_r2::format_f64_lit(v.0))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        other => panic!("unexpected X arg: {other:?}"),
+    };
+    let y_vals = match trace.calls[0].args.get("y") {
+        Some(so_r2::TracedValue::VecF64 { values, .. }) => values
+            .iter()
+            .map(|v| so_r2::format_f64_lit(v.0))
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => panic!("unexpected y arg: {other:?}"),
+    };
+
+    let parity_test_mod = format!(
+        r#"
+#[cfg(test)]
+mod sandwich_and_bootstrap_parity {{
+    use super::*;
+
+    #[test]
+    fn infer_adapter_matches_live_r_glm_sandwich_and_paired_bca() -> so_core::SoResult<()> {{
+        let x_data = vec![{x_vals}];
+        let x = so_linalg::mat_ref_col_major(&x_data, {x_nrow}, {x_ncol})?;
+        let y = vec![{y_vals}];
+        let ids: Vec<i64> = (0..{x_nrow} as i64).collect();
+        let ts: Vec<i64> = (0..{x_nrow} as i64).map(|t| 100 + 5 * t).collect();
+        // Unbalanced interleaved clusters (8 clusters of sizes 4..=9) spanning x1 so every
+        // variable-M*(b) OneWayCluster replicate and LOCO jackknife is well-conditioned!
+        let clusters: Vec<i64> = (0..{x_nrow})
+            .map(|i| match i % 11 {{
+                0 | 1 => 0,
+                2 | 3 => 1,
+                4 => 2,
+                5 | 6 => 3,
+                7 => 4,
+                8 => 5,
+                9 => 6,
+                _ => 7,
+            }})
+            .collect();
+        let sample = so_infer::Sample::new(&ids, Some(&clusters))?.with_time_axis(&ts)?;
+        let rows = sample.rows();
+
+        // Path A: Estimate matches live R stats::glm + sandwich::vcovHC(HC0) + sandwich::NeweyWest(lag=3)!
+        let est_b1 = poisson_qmle_estimate_coef(&rows, x, &y, 1)?;
+        let inf_hc0 = est_b1.infer(&so_infer::InferenceRequest::new(so_infer::InferenceVcov::Hc0))?;
+        let inf_hac3 = est_b1.infer(&so_infer::InferenceRequest::new(
+            so_infer::InferenceVcov::Hac(so_infer::HacSpec::newey_west(3)),
+        ))?;
+
+        let r_beta1 = {r_beta1_lit};
+        let r_se_hc0 = {r_se_hc0_lit};
+        let r_se_hac3 = {r_se_hac3_lit};
+        assert!((inf_hc0.estimate - r_beta1).abs() < 1e-5);
+        assert!((inf_hc0.std_error.expect("hc0 se") - r_se_hc0).abs() < 1e-5);
+        assert!((inf_hac3.std_error.expect("hac3 se") - r_se_hac3).abs() < 1e-5);
+
+        let rep_fo = est_b1.evidence(&so_infer::InferenceRequest::new(
+            so_infer::InferenceVcov::Hac(so_infer::HacSpec::newey_west(3)),
+        ))?;
+        let json_fo = serde_json::to_string(&rep_fo).expect("serialize first-order EvidenceReport");
+        let rt_fo: so_infer::EvidenceReport =
+            serde_json::from_str(&json_fo).expect("roundtrip first-order EvidenceReport");
+        assert_eq!(rt_fo.schema_version, so_infer::EVIDENCE_SCHEMA_VERSION);
+
+        // Path B: Paired ResamplingPlan (IID + unbalanced OneWayCluster) BCa & EvidenceReport round-trip!
+        for plan in [
+            so_infer::ResamplingPlan::iid(&rows, 59, 202605)?,
+            so_infer::ResamplingPlan::one_way_cluster(&rows, 59, 202605)?,
+        ] {{
+            let joint = poisson_qmle_bootstrap_with_plan(&plan, x, &y)?;
+            let b0 = joint.component(0)?;
+            let b1 = joint.component(1)?;
+            let b2 = joint.component(2)?;
+            let diff = b1.try_sub(&b2)?;
+            let ci_diff = diff
+                .ci(so_infer::BootstrapCiMethod::Bca, 0.95)?
+                .expect("paired diff BCa");
+            assert!(ci_diff.lower < diff.estimate() && diff.estimate() < ci_diff.upper);
+
+            let denom_pos = b0.shift(2.0)?;
+            let ratio = b1.try_div(&denom_pos)?;
+            let ci_ratio = ratio
+                .ci(so_infer::BootstrapCiMethod::Bca, 0.95)?
+                .expect("paired ratio BCa");
+            assert!(ci_ratio.lower < ratio.estimate() && ratio.estimate() < ci_ratio.upper);
+
+            let rep_bs = ratio.evidence("b1 / (b0 + 2)", so_infer::BootstrapCiMethod::Bca, 0.95)?;
+            let json_bs = serde_json::to_string(&rep_bs).expect("serialize bootstrap EvidenceReport");
+            let rt_bs: so_infer::EvidenceReport =
+                serde_json::from_str(&json_bs).expect("roundtrip bootstrap EvidenceReport");
+            assert_eq!(rt_bs.schema_version, so_infer::EVIDENCE_SCHEMA_VERSION);
+        }}
+
+        Ok(())
+    }}
+}}
+"#,
+        r_beta1_lit = so_r2::format_f64_lit(r_beta1),
+        r_se_hc0_lit = so_r2::format_f64_lit(r_se_hc0),
+        r_se_hac3_lit = so_r2::format_f64_lit(r_se_hac3),
+    );
+
+    let combined = format!(
+        "{}\n{}\n{}\n",
+        artifact.rust_source, artifact.oracle_test_source, parity_test_mod
+    );
+    compile_and_run_generated_rust("dogfood_poisson_qmle_infer_adapter", &combined);
+}
+
+#[test]
+fn infer_adapter_round1_compiled_rustc_override_vec_i64_and_joint_nan() {
+    // 1. Live-compiled `--override grp=vec_i64 --infer-adapter` with R-traced VecF64 `grp`
+    //    and `Formula` parameter: must compile under `rustc --edition 2024 --test -D warnings`
+    //    and resample `grp` jointly with `y` (never pairing resampled `y` with un-resampled `grp`).
+    let src_grp = r#"
+grp_mean <- function(y, grp, spec) {
+  s <- 0.0
+  n <- length(y)
+  for (i in seq_len(n)) {
+    if (grp[i] == 1L) {
+      s <- s + y[i]
+    }
+  }
+  list(estimate = s / n, spec = spec)
+}
+"#;
+    let ex_grp = r#"
+y <- c(10.0, 12.0, 1.0, 2.0, 11.0, 13.0)
+grp <- c(1, 1, 2, 2, 1, 1)
+grp_mean(y, grp, y ~ grp)
+"#;
+    let tr_grp = trace_r_sources(
+        src_grp,
+        "grp_mean.R",
+        ex_grp,
+        "grp_mean_ex.R",
+        &TracerConfig::default(),
+    )
+    .expect("trace grp_mean");
+    let mut overrides = so_r2::TypeOverrides::default();
+    overrides.insert_spec("grp=vec_i64").expect("override");
+    let art_grp = compile_r_to_rust(
+        src_grp,
+        "grp_mean.R",
+        &tr_grp,
+        &CodegenConfig {
+            module_name: "grp_mean".to_owned(),
+            overrides,
+            emit_infer_adapter: true,
+            ..CodegenConfig::default()
+        },
+    )
+    .expect("compile grp_mean with --override grp=vec_i64 --infer-adapter");
+    let combined_grp = format!("{}\n{}\n", art_grp.rust_source, art_grp.oracle_test_source);
+    compile_and_run_generated_rust("infer_adapter_override_vec_i64", &combined_grp);
+
+    // 2. Live-compiled `MultiCoef` adapter rejects partially-NaN joint fit `[1.25, NaN]` even
+    //    when caller queries `coef_index = 0`!
+    let src_nan = r#"
+joint_fit <- function(X, y) {
+  n <- nrow(X)
+  p <- ncol(X)
+  b0 <- mean(y)
+  b1 <- ifelse(y[1] < 0.0, 0.0 / 0.0, mean(y) * 2.0)
+  C <- matrix(0.0, nrow = n, ncol = p)
+  for (i in seq_len(n)) {
+    C[i, 1] <- (y[i] - b0) / n
+    C[i, 2] <- (y[i] - b0) / n
+  }
+  list(coef = c(b0, b1), contributions = C)
+}
+"#;
+    let ex_nan = r#"
+X <- cbind(1.0, c(1.0, 2.0, 3.0, 4.0))
+y <- c(1.0, 2.0, 3.0, 4.0)
+joint_fit(X, y)
+"#;
+    let tr_nan = trace_r_sources(
+        src_nan,
+        "joint_fit.R",
+        ex_nan,
+        "joint_fit_ex.R",
+        &TracerConfig::default(),
+    )
+    .expect("trace joint_fit");
+    let art_nan = compile_r_to_rust(
+        src_nan,
+        "joint_fit.R",
+        &tr_nan,
+        &CodegenConfig {
+            module_name: "joint_fit".to_owned(),
+            emit_infer_adapter: true,
+            ..CodegenConfig::default()
+        },
+    )
+    .expect("compile joint_fit with --infer-adapter");
+    let nan_test = r#"
+#[cfg(test)]
+mod joint_nan_guard_tests {
+    use super::*;
+
+    #[test]
+    fn estimate_coef_rejects_partial_nan_in_other_coef() -> so_core::SoResult<()> {
+        let x_data = vec![1.0_f64, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 4.0];
+        let x = so_linalg::mat_ref_col_major(&x_data, 4, 2)?;
+        // y[0] < 0 triggers `coef = [b0, NaN]`; querying coef_index = 0 MUST fail with NonFiniteInput!
+        let y_bad = vec![-1.0_f64, 2.0, 3.0, 4.0];
+        let s = so_infer::Sample::new(&[1, 2, 3, 4], None)?;
+        let rows = s.rows();
+        let err = joint_fit_estimate_coef(&rows, x, &y_bad, 0)
+            .expect_err("partial NaN in coef[1] must reject estimate_coef(..., 0)");
+        assert!(matches!(err, so_core::SoError::NonFiniteInput { .. }));
+        Ok(())
+    }
+}
+"#;
+    let combined_nan = format!(
+        "{}\n{}\n{}\n",
+        art_nan.rust_source, art_nan.oracle_test_source, nan_test
+    );
+    compile_and_run_generated_rust("infer_adapter_joint_nan_guard", &combined_nan);
 }

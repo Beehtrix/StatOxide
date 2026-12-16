@@ -1,7 +1,7 @@
 # Crate Specification: `so-r2` (Pure-Rust R-to-Rust Contributor Compiler)
 
 > [!NOTE]
-> **Implemented &amp; Verified (`0.4.0`, Ready for crates.io — `cargo install so-r2`):** `crates/so-r2` is implemented as StatOxide's 19th workspace crate (`surface` tier, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ dependencies) and passes **21/21** tests, including a **10-estimator mature-R 3-way triangulation suite** against live R (`stats`, `MASS`, `survival`) and native StatOxide domain crates. The optional standalone proc-macro helper (`so-r2-macros` / `r_kernel!`) remains a planned future companion.
+> **Implemented &amp; Verified (`0.4.0` baseline + Phase 5A `--infer-adapter` bridge):** `crates/so-r2` is implemented as StatOxide's `surface`-tier pure-Rust R-to-Rust compiler (`#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ dependencies) and passes **26/26** tests, including a **10-estimator mature-R 3-way triangulation suite** against live R (`stats`, `MASS`, `survival`) and native StatOxide domain crates plus opt-in `so-infer` adapter generation (`--infer-adapter` / `--infer-obs-param`). The optional standalone proc-macro helper (`so-r2-macros` / `r_kernel!`) remains a planned future companion.
 
 - **Tier:** `surface` (Rank 2, independent sibling of `statoxide` and `so-py`)
 - **Status:** Implemented &amp; Verified (`0.4.0`, ready for crates.io)
@@ -35,7 +35,7 @@
 - **Tier:** `surface` (`so-r2 = "surface"`).
 - **Independent Sibling:** `independent_siblings = ["statoxide", "so-py", "so-r2"]` — neither `statoxide` nor `so-py` may depend on `so-r2`, nor may `so-r2` depend on them.
 - **Safety &amp; Build Rules:** `#![forbid(unsafe_code)]` enforced in `[unsafe_audit] forbid_crates`; `"so-r2"` enforced in `[architecture] no_build_rs`; `crates/so-r2/src/lib.rs` enforced in `[strict_lint_ratchet] crates` (with CLI stdout/stderr reporting isolated strictly to `src/main.rs`).
-- **Lean Runtime Dependencies:** Production dependencies are strictly `so-core` plus pure-Rust permissive-license crates passing [deny.toml](../../../../deny.toml) (`indexmap`, `serde`, `serde_json`, `thiserror`) with a zero-dependency hand-parsed CLI in `src/main.rs` (no `faer`, `libm`, `pyo3`, `numpy`, or `libR`). Kernel and domain crates (`so-autodiff`, `so-dist`, `so-linalg`, `so-optim`, `so-special`, `so-reg`, `so-survival`, `so-multivar`, `so-tsa`) appear strictly as `[dev-dependencies]` for compiling and triangulating generated Rust artifacts in integration tests.
+- **Lean Runtime Dependencies:** Production dependencies are strictly `so-core` plus pure-Rust permissive-license crates passing [deny.toml](../../../../deny.toml) (`indexmap`, `serde`, `serde_json`, `thiserror`) with a zero-dependency hand-parsed CLI in `src/main.rs` (no `faer`, `libm`, `pyo3`, `numpy`, or `libR`). Kernel and domain crates (`so-autodiff`, `so-dist`, `so-infer`, `so-linalg`, `so-optim`, `so-special`, `so-reg`, `so-survival`, `so-multivar`, `so-tsa`) appear strictly as `[dev-dependencies]` for compiling and triangulating generated Rust artifacts in integration tests.
 
 ---
 
@@ -254,6 +254,8 @@ pub struct CodegenConfig {
     pub rtol: f64,
     pub atol: f64,
     pub run_rustfmt: bool,
+    pub emit_infer_adapter: bool,
+    pub infer_obs_params: Option<Vec<String>>,
 }
 
 pub struct GeneratedArtifact {
@@ -284,9 +286,18 @@ pub fn compile_r_to_rust(
 | Subcommand | Arguments | Behavior |
 | :--- | :--- | :--- |
 | `so-r2 trace` | `<estimator.R> --example <example.R> [-o\|--out <trace.json>] [--fn <name>] [--timeout-secs <n>] [--rscript <path>]` | Runs sandboxed `Rscript --vanilla` tracer; writes versioned JSON `TraceArtifact` (or prints JSON to stdout). |
-| `so-r2 translate` | `<estimator.R> [--trace <trace.json> \| --example <example.R>] [-o\|--out <out.rs>] [--test-out <test.rs>] [--module-name <name>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--rustfmt] [--rtol <f64>] [--atol <f64>]` | Runs Stages 2–5 offline from `trace.json` (or inline via `--example`); emits formatted Rust module + optional golden parity test + diagnostics summary. |
-| `so-r2 absorb` | `<estimator.R> --example <example.R> (--into <target.rs> \| --target-crate <crate> --module <name>) [--test-into <test.rs>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--dry-run]` | End-to-end contributor workflow: traces, translates, formats with `rustfmt`, writes module and parity test for human review, and prints exact `cargo test -p <crate>` &amp; `make check` steps. Never auto-commits. |
-| `so-r2 verify` | `<estimator.R> [--example <example.R> \| --trace <trace.json>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--rtol <f64>] [--atol <f64>]` | Traces or loads `TraceArtifact`, runs Stages 2–5, audits generated code for `#![forbid(unsafe_code)]` and zero `unwrap()`/`expect()`/`panic!`, and prints the verification summary. |
+| `so-r2 translate` | `<estimator.R> [--trace <trace.json> \| --example <example.R>] [-o\|--out <out.rs>] [--test-out <test.rs>] [--module-name <name>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--rustfmt] [--rtol <f64>] [--atol <f64>] [--infer-adapter] [--infer-obs-param <name>]...` | Runs Stages 2–5 offline from `trace.json` (or inline via `--example`); emits formatted Rust module (plus optional `so-infer` adapters when `--infer-adapter` is set), optional golden parity test, and diagnostics summary. |
+| `so-r2 absorb` | `<estimator.R> --example <example.R> (--into <target.rs> \| --target-crate <crate> --module <name>) [--test-into <test.rs>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--dry-run] [--infer-adapter] [--infer-obs-param <name>]...` | End-to-end contributor workflow: traces, translates, formats with `rustfmt`, writes module and parity test for human review, and prints exact `cargo test -p <crate>` &amp; `make check` steps. Never auto-commits. |
+| `so-r2 verify` | `<estimator.R> [--example <example.R> \| --trace <trace.json>] [--override <name=type>]... [--ad-mode auto\|forward\|reverse\|fd] [--require-ad] [--rtol <f64>] [--atol <f64>] [--infer-adapter] [--infer-obs-param <name>]...` | Traces or loads `TraceArtifact`, runs Stages 2–5, audits generated code for `#![forbid(unsafe_code)]` and zero `unwrap()`/`expect()`/`panic!`, and prints the verification summary. |
+
+### 4.2.1 Opt-In `so-infer` Adapter Bridge (`--infer-adapter`)
+
+When `CodegenConfig::emit_infer_adapter == true` (default `false`, preserving existing generated output byte-for-byte), `so-r2` emits composable [so-infer](../kernel/so-infer.md) wrappers with zero new production dependencies and zero guessed influence functions:
+
+- **Observation-parameter resolution:** When `--infer-obs-param <name>` is specified, every named parameter must exist on the traced function, have type `MatF64`/`VecF64`/`VecI64`/`VecBool`, and share a common traced observation count $m \ge 2$ (disambiguating square $m == p$ traces). Otherwise `so-r2` infers $m \ge 2$ deterministically from the first traced `MatF64` (or `Vec*`) argument and marks all matching-length observation arguments.
+- **Path A — First-Order `so_infer::Estimate` Wrapper:** Emitted strictly when the returned `list(...)` struct contains an explicit `contributions` field (`estimate: f64` + `contributions: Vec<f64>` -> `<fn>_estimate`; `coef: Vec<f64>` + `contributions: Mat<f64>` -> `<fn>_estimate_coef`), validating observation lengths and matrix dimensions before calling `so_infer::Estimate::from_contributions`. Never fabricates influence functions when `contributions` is absent.
+- **Path B — Paired `so_infer::ResamplingPlan` Bootstrap Wrapper:** Emitted as `<fn>_bootstrap_with_plan` for row-indexable estimators returning `f64`, `list(estimate = ...)`, or `list(coef = ...)`, replaying `plan.draw_replicate_indices` (supporting `IidUnits`, variable-$M^{*(b)}$ `OneWayCluster`, and `TimeBlock`) with deterministic smallest-index failure propagation and centered LOO/LOCO `jackknife_deltas`.
+- **Loud Diagnostic Rejection &amp; Smoke Tests:** Fails compilation with a hard `E004` `SoR2Diagnostic` when `--infer-adapter` finds zero qualifying functions or invalid `--infer-obs-param` specifications, and appends an offline `oracle_so_infer_adapter_smoke()` test to `oracle_parity_tests`.
 
 ### 4.3 Optional Prototype Proc-Macro Helper (`so-r2-macros` / `r_kernel!` — Planned)
 
@@ -295,21 +306,23 @@ pub fn compile_r_to_rust(
 
 ---
 
-## 5. Verified Test & 10-Estimator Mature-R 3-Way Triangulation Suite (`21/21`)
+## 5. Verified Test & 10-Estimator Mature-R 3-Way Triangulation Suite (`26/26`)
 
-`crates/so-r2` passes **21/21** Rust tests across three test suites:
+`crates/so-r2` passes **26/26** Rust tests across four test suites (`3` lib unit tests + `6` compiler unit tests + `6` live-R dogfood E2E tests + `11` mature-R 3-way triangulations):
 
-### 5.1 Compiler Unit, Diagnostic &amp; Hardening Suite (`crates/so-r2/tests/compiler_units.rs` — 6 Tests)
+### 5.1 Compiler Unit, Diagnostic &amp; Hardening Suite (`src/codegen.rs` + `crates/so-r2/tests/compiler_units.rs` — 9 Tests)
 - **Lexer/Parser:** Exact R operator precedence (right-associative `^`, `%*%`, `~`, `$`, nested brackets/slicing), comment preservation, and span-accurate diagnostics.
 - **Type Resolver &amp; IR:** Scalar vs. length-1 vector disambiguation, `--override` precedence, pattern-matched `softplus`/`logsumexp`/`crossprod`/`trace` fusion, loop scoping, SVD/`outer`/MAD scaling, recurrent-loop AD detection, and `W002` reverse-range warnings.
-- **Diagnostics &amp; Hygiene:** Exhaustive rejection of dynamic R (`eval`, `parse`, NSE, `<<-`), external CRAN calls, untraced parameters, and non-differentiable objectives under `--require-ad`; strict hygiene audit verifying `#![forbid(unsafe_code)]` and zero `unwrap()`/`expect()`/`panic!`.
+- **Diagnostics, `--infer-adapter` &amp; Hygiene:** Exhaustive rejection of dynamic R (`eval`, `parse`, NSE, `<<-`), external CRAN calls, untraced parameters, non-differentiable objectives under `--require-ad`, nullable `Option<_>` parameters under `--infer-adapter`, and invalid/unqualified `--infer-adapter` / `--infer-obs-param` targets (`E004`); explicit and multi-call $m == p$ disambiguation; `--override vec_i64` / `Formula` test binding parity; strict hygiene audit verifying `#![forbid(unsafe_code)]` and zero `unwrap()`/`expect()`/`panic!`.
 
-### 5.2 Live-R Dogfood End-to-End Suite (`crates/so-r2/tests/dogfood_e2e.rs` — 4 Tests)
+### 5.2 Live-R Dogfood End-to-End Suite (`crates/so-r2/tests/dogfood_e2e.rs` — 6 Tests)
 - Live `Rscript --vanilla` tracing, Stages 2–5 compilation, `rustc --edition 2024 --test -D warnings` compilation against workspace kernel rlibs, and execution across:
   1. Ridge regression (`< 1e-10` exact parity),
   2. Logistic MLE via unannotated `optim(..., gr = NULL)` &rarr; **`ReverseGraph`** (`GraphBuilder`) AD (`< 1e-7` parity),
-  3. Piecewise-smooth Huber MLE via unannotated `optim(..., gr = NULL)` &rarr; **`ForwardDual`** (`Dual`) AD, and
-  4. Full CLI binary smoke test covering `trace`, `translate`, `absorb`, and `verify`.
+  3. Piecewise-smooth Huber MLE via unannotated `optim(..., gr = NULL)` &rarr; **`ForwardDual`** (`Dual`) AD,
+  4. Full CLI binary smoke test covering `trace`, `translate`, `absorb`, `verify`, and `--infer-adapter --infer-obs-param`,
+  5. Canonical Poisson log-link QMLE (`optim(gr = NULL)` &rarr; **`ReverseGraph`** AD + `--infer-adapter`), verifying Path A `Estimate` parity against live R `stats::glm` + `sandwich::{vcovHC, NeweyWest}`, Path B paired IID &amp; unbalanced `OneWayCluster` BCa intervals, and `EvidenceReport` `serde_json` round-trips, and
+  6. Compiled `rustc --test -D warnings` `--override grp=vec_i64` + `Formula` resampling and partial-`NaN` joint-fit `estimate_coef` rejection regressions.
 
 ### 5.3 10-Estimator Mature-R 3-Way Triangulation Suite (`crates/so-r2/tests/ecosystem_triangulation.rs` — 11 Tests)
 Every triangulation runs on the exact same dataset comparing **(1) Live Mature R Ground Truth** (`stats`, `MASS`, `survival`, live R QML) vs. **(2) `so-r2` Compiled Rust** (zero annotations, compiled under `rustc --edition 2024 --test -D warnings` with strict hygiene checks) vs. **(3) Existing StatOxide Domain Crates**:

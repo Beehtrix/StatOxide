@@ -488,13 +488,62 @@ impl Rows {
         })
     }
 
-    /// Return the root sample's timestamps mapped into this selection's local row order,
-    /// or `None` if no [`Sample::with_time_axis`] was attached to the root sample.
-    pub(crate) fn time_axis_values(&self) -> Option<Vec<i64>> {
-        let root_ts = self.sample.time_axis()?;
-        Some(match &self.order {
-            RowOrder::Identity => root_ts.to_vec(),
-            RowOrder::Mapped(indices) => indices.iter().map(|&r| root_ts[r]).collect(),
+    /// Verify that the root [`Sample`] carries an attached [`Sample::with_time_axis`], that this
+    /// selection contains at least 2 observations, and that its local row order forms a strictly
+    /// increasing regular calendar grid ($\tau_k - \tau_{k-1} \equiv \Delta\tau > 0$ for all
+    /// $k = 1, \dots, m - 1$), returning the constant positive timestamp step $\Delta\tau$ as `u64`.
+    ///
+    /// Uses 128-bit signed differences (`i128`) internally so full-range `i64` timestamps
+    /// (including `[i64::MIN, i64::MAX]`, step `u64::MAX`) never overflow, while exposing zero
+    /// raw unit IDs or raw timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if no `TimeAxis` is attached or if timestamps in local
+    /// `Rows` order are non-increasing, duplicated, or irregularly spaced, or
+    /// [`SoError::InsufficientObservations`] if `self.len() < 2`.
+    pub fn validate_regular_time_axis(&self) -> SoResult<u64> {
+        let Some(root_ts) = self.sample.time_axis() else {
+            return Err(SoError::InvalidInput(
+                "regular time axis requires a Sample with an explicit TimeAxis; cross-sectional Sample rejected"
+                    .to_owned(),
+            ));
+        };
+        let m = self.len();
+        if m < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "Rows::validate_regular_time_axis".to_owned(),
+                required: 2,
+                actual: m,
+            });
+        }
+        let ts_at = |local_idx: usize| -> i64 {
+            match &self.order {
+                RowOrder::Identity => root_ts[local_idx],
+                RowOrder::Mapped(indices) => root_ts[indices[local_idx]],
+            }
+        };
+        let step = i128::from(ts_at(1)) - i128::from(ts_at(0));
+        if step <= 0 {
+            return Err(SoError::InvalidInput(format!(
+                "regular time axis requires strictly increasing timestamps; scrambled or duplicate timestamp at local index 1 (step={step})"
+            )));
+        }
+        for k in 2..m {
+            let dk = i128::from(ts_at(k)) - i128::from(ts_at(k - 1));
+            if dk <= 0 {
+                return Err(SoError::InvalidInput(format!(
+                    "regular time axis detected scrambled or duplicate timestamp at local index {k} (step={dk})"
+                )));
+            }
+            if dk != step {
+                return Err(SoError::InvalidInput(format!(
+                    "regular time axis detected gapped spacing at local index {k}: expected regular step {step}, got {dk}"
+                )));
+            }
+        }
+        u64::try_from(step).map_err(|_| {
+            SoError::InvalidInput(format!("regular time axis step {step} exceeds u64::MAX"))
         })
     }
 
@@ -866,6 +915,68 @@ mod tests {
         assert!(matches!(
             kept.verify_table_ids(&tbl_short, "id"),
             Err(SoError::DimensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_regular_time_axis_covers_full_i64_span_and_rejections() {
+        // 1. Regular step = 7 on full identity rows and every-other-row filtered selection (step = 14).
+        let ids = [10, 20, 30, 40, 50, 60];
+        let ts = [1000, 1007, 1014, 1021, 1028, 1035];
+        let s = Sample::new(&ids, None)
+            .unwrap()
+            .with_time_axis(&ts)
+            .unwrap();
+        assert_eq!(s.rows().validate_regular_time_axis().unwrap(), 7);
+        let evens = s
+            .rows()
+            .filter(&[true, false, true, false, true, false])
+            .unwrap();
+        assert_eq!(evens.validate_regular_time_axis().unwrap(), 14);
+
+        // 2. Full i64 range `[i64::MIN, i64::MAX]` yields `u64::MAX` via i128 subtraction.
+        let s_ext = Sample::new(&[1, 2], None)
+            .unwrap()
+            .with_time_axis(&[i64::MIN, i64::MAX])
+            .unwrap();
+        assert_eq!(s_ext.rows().validate_regular_time_axis().unwrap(), u64::MAX);
+
+        // 3. Rejects missing TimeAxis, < 2 rows, scrambled, duplicate, and gapped selections.
+        let s_no_ts = Sample::new(&ids, None).unwrap();
+        assert!(matches!(
+            s_no_ts.rows().validate_regular_time_axis(),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let one_row = s.select(&[10]).unwrap();
+        assert!(matches!(
+            one_row.validate_regular_time_axis(),
+            Err(SoError::InsufficientObservations {
+                required: 2,
+                actual: 1,
+                ..
+            })
+        ));
+
+        let scrambled = s.select(&[10, 30, 20, 40]).unwrap();
+        assert!(matches!(
+            scrambled.validate_regular_time_axis(),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let gapped = s.select(&[10, 20, 40]).unwrap();
+        assert!(matches!(
+            gapped.validate_regular_time_axis(),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let s_dup = Sample::new(&[1, 2, 3], None)
+            .unwrap()
+            .with_time_axis(&[10, 10, 20])
+            .unwrap();
+        assert!(matches!(
+            s_dup.rows().validate_regular_time_axis(),
+            Err(SoError::InvalidInput(_))
         ));
     }
 }

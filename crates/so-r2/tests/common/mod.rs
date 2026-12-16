@@ -20,7 +20,9 @@ fn ensure_kernel_crates_linked() {
     let _ = std::any::type_name::<so_dist::StudentT>();
     let _ = std::any::type_name::<so_autodiff::GraphBuilder>();
     let _ = std::any::type_name::<so_optim::LbfgsConfig>();
+    let _ = std::any::type_name::<so_infer::Sample>();
     let _ = std::any::type_name::<serde::de::value::Error>();
+    let _ = std::any::type_name::<serde_json::Value>();
 }
 
 fn parse_le_hex_u64(raw: &str) -> Option<u64> {
@@ -190,7 +192,9 @@ pub(crate) fn discover_kernel_rlibs() -> (Vec<PathBuf>, HashMap<String, PathBuf>
         "so_dist",
         "so_autodiff",
         "so_optim",
+        "so_infer",
         "serde",
+        "serde_json",
     ];
     let mut candidates: HashMap<String, Vec<(SystemTime, PathBuf)>> = HashMap::new();
 

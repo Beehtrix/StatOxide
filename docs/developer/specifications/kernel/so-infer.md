@@ -172,7 +172,7 @@ so_infer
                    draw_replicate_indices, draw_replicate_multiplicities}
   BootstrapEstimate::{from_replicates, from_replicates_with_deltas, plan, estimate,
                       replicates, jackknife_loo, status, replicate_mean, bias, std_error,
-                      ci, try_add, try_sub, try_mul, try_div, scale, shift,
+                      ci, try_add, try_sub, try_mul, try_div, scale, div_scalar, shift,
                       try_lincomb, try_zip_with}
   BootstrapJointEstimate::{from_replicates, from_replicates_with_deltas, plan, n_params,
                            estimates, replicates, jackknife_loo, col_names, vcov,
@@ -229,8 +229,9 @@ so_infer
   enum PosteriorIntervalKind { EqualTailed, ShortestHpd }
   PosteriorEstimate::{from_draws, plan, draws, n_chains, n_draws, label, status,
                       mean, median, sd, credible_interval, r_hat, ess_bulk,
-                      ess_tail, mcse_mean, mcse_sd, evidence, try_add, try_sub,
-                      try_mul, try_div, try_zip_with, try_lincomb}
+                      ess_tail, mcse_mean, mcse_sd, evidence, neg, shift, sub_scalar,
+                      rsub_scalar, scale, div_scalar, try_add, try_sub, try_mul, try_div,
+                      try_zip_with, try_lincomb}
   r_hat_chains, ess_bulk_chains, ess_tail_chains, ess_basic_matrix,
   mcse_mean_chains, mcse_sd_chains, eti_samples, hdi_samples
 
@@ -258,3 +259,15 @@ so_bayes
 - **Single-source-of-truth 1D chain diagnostics:** `so-infer` owns scale- and offset-invariant Vehtari et al. (2021) split rank-normalized $\hat{R}$ (with half-scaled folding when draws span `[-f64::MAX, +f64::MAX]`), FFT Bulk-ESS / Tail-ESS (`so_special::autocovariance_fft` equilibrated globally by exact power-of-two scaling), `ess_basic_matrix`, `mcse_mean`, `mcse_sd`, `eti_samples`, and overflow-safe Chen–Shao shortest contiguous `hdi_samples`. `so-bayes::diagnostics` delegates directly to `so-infer` with zero duplicated diagnostic logic.
 - **Bayesian ratio singularity guard:** `PosteriorEstimate::try_div` rejects any exact-zero denominator draw with `SoError::NumericalInstability` naming `(chain, draw)` (never dropping draws), and flags zero-straddling denominators (`min < 0 < max`, inducing Cauchy tails with undefined expectation/variance) as `PosteriorStatus::UnstableDenominator`, withholding `credible_interval`, `mcse_mean`, and `mcse_sd` (`Ok(None)`) while keeping `draws()`, `median()`, and `r_hat()` inspectable.
 - **Structured `EvidenceReport` (`serde`):** Materialized lazily with zero hot-path overhead on arithmetic. Enforces strictly disjoint `verified_checks` (mechanically verified runtime invariants) vs `unverified_assumptions` (untestable scientific/sampling responsibilities), emits finite JSON-safe floats across all fields (mapping non-finite split-$\hat{R}$ on stuck chains to `None` with a `Warning` diagnostic and rejecting overflowing SDs with `NumericalInstability`), and never serializes raw unit IDs, cluster IDs, timestamps, contributions, replicates, or posterior draw arrays.
+
+## 10. Phase 5A external independent estimator plugin contract
+
+External Rust crates outside the StatOxide workspace can build single-stage, multi-stage (`UpstreamPullback` + `GeneratedColumn`), paired resampling (`ResamplingPlan`), and Bayesian posterior (`PosteriorDrawPlan` + `PosteriorEstimate`) estimators by depending exclusively on `{so-core, so-linalg, so-special, so-infer}` with zero edits to any StatOxide domain crate:
+
+```text
+so_infer
+  Rows::validate_regular_time_axis(&self) -> SoResult<u64>
+```
+
+- **Zero-leakage regular time-axis check:** `Rows::validate_regular_time_axis` verifies in $O(m)$ time with zero heap allocations that an explicit `TimeAxis` is attached, `self.len() >= 2`, and timestamps in local `Rows` order are strictly increasing with constant positive spacing $\Delta\tau \in [1, \text{u64::MAX}]$ via `i128` differences (handling `[i64::MIN, i64::MAX]` -> `u64::MAX`) without exposing raw unit IDs or raw timestamps. `ResamplingPlan::new` (`TimeBlock`) delegates directly to this method.
+- **Compiler-enforced two-crate verification:** [phase5_external_plugin.rs](../../../../crates/statoxide/tests/phase5_external_plugin.rs) compiles a standalone `#![forbid(unsafe_code)]` external `rlib` (`ext_poisson_plugin`, canonical Poisson log-link QMLE Stage-1) linked strictly against `{so_core, so_linalg, so_special, so_infer}` (no domain crates in `--extern`), then links a downstream consumer binary composing it directly with unmodified `so-stats` and `so-reg` across training-sample score identities, counterfactual IRD/IRR, Stage-2 generated-regressor OLS, `HC0`/`CR0`/`HAC`/`DriscollKraay`, paired IID & cluster BCa bootstrap, Laplace posterior pairing, and `EvidenceReport` JSON round-trips.
