@@ -1,0 +1,48 @@
+name: Numerical / Statistical Bug
+description: Report a numerical inaccuracy, statistical contract mismatch, or unexpected boundary behavior.
+title: "[Numerical Bug]: "
+labels: ["numerical-bug"]
+body:
+  - type: input
+    id: crate_version
+    attributes:
+      label: Crate / package & version
+      description: Specify the StatOxide crate or language package and exact version (or commit SHA).
+      placeholder: "e.g., statoxide 0.5.0, so-infer 0.5.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: estimand_input
+    attributes:
+      label: Minimal synthetic input & call
+      description: Provide a minimal, self-contained synthetic input and call that reproduces the issue. Use synthetic data only — do not include private datasets or local file paths.
+      placeholder: "Minimal Rust, Python, or R reproduction using synthetic inputs..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_expected
+    attributes:
+      label: Observed output vs. independent reference & tolerance
+      description: Report the observed output, the expected result from an independent reference (R, SciPy, statsmodels, or closed-form identity), and the expected tolerance.
+      placeholder: |
+        Observed:
+        ...
+
+        Expected (R / SciPy / closed-form):
+        ...
+
+        Tolerance / discrepancy:
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: boundary_notes
+    attributes:
+      label: Conditioning / degeneracy / NaN / platform notes
+      description: Optional notes on ill-conditioning, rank deficiency, separation, NaN/Inf handling, OS/CPU architecture, or compiler/runtime versions.
+      placeholder: "Conditioning, degeneracy/separation details, NaN/Inf behavior, OS/arch, toolchain versions..."
+    validations:
+      required: false

@@ -1,0 +1,74 @@
+name: Downstream Integration / Feature Request
+description: Request a new capability, API adjustment, or integration contract for a downstream consumer.
+title: "[Downstream]: "
+labels: ["downstream"]
+body:
+  - type: input
+    id: downstream
+    attributes:
+      label: Downstream project / host
+      description: Optional name or context of the consuming project (e.g., Rust crate, Python pipeline, R package).
+      placeholder: "e.g., Rust crate, Python pipeline, or R package"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Target StatOxide crate(s)
+      description: Select the StatOxide crate(s) or language binding(s) relevant to this request.
+      multiple: true
+      options:
+        - so-infer
+        - so-tsa
+        - so-reg
+        - so-panel
+        - so-causal
+        - so-survival
+        - so-stats
+        - so-autodiff
+        - so-r2
+        - so-linalg/so-optim/so-special
+        - py-statoxide / r-statoxide
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Blocking severity
+      description: How strongly does this gap impact your downstream integration?
+      options:
+        - blocker — no clean workaround
+        - workaround-exists — slows down integration or duplicates code
+        - enhancement — nice to have
+    validations:
+      required: true
+
+  - type: textarea
+    id: math_contract
+    attributes:
+      label: Mathematical & statistical contract
+      description: Specify the exact estimand, degrees-of-freedom / lag / tie / boundary conventions, and expected failure semantics (e.g., explicit errors on rank deficiency, separation, or degenerate inputs).
+      placeholder: "Exact estimand, degrees-of-freedom / lag / tie conventions, boundary cases, and failure semantics..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: api_budget
+    attributes:
+      label: Expected API surface & resource budget
+      description: Provide a preferred Rust / Python / R signature sketch along with expected scale, latency, or memory constraints.
+      placeholder: "Preferred Rust/Python/R signature sketch, typical problem dimensions (n, p, B), and latency/memory constraints..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_oracle
+    attributes:
+      label: Minimal synthetic reproducible example & independent reference oracle
+      description: Include a minimal synthetic example and an independent reference oracle (R, SciPy, statsmodels, or a closed-form identity). Please use synthetic data only — do not include private datasets or local file paths.
+      placeholder: "Minimal synthetic example + R / SciPy / statsmodels / closed-form reference check..."
+    validations:
+      required: true
