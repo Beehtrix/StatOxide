@@ -1593,6 +1593,82 @@ impl BootstrapEstimate {
         ))
     }
 
+    /// Divide this estimate directly by a finite nonzero deterministic constant `divisor`.
+    ///
+    /// Performs direct `v / divisor` division across the point estimate, all replicates, and
+    /// stored jackknife vectors (rather than multiplying by `1.0 / divisor`) so subnormal
+    /// divisors such as `1e-315` do not spuriously overflow and normal divisions incur at most
+    /// a single IEEE-754 rounding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `divisor` is non-finite, [`SoError::InvalidInput`]
+    /// if `divisor == 0.0`, or [`SoError::NumericalInstability`] if division overflows.
+    pub fn div_scalar(&self, divisor: f64) -> SoResult<Self> {
+        if !divisor.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "divisor".to_owned(),
+                index: 0,
+            });
+        }
+        if divisor == 0.0 {
+            return Err(SoError::InvalidInput(
+                "BootstrapEstimate::div_scalar requires a nonzero divisor".to_owned(),
+            ));
+        }
+        let est = self.estimate / divisor;
+        if !est.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "BootstrapEstimate::div_scalar overflowed point estimate".to_owned(),
+            ));
+        }
+        let mut reps = Vec::with_capacity(self.replicates.len());
+        for (b, &v) in self.replicates.iter().enumerate() {
+            let scaled = v / divisor;
+            if !scaled.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "BootstrapEstimate::div_scalar overflowed at replicate {b}"
+                )));
+            }
+            reps.push(scaled);
+        }
+        let deltas_out: Option<Arc<[f64]>> = self.jackknife_deltas.as_deref().and_then(|ds| {
+            let mut out = Vec::with_capacity(ds.len());
+            for &d in ds {
+                let s = d / divisor;
+                if !s.is_finite() {
+                    return None;
+                }
+                out.push(s);
+            }
+            Some(Arc::from(out))
+        });
+        let loo_out: Option<Arc<[f64]>> = if let Some(ds) = deltas_out.as_deref() {
+            derive_loo_from_deltas(est, ds)
+        } else {
+            self.jackknife_loo.as_deref().and_then(|loo| {
+                let mut out = Vec::with_capacity(loo.len());
+                for &v in loo {
+                    let s = v / divisor;
+                    if !s.is_finite() {
+                        return None;
+                    }
+                    out.push(s);
+                }
+                Some(Arc::from(out))
+            })
+        };
+        Ok(Self::from_validated_parts(
+            self.plan.clone(),
+            est,
+            reps,
+            loo_out,
+            deltas_out,
+            self.status == BootstrapStatus::UnstableDenominator,
+            self.had_ratio,
+        ))
+    }
+
     /// Shift this estimate by a finite deterministic constant `offset`.
     ///
     /// # Errors
@@ -2573,5 +2649,43 @@ mod tests {
         let ci_shifted = shifted.ci(BootstrapCiMethod::Bca, 0.90).unwrap().unwrap();
         assert!(((ci_shifted.lower - 1.0e13) - ci_base.lower).abs() < 1e-2);
         assert!(((ci_shifted.upper - 1.0e13) - ci_base.upper).abs() < 1e-2);
+
+        // Direct scalar division handles subnormal divisors (`1e-315`) without `1.0 / k` overflow.
+        let sub_k = 1.0e-315_f64;
+        let sub_reps: Vec<f64> = (0..10).map(|b| (2.0 + 0.1 * (b as f64)) * sub_k).collect();
+        let sub_deltas = vec![
+            -2.0e-2 * sub_k,
+            -1.0e-2 * sub_k,
+            0.0,
+            1.0e-2 * sub_k,
+            2.0e-2 * sub_k,
+        ];
+        let bs_sub = BootstrapEstimate::from_replicates_with_deltas(
+            plan,
+            2.5 * sub_k,
+            sub_reps,
+            Some(sub_deltas),
+        )
+        .unwrap();
+        let bs_rescaled = bs_sub.div_scalar(sub_k).unwrap();
+        assert!((bs_rescaled.estimate() - 2.5).abs() < 1e-8);
+        assert!(bs_rescaled.std_error().is_finite() && bs_rescaled.std_error() > 0.0);
+        let ci_sub = bs_rescaled
+            .ci(BootstrapCiMethod::Percentile, 0.90)
+            .unwrap()
+            .unwrap();
+        assert!(ci_sub.lower < bs_rescaled.estimate() && bs_rescaled.estimate() < ci_sub.upper);
+        assert!(matches!(
+            bs_sub.div_scalar(0.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bs_sub.div_scalar(-0.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bs_sub.div_scalar(f64::NAN),
+            Err(SoError::NonFiniteInput { .. })
+        ));
     }
 }

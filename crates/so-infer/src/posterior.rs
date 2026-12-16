@@ -1116,6 +1116,145 @@ impl PosteriorEstimate {
         self.combine_binary(other, |a, b| a / b, "/", true)
     }
 
+    fn map_unary_scalar(
+        &self,
+        op_name: &str,
+        label_raw: String,
+        f: impl Fn(f64) -> f64,
+    ) -> SoResult<Self> {
+        let d_len = self.n_draws();
+        let mut out = Vec::with_capacity(self.draws.len());
+        for (k, &v) in self.draws.iter().enumerate() {
+            let val = f(v);
+            if !val.is_finite() {
+                let c = k / d_len;
+                let d = k % d_len;
+                return Err(SoError::NumericalInstability(format!(
+                    "PosteriorEstimate::{op_name} produced non-finite value at chain {c}, draw {d}"
+                )));
+            }
+            out.push(val);
+        }
+        let status =
+            classify_draws_status(&out, self.status == PosteriorStatus::UnstableDenominator);
+        Ok(Self {
+            plan: self.plan.clone(),
+            draws: Arc::from(out),
+            label: format_bounded_label(label_raw),
+            status,
+            had_ratio: self.had_ratio,
+        })
+    }
+
+    /// Negate every posterior draw (`-self`), preserving `(C, D)` chain geometry and status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] if any draw becomes non-finite.
+    pub fn neg(&self) -> SoResult<Self> {
+        self.map_unary_scalar("neg", format!("(-{})", self.label), |v| {
+            if v == 0.0 { 0.0 } else { -v }
+        })
+    }
+
+    /// Shift every posterior draw by a finite deterministic constant (`self + offset`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `offset` is non-finite, or
+    /// [`SoError::NumericalInstability`] on overflow.
+    pub fn shift(&self, offset: f64) -> SoResult<Self> {
+        if !offset.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "offset".to_owned(),
+                index: 0,
+            });
+        }
+        self.map_unary_scalar("shift", format!("({} + {offset})", self.label), |v| {
+            v + offset
+        })
+    }
+
+    /// Subtract a finite deterministic constant from every posterior draw (`self - rhs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `rhs` is non-finite, or
+    /// [`SoError::NumericalInstability`] on overflow.
+    pub fn sub_scalar(&self, rhs: f64) -> SoResult<Self> {
+        if !rhs.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "rhs".to_owned(),
+                index: 0,
+            });
+        }
+        self.map_unary_scalar("sub_scalar", format!("({} - {rhs})", self.label), |v| {
+            v - rhs
+        })
+    }
+
+    /// Subtract every posterior draw from a finite deterministic constant (`lhs - self`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `lhs` is non-finite, or
+    /// [`SoError::NumericalInstability`] on overflow.
+    pub fn rsub_scalar(&self, lhs: f64) -> SoResult<Self> {
+        if !lhs.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "lhs".to_owned(),
+                index: 0,
+            });
+        }
+        self.map_unary_scalar("rsub_scalar", format!("({lhs} - {})", self.label), |v| {
+            lhs - v
+        })
+    }
+
+    /// Scale every posterior draw by a finite deterministic constant (`self * factor`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `factor` is non-finite, or
+    /// [`SoError::NumericalInstability`] on overflow.
+    pub fn scale(&self, factor: f64) -> SoResult<Self> {
+        if !factor.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "factor".to_owned(),
+                index: 0,
+            });
+        }
+        self.map_unary_scalar("scale", format!("({} * {factor})", self.label), |v| {
+            v * factor
+        })
+    }
+
+    /// Divide every posterior draw directly by a finite nonzero constant (`self / divisor`).
+    ///
+    /// Performs direct `v / divisor` division (never multiplying by `1.0 / divisor`) so
+    /// subnormal divisors such as `1e-315` remain finite when scaled draws are representable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `divisor` is non-finite, [`SoError::InvalidInput`]
+    /// if `divisor == 0.0`, or [`SoError::NumericalInstability`] on overflow.
+    pub fn div_scalar(&self, divisor: f64) -> SoResult<Self> {
+        if !divisor.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "divisor".to_owned(),
+                index: 0,
+            });
+        }
+        if divisor == 0.0 {
+            return Err(SoError::InvalidInput(
+                "PosteriorEstimate::div_scalar requires a nonzero divisor".to_owned(),
+            ));
+        }
+        self.map_unary_scalar("div_scalar", format!("({} / {divisor})", self.label), |v| {
+            v / divisor
+        })
+    }
+
     /// Combine two posterior quantities sharing the exact same nominal [`PosteriorDrawPlan`]
     /// via arbitrary elementwise function `f(left, right)` across all `(C, D)` draws.
     ///
@@ -1276,8 +1415,39 @@ mod tests {
         }
 
         let shifted: Vec<f64> = base_draws.iter().map(|&v| 1.0e13 + v).collect();
-        let p_sh = PosteriorEstimate::from_draws(plan_a, shifted, "shifted").unwrap();
+        let p_sh = PosteriorEstimate::from_draws(plan_a.clone(), shifted, "shifted").unwrap();
         assert!((p_sh.ess_bulk().unwrap() - ess_ref).abs() < 1e-10);
         assert!((p_sh.mcse_mean().unwrap().unwrap() - mcse_ref).abs() < 1e-3);
+
+        // Direct scalar ops produce descriptive labels and support subnormal direct division.
+        let pa = PosteriorEstimate::from_draws(
+            plan_a.clone(),
+            (0..40).map(|k| 2.0 + 0.05 * (k as f64)).collect(),
+            "alpha",
+        )
+        .unwrap();
+        assert_eq!(pa.neg().unwrap().label(), "(-alpha)");
+        assert_eq!(pa.shift(1.5).unwrap().label(), "(alpha + 1.5)");
+        assert_eq!(pa.sub_scalar(1.5).unwrap().label(), "(alpha - 1.5)");
+        assert_eq!(pa.rsub_scalar(10.0).unwrap().label(), "(10 - alpha)");
+        assert_eq!(pa.scale(3.0).unwrap().label(), "(alpha * 3)");
+        assert_eq!(pa.div_scalar(2.0).unwrap().label(), "(alpha / 2)");
+        assert!(matches!(pa.div_scalar(0.0), Err(SoError::InvalidInput(_))));
+        assert!(matches!(
+            pa.div_scalar(f64::INFINITY),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        let sub_k = 1.0e-315_f64;
+        let p_sub = PosteriorEstimate::from_draws(
+            plan_a,
+            (0..40).map(|k| (2.5 + 0.01 * (k as f64)) * sub_k).collect(),
+            "sub",
+        )
+        .unwrap();
+        let p_sub_div = p_sub.div_scalar(sub_k).unwrap();
+        assert!(p_sub_div.label().starts_with("(sub / "));
+        assert!(p_sub_div.label().len() <= 128);
+        assert!((p_sub_div.mean() - 2.695).abs() < 1e-6);
     }
 }

@@ -17,7 +17,7 @@ use so_core::{
 use so_dist::{ContinuousDist, FisherF, StudentT};
 use so_formula::{Factor, Formula, FormulaEncoding};
 use so_infer::{
-    BootstrapJointEstimate, Estimate, ResamplingPlan, ResamplingScheme, Rows,
+    BootstrapEstimate, BootstrapJointEstimate, Estimate, ResamplingPlan, ResamplingScheme, Rows,
     collect_bootstrap_outcomes,
 };
 use so_linalg::{
@@ -1768,6 +1768,78 @@ impl OlsModel {
             jackknife_deltas,
             None,
         )
+    }
+
+    /// Fit a paired pairs/cluster-pairs/block bootstrap for a single raw-numeric OLS formula
+    /// coefficient `term` bound to `plan`, returning a [`BootstrapEstimate`].
+    ///
+    /// Enforces the exact same raw-numeric OLS formula contract as
+    /// [`OlsModel::estimate_formula`] (explicitly rejecting `offset(...)`, absorbed fixed
+    /// effects, IV, random effects, interactions, categorical predictors, `.` wildcards, and
+    /// formula transforms such as `scale`, `center`, `poly`, `bs`, `ns` whose sample-dependent
+    /// preprocessing would otherwise freeze full-sample statistics across bootstrap worlds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `table.nrows() != plan.n_units()` or
+    /// materialized rows do not match `plan.n_units()`, [`SoError::FormulaError`] on syntax
+    /// errors or missing LHS response, [`SoError::UnsupportedOperation`] on formula features
+    /// outside the raw-numeric OLS subset, [`SoError::InvalidInput`] if `term` does not
+    /// uniquely match a design column, or propagates estimation errors from
+    /// [`OlsModel::bootstrap_with_plan`].
+    pub fn bootstrap_formula_with_plan(
+        table: &TableView<'_>,
+        formula: &str,
+        term: &str,
+        plan: &ResamplingPlan,
+    ) -> SoResult<BootstrapEstimate> {
+        if table.nrows() != plan.n_units() {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::bootstrap_formula_with_plan table rows".to_owned(),
+                expected: plan.n_units(),
+                actual: table.nrows(),
+            });
+        }
+
+        let parsed = Formula::parse(formula)?;
+        validate_raw_numeric_ols_formula("OlsModel::bootstrap_formula_with_plan", &parsed, table)?;
+
+        let dm = parsed.materialize(table, MissingPolicy::Raise)?;
+        let y_col = dm.y.as_ref().ok_or_else(|| {
+            SoError::FormulaError(
+                "OlsModel::bootstrap_formula_with_plan requires a two-sided formula with a response variable"
+                    .to_owned(),
+            )
+        })?;
+        if dm.kept_rows.len() != plan.n_units() {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::bootstrap_formula_with_plan materialized rows".to_owned(),
+                expected: plan.n_units(),
+                actual: dm.kept_rows.len(),
+            });
+        }
+
+        let mut matched_idx = None;
+        for (idx, col_name) in dm.col_names.iter().enumerate() {
+            if col_name == term {
+                if matched_idx.is_some() {
+                    return Err(SoError::InvalidInput(format!(
+                        "OlsModel::bootstrap_formula_with_plan: term `{term}` matched multiple design columns"
+                    )));
+                }
+                matched_idx = Some(idx);
+            }
+        }
+        let Some(column_index) = matched_idx else {
+            return Err(SoError::InvalidInput(format!(
+                "OlsModel::bootstrap_formula_with_plan: term `{term}` not found in design columns {:?}",
+                dm.col_names
+            )));
+        };
+
+        let y = col_to_vec(y_col.as_ref());
+        let joint = Self::bootstrap_with_plan(dm.x.as_ref(), &y, plan)?;
+        joint.component(column_index)
     }
 }
 

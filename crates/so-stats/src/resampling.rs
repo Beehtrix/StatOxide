@@ -14,7 +14,7 @@ use so_infer::{
     BootstrapEstimate, ResamplingPlan, ResamplingScheme, Rows, bca_ci_endpoints,
     collect_bootstrap_outcomes,
 };
-use so_linalg::accurate_mean;
+use so_linalg::{accurate_mean, accurate_mean_and_residuals, neumaier_sum};
 use so_special::NeumaierSum;
 
 use crate::correlation::pearson_r_raw;
@@ -817,6 +817,317 @@ pub fn bootstrap_mean_with_plan(
     )
 }
 
+/// Fast $O(m)$-scratch Rayon-parallel paired subgroup sample-mean bootstrap backed by `plan`.
+///
+/// Replays the parent frame `plan` draw multiplicities per replicate, evaluates the subgroup
+/// mean over `subgroup_rows` ($\subseteq$ `plan.rows()`) using two-part centered residuals
+/// from [`accurate_mean_and_residuals`] (with automatic extreme-scale fallback), and computes
+/// exact centered $O(m)$ / $O(G)$ delete-1 jackknife deltas (`0.0` for units or clusters
+/// outside the subgroup) so subgroup BCa intervals retain full precision even on large-offset
+/// data such as `1e13 + noise` where `estimate + delta` absorbs into `estimate`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `subgroup_rows` is empty or any bootstrap
+/// replicate draws zero members of `subgroup_rows` (reported deterministically with total
+/// failed count and smallest failing replicate index $b_{\min}$), [`SoError::InvalidInput`]
+/// if `subgroup_rows` is not a valid subset of `plan.rows()`, [`SoError::DimensionMismatch`]
+/// if `subgroup_data.len() != subgroup_rows.len()`, [`SoError::NonFiniteInput`] if
+/// `subgroup_data` contains non-finite values, or [`SoError::NumericalInstability`] on overflow.
+pub fn bootstrap_subgroup_mean_with_plan(
+    plan: &ResamplingPlan,
+    subgroup_rows: &Rows,
+    subgroup_data: &[f64],
+) -> SoResult<BootstrapEstimate> {
+    let local_idx = plan.map_subgroup_rows(subgroup_rows)?;
+    let s_len = local_idx.len();
+    if subgroup_data.len() != s_len {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_subgroup_mean_with_plan subgroup_data".to_owned(),
+            expected: s_len,
+            actual: subgroup_data.len(),
+        });
+    }
+    validate_finite_slice("subgroup_data", subgroup_data)?;
+
+    let m = plan.n_units();
+    let mut frame_to_sub = vec![usize::MAX; m];
+    for (sub_k, &frame_i) in local_idx.iter().enumerate() {
+        frame_to_sub[frame_i] = sub_k;
+    }
+
+    // Two-part exact mean + centered residuals prevent large-offset absorption (e.g. 1e13 + noise)
+    // and avoid mean_lo jumps between in-subgroup and out-of-subgroup units.
+    // Falls back to `accurate_mean` on extreme scales (e.g. ±1.5e308) where residuals overflow f64.
+    let (estimate, mean_lo, residuals_opt) = match accurate_mean_and_residuals(subgroup_data) {
+        Ok(parts) => (parts.mean, parts.mean_lo, Some(parts.residuals)),
+        Err(SoError::NumericalInstability(_)) => (accurate_mean(subgroup_data)?, 0.0, None),
+        Err(e) => return Err(e),
+    };
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; m],
+            |counts, b| {
+                plan.draw_replicate_multiplicities(b, counts)?;
+                let mut total_s = 0usize;
+                for &frame_i in &local_idx {
+                    total_s = total_s
+                        .checked_add(counts[frame_i] as usize)
+                        .ok_or_else(|| {
+                            SoError::NumericalInstability(
+                                "bootstrap_subgroup_mean_with_plan subgroup replicate count overflowed"
+                                    .to_owned(),
+                            )
+                        })?;
+                }
+                if total_s == 0 {
+                    return Err(SoError::InsufficientObservations {
+                        context: "bootstrap_subgroup_mean_with_plan empty subgroup replicate"
+                            .to_owned(),
+                        required: 1,
+                        actual: 0,
+                    });
+                }
+                let total_f = total_s as f64;
+                let val = if let Some(residuals) = residuals_opt.as_deref() {
+                    let mut acc = NeumaierSum::new();
+                    for (&frame_i, &r) in local_idx.iter().zip(residuals.iter()) {
+                        let c = counts[frame_i];
+                        if c != 0 {
+                            acc.add(f64::from(c) * r);
+                        }
+                    }
+                    let raw_sum = acc.sum();
+                    if raw_sum.is_finite() {
+                        let shift = mean_lo + raw_sum / total_f;
+                        if shift.is_finite() {
+                            estimate + shift
+                        } else {
+                            f64::NAN
+                        }
+                    } else {
+                        let mut scaled_acc = NeumaierSum::new();
+                        for (&frame_i, &r) in local_idx.iter().zip(residuals.iter()) {
+                            let c = counts[frame_i];
+                            if c != 0 {
+                                scaled_acc.add((f64::from(c) / total_f) * r);
+                            }
+                        }
+                        let s = scaled_acc.sum();
+                        if s.is_finite() {
+                            estimate + (mean_lo + s)
+                        } else {
+                            let mut direct_acc = NeumaierSum::new();
+                            for (&frame_i, &y) in local_idx.iter().zip(subgroup_data.iter()) {
+                                let c = counts[frame_i];
+                                if c != 0 {
+                                    direct_acc.add((f64::from(c) / total_f) * y);
+                                }
+                            }
+                            direct_acc.sum()
+                        }
+                    }
+                } else {
+                    let mut scaled_acc = NeumaierSum::new();
+                    for (&frame_i, &y) in local_idx.iter().zip(subgroup_data.iter()) {
+                        let c = counts[frame_i];
+                        if c != 0 {
+                            let w = f64::from(c) / total_f;
+                            scaled_acc.add(w * (y - estimate));
+                        }
+                    }
+                    let s = scaled_acc.sum();
+                    if s.is_finite() {
+                        estimate + s
+                    } else {
+                        let mut direct_acc = NeumaierSum::new();
+                        for (&frame_i, &y) in local_idx.iter().zip(subgroup_data.iter()) {
+                            let c = counts[frame_i];
+                            if c != 0 {
+                                direct_acc.add((f64::from(c) / total_f) * y);
+                            }
+                        }
+                        direct_acc.sum()
+                    }
+                };
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "bootstrap_subgroup_mean_with_plan replicate overflowed".to_owned(),
+                    ));
+                }
+                Ok(val)
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_subgroup_mean_with_plan", outcomes)?;
+
+    let jackknife_deltas = match plan.scheme() {
+        ResamplingScheme::IidUnits => {
+            if s_len <= 1 {
+                None
+            } else if let Some(residuals) = residuals_opt.as_deref() {
+                let sum_r = neumaier_sum(residuals).ok();
+                let denom = (s_len - 1) as f64;
+                if let Some(total_r) = sum_r {
+                    let mut deltas = Vec::with_capacity(m);
+                    let mut ok = true;
+                    for &sub_k in &frame_to_sub {
+                        if sub_k == usize::MAX {
+                            deltas.push(0.0);
+                            continue;
+                        }
+                        let d = (total_r - residuals[sub_k]) / denom;
+                        if !d.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        deltas.push(d);
+                    }
+                    if ok { Some(deltas) } else { None }
+                } else {
+                    None
+                }
+            } else {
+                let mut deltas = Vec::with_capacity(m);
+                let mut fallback_buf = Vec::with_capacity(s_len - 1);
+                let mut ok = true;
+                for &sub_k in &frame_to_sub {
+                    if sub_k == usize::MAX {
+                        deltas.push(0.0);
+                        continue;
+                    }
+                    fallback_buf.clear();
+                    fallback_buf.extend_from_slice(&subgroup_data[..sub_k]);
+                    fallback_buf.extend_from_slice(&subgroup_data[sub_k + 1..]);
+                    match accurate_mean(&fallback_buf) {
+                        Ok(v) if v.is_finite() && (v - estimate).is_finite() => {
+                            deltas.push(v - estimate);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok { Some(deltas) } else { None }
+            }
+        }
+        ResamplingScheme::OneWayCluster => {
+            if s_len <= 1 {
+                None
+            } else if let Some(g) = plan.jackknife_units() {
+                if let Some(residuals) = residuals_opt.as_deref() {
+                    let sum_r = neumaier_sum(residuals).ok();
+                    if let Some(total_r) = sum_r {
+                        let mut deltas = Vec::with_capacity(g);
+                        let mut cluster_r = Vec::new();
+                        let mut ok = true;
+                        for drop_g in 0..g {
+                            let Some(members) = plan.cluster_members(drop_g) else {
+                                ok = false;
+                                break;
+                            };
+                            cluster_r.clear();
+                            for &frame_i in members {
+                                let sub_k = frame_to_sub[frame_i];
+                                if sub_k != usize::MAX {
+                                    cluster_r.push(residuals[sub_k]);
+                                }
+                            }
+                            let n_sg = cluster_r.len();
+                            if n_sg == 0 {
+                                deltas.push(0.0);
+                                continue;
+                            }
+                            let kept = s_len.saturating_sub(n_sg);
+                            if kept == 0 {
+                                // Dropping this cluster empties the entire subgroup.
+                                ok = false;
+                                break;
+                            }
+                            let Ok(c_sum) = neumaier_sum(&cluster_r) else {
+                                ok = false;
+                                break;
+                            };
+                            let d = (total_r - c_sum) / (kept as f64);
+                            if !d.is_finite() {
+                                ok = false;
+                                break;
+                            }
+                            deltas.push(d);
+                        }
+                        if ok { Some(deltas) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut deltas = Vec::with_capacity(g);
+                    let mut dropped_sub = vec![false; s_len];
+                    let mut fallback_buf = Vec::with_capacity(s_len);
+                    let mut ok = true;
+                    for drop_g in 0..g {
+                        let Some(members) = plan.cluster_members(drop_g) else {
+                            ok = false;
+                            break;
+                        };
+                        let mut n_sg = 0usize;
+                        for &frame_i in members {
+                            let sub_k = frame_to_sub[frame_i];
+                            if sub_k != usize::MAX {
+                                dropped_sub[sub_k] = true;
+                                n_sg += 1;
+                            }
+                        }
+                        if n_sg == 0 {
+                            deltas.push(0.0);
+                            continue;
+                        }
+                        if n_sg == s_len {
+                            ok = false;
+                            break;
+                        }
+                        fallback_buf.clear();
+                        for (sub_k, &val) in subgroup_data.iter().enumerate() {
+                            if !dropped_sub[sub_k] {
+                                fallback_buf.push(val);
+                            }
+                        }
+                        for &frame_i in members {
+                            let sub_k = frame_to_sub[frame_i];
+                            if sub_k != usize::MAX {
+                                dropped_sub[sub_k] = false;
+                            }
+                        }
+                        match accurate_mean(&fallback_buf) {
+                            Ok(v) if v.is_finite() && (v - estimate).is_finite() => {
+                                deltas.push(v - estimate);
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok { Some(deltas) } else { None }
+                }
+            } else {
+                None
+            }
+        }
+        ResamplingScheme::TimeBlock(_) => None,
+    };
+
+    BootstrapEstimate::from_replicates_with_deltas(
+        plan.clone(),
+        estimate,
+        replicates,
+        jackknife_deltas,
+    )
+}
+
 /// Deterministic Rayon-parallel permutation test supporting independent two-sample,
 /// paired sign-flip, and correlation randomization designs.
 ///
@@ -1263,5 +1574,102 @@ mod tests {
                 .expect("Basic CI near f64::MAX must not overflow 2*estimate");
         assert!(b_basic_huge.conf_int.lower <= b_basic_huge.conf_int.upper);
         assert!(b_basic_huge.conf_int.contains(b_basic_huge.estimate));
+    }
+
+    #[test]
+    fn bootstrap_subgroup_mean_with_plan_centered_deltas_survive_1e13_and_cluster_loco() {
+        use so_infer::{BootstrapCiMethod, Sample};
+
+        // 1. Large-offset IID subgroup (`n = 10_000, |S| = 8_000, y = 1e13 + Exp(1)`):
+        //    uncentered LOO `1e13 + delta` absorbs into `1e13`, whereas centered
+        //    `jackknife_deltas` preserve exact BCa parity with unshifted `y - 1e13`.
+        let n = 10_000usize;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let mut rng = SoRng::seed(202641);
+        let noise: Vec<f64> = (0..n).map(|_| rng.standard_exponential()).collect();
+        let shifted: Vec<f64> = noise.iter().map(|&e| 1.0e13 + e).collect();
+        // Quantized unshifted baseline matching exact f64 bits of `shifted - 1e13`.
+        let unshifted: Vec<f64> = shifted.iter().map(|&v| v - 1.0e13).collect();
+
+        let mask: Vec<bool> = (0..n).map(|i| i % 5 != 0).collect(); // |S| = 8_000
+        let sample = Sample::new(&ids, None).unwrap();
+        let plan = ResamplingPlan::iid(&sample.rows(), 199, 77).unwrap();
+        let sub_rows = sample.rows().filter(&mask).unwrap();
+        let sub_shifted: Vec<f64> = shifted
+            .iter()
+            .zip(mask.iter())
+            .filter_map(|(&v, &keep)| keep.then_some(v))
+            .collect();
+        let sub_unshifted: Vec<f64> = unshifted
+            .iter()
+            .zip(mask.iter())
+            .filter_map(|(&v, &keep)| keep.then_some(v))
+            .collect();
+
+        let bs_sh = bootstrap_subgroup_mean_with_plan(&plan, &sub_rows, &sub_shifted).unwrap();
+        let bs_un = bootstrap_subgroup_mean_with_plan(&plan, &sub_rows, &sub_unshifted).unwrap();
+        let ci_sh = bs_sh.ci(BootstrapCiMethod::Bca, 0.95).unwrap().unwrap();
+        let ci_un = bs_un.ci(BootstrapCiMethod::Bca, 0.95).unwrap().unwrap();
+        assert!(ci_sh.lower < bs_sh.estimate() && bs_sh.estimate() < ci_sh.upper);
+        let w_sh = ci_sh.upper - ci_sh.lower;
+        let w_un = ci_un.upper - ci_un.lower;
+        // At 1e13, f64 lattice spacing is 2^-9 ≈ 1.953e-3, bounding replicate/endpoint quantization.
+        let ulp_1e13 = 2.0_f64.powi(-9);
+        assert!(
+            ((ci_sh.lower - 1.0e13) - ci_un.lower).abs() < 4.0 * ulp_1e13,
+            "1e13 subgroup BCa lower drift: shifted={}, unshifted={}",
+            ci_sh.lower - 1.0e13,
+            ci_un.lower
+        );
+        assert!(
+            ((ci_sh.upper - 1.0e13) - ci_un.upper).abs() < 4.0 * ulp_1e13,
+            "1e13 subgroup BCa upper drift: shifted={}, unshifted={}",
+            ci_sh.upper - 1.0e13,
+            ci_un.upper
+        );
+        assert!(
+            (w_sh - w_un).abs() < 4.0 * ulp_1e13,
+            "1e13 subgroup BCa width drift: shifted={w_sh}, unshifted={w_un}"
+        );
+
+        // 2. OneWayCluster subgroup LOCO: normal multi-cluster subgroup succeeds with BCa,
+        //    and when a single cluster contains the entire subgroup (dropping it empties S),
+        //    jackknife_deltas is cleanly None so BCa fails explicitly with NumericalInstability.
+        let nc = 30usize;
+        let c_ids: Vec<i64> = (0..nc as i64).collect();
+        let c_grp: Vec<i64> = (0..nc).map(|i| (i / 5) as i64).collect(); // 6 clusters of 5
+        let c_sample = Sample::new(&c_ids, Some(&c_grp)).unwrap();
+        let c_plan = ResamplingPlan::one_way_cluster(&c_sample.rows(), 99, 13).unwrap();
+        let c_mask_multi: Vec<bool> = (0..nc).map(|i| i % 2 == 0).collect();
+        let c_sub_multi = c_sample.rows().filter(&c_mask_multi).unwrap();
+        let c_vals_multi: Vec<f64> = (0..c_sub_multi.len())
+            .map(|k| 1.0e13 + ((k as f64) + 1.0).powi(2) * 0.1)
+            .collect();
+        let bs_c_multi =
+            bootstrap_subgroup_mean_with_plan(&c_plan, &c_sub_multi, &c_vals_multi).unwrap();
+        let ci_c_multi = bs_c_multi
+            .ci(BootstrapCiMethod::Bca, 0.95)
+            .unwrap()
+            .unwrap();
+        assert!(
+            ci_c_multi.lower < bs_c_multi.estimate() && bs_c_multi.estimate() < ci_c_multi.upper
+        );
+
+        // Subgroup confined to cluster 0 only -> empty-subgroup replicates fail loudly or
+        // jackknife_deltas is None when all replicates happen to include cluster 0.
+        let c_mask_one: Vec<bool> = (0..nc).map(|i| i < 5).collect();
+        let c_sub_one = c_sample.rows().filter(&c_mask_one).unwrap();
+        let c_vals_one = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let res_one = bootstrap_subgroup_mean_with_plan(&c_plan, &c_sub_one, &c_vals_one);
+        match res_one {
+            Err(SoError::InsufficientObservations { .. }) => {}
+            Ok(bs_one) => {
+                assert!(matches!(
+                    bs_one.ci(BootstrapCiMethod::Bca, 0.95),
+                    Err(SoError::NumericalInstability(_))
+                ));
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
     }
 }

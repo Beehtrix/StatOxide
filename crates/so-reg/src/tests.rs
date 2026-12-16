@@ -4768,3 +4768,52 @@ fn test_recursive_ls_strict_causal_prefix_invariance() {
         );
     }
 }
+
+#[test]
+fn bootstrap_formula_with_plan_enforces_raw_numeric_contract_and_matches_xy() {
+    use so_infer::{ResamplingPlan, Sample};
+
+    let n = 24usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let x: Vec<f64> = (0..n).map(|i| -2.0 + 0.2 * (i as f64)).collect();
+    let z: Vec<f64> = (0..n).map(|i| ((i * 5) % 7) as f64 - 3.0).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.5 + 2.25 * x[i] + 0.4 * z[i] + (((i * 3) % 5) as f64 - 2.0) * 0.1)
+        .collect();
+
+    let sample = Sample::new(&ids, None).unwrap();
+    let plan = ResamplingPlan::iid(&sample.rows(), 79, 2026).unwrap();
+    let table = Table::from_columns(vec![
+        ("y".to_owned(), OwnedColumn::F64(y.clone())),
+        ("x".to_owned(), OwnedColumn::F64(x.clone())),
+        ("z".to_owned(), OwnedColumn::F64(z.clone())),
+    ])
+    .unwrap();
+
+    // Parity against direct OlsModel::bootstrap_with_plan(...).component(1).
+    let b_formula =
+        OlsModel::bootstrap_formula_with_plan(&table.as_view(), "y ~ x", "x", &plan).unwrap();
+    let x_mat = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { x[i] });
+    let b_xy = OlsModel::bootstrap_with_plan(x_mat.as_ref(), &y, &plan)
+        .unwrap()
+        .component(1)
+        .unwrap();
+    assert!((b_formula.estimate() - b_xy.estimate()).abs() < 1e-14);
+    assert!((b_formula.std_error() - b_xy.std_error()).abs() < 1e-14);
+
+    // Rejects offset(...) (no silent drop) and stateful transforms (no frozen preprocessing).
+    let err_offset =
+        OlsModel::bootstrap_formula_with_plan(&table.as_view(), "y ~ x + offset(z)", "x", &plan)
+            .expect_err("offset must be rejected");
+    assert!(matches!(err_offset, SoError::UnsupportedOperation(_)));
+
+    let err_scale =
+        OlsModel::bootstrap_formula_with_plan(&table.as_view(), "y ~ scale(x)", "scale(x)", &plan)
+            .expect_err("scale(x) must be rejected");
+    assert!(matches!(err_scale, SoError::UnsupportedOperation(_)));
+
+    let err_interact =
+        OlsModel::bootstrap_formula_with_plan(&table.as_view(), "y ~ x:z", "x:z", &plan)
+            .expect_err("interaction must be rejected");
+    assert!(matches!(err_interact, SoError::UnsupportedOperation(_)));
+}

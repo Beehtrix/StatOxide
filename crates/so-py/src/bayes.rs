@@ -1609,6 +1609,20 @@ impl PyInferenceData {
         vec3_f64_to_pyarray3(py, &self.idata.draws)
     }
 
+    /// Extract parameter `name` as a composable 2D `(n_chains, n_draws)` `PosteriorEstimate`
+    /// bound to this sampling run's nominal `PosteriorDrawPlan`.
+    #[pyo3(signature = (name))]
+    fn posterior_estimate(
+        &self,
+        py: Python<'_>,
+        name: &str,
+    ) -> PyResult<crate::infer::PyPosteriorEstimate> {
+        let pe = py
+            .detach(|| self.idata.posterior_estimate(name))
+            .map_err(so_err_to_py)?;
+        Ok(crate::infer::PyPosteriorEstimate { inner: pe })
+    }
+
     /// Return all unconstrained posterior draws as a 3D array `(n_chains, n_draws, unconstrained_dim)`.
     fn unconstrained_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
         vec3_f64_to_pyarray3(py, &self.idata.unconstrained_draws)

@@ -12,22 +12,25 @@
 
 use std::collections::HashMap;
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArrayDyn};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyNotImplemented, PySet, PyString,
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyNotImplemented, PySet, PyString,
 };
-use so_core::{ColumnView, ConfInt, OwnedColumn, SoError, SoResult, Table};
-use so_formula::{Factor, Formula};
+use so_core::{ColumnView, ConfInt, HacKernel, OwnedColumn, SoError, SoResult, Table};
+use so_formula::{ArithExpr, Factor, Formula};
 use so_infer::{
-    Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation, GeneratedColumn, Inference,
-    InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo, Rows, Sample,
+    BootstrapCiMethod, BootstrapEstimate, BootstrapStatus, Cr0RestrictionKind, DenominatorCheck,
+    Estimate, EvidenceReport, Explanation, GeneratedColumn, HacBandwidth, HacSpec, Inference,
+    InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo, PosteriorEstimate,
+    PosteriorIntervalKind, PosteriorStatus, ResamplingPlan, ResamplingScheme, Rows, Sample,
+    TimeBlockKind,
 };
 use so_reg::{DesignColumn, LogitModel, LogitStage, OlsModel, OlsStage};
 use so_stats::{
-    mean_estimate, mean_generated as stats_mean_generated, residual_mean_estimate,
-    residual_mean_table,
+    bootstrap_mean_with_plan, bootstrap_subgroup_mean_with_plan, mean_estimate,
+    mean_generated as stats_mean_generated, residual_mean_estimate, residual_mean_table,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -40,14 +43,294 @@ const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
 // Strict boundary validation & parsing helpers
 // ============================================================================
 
-fn parse_infer_vcov(name: &str) -> PyResult<InferenceVcov> {
+fn parse_infer_hac_kernel(name: &str) -> PyResult<HacKernel> {
     match name.to_ascii_lowercase().as_str() {
-        "hc0" => Ok(InferenceVcov::Hc0),
-        "cr0" => Ok(InferenceVcov::Cr0),
-        other => Err(so_err_to_py(SoError::UnsupportedOperation(format!(
-            "so-infer supports only raw 'hc0' and uncorrected one-way 'cr0'; got '{other}'"
+        "bartlett" | "newey_west" | "newey-west" => Ok(HacKernel::Bartlett),
+        "parzen" => Ok(HacKernel::Parzen),
+        "quadratic_spectral" | "quadratic-spectral" | "qs" => Ok(HacKernel::QuadraticSpectral),
+        other => Err(so_err_to_py(SoError::InvalidInput(format!(
+            "invalid HAC kernel '{other}' (expected 'bartlett', 'parzen', or 'quadratic_spectral'/'qs')"
         )))),
     }
+}
+
+fn parse_infer_request(
+    vcov: &str,
+    alpha: StrictF64,
+    null: StrictF64,
+    kernel: Option<&str>,
+    lags: Option<&Bound<'_, PyAny>>,
+    bandwidth: Option<&Bound<'_, PyAny>>,
+    auto: Option<&str>,
+) -> PyResult<InferenceRequest> {
+    let vcov_norm = vcov.to_ascii_lowercase();
+    let has_lags = lags.is_some_and(|o| !o.is_none());
+    let has_bw = bandwidth.is_some_and(|o| !o.is_none());
+    let has_auto = auto.is_some();
+
+    let design = match vcov_norm.as_str() {
+        "hc0" | "cr0" => {
+            if kernel.is_some() || has_lags || has_bw || has_auto {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "HAC parameters (kernel, lags, bandwidth, auto) are not valid when vcov='{vcov_norm}'"
+                ))));
+            }
+            if vcov_norm == "hc0" {
+                InferenceVcov::Hc0
+            } else {
+                InferenceVcov::Cr0
+            }
+        }
+        "hac" | "driscoll_kraay" | "driscoll-kraay" => {
+            let k = match kernel {
+                None => HacKernel::Bartlett,
+                Some(name) => parse_infer_hac_kernel(name)?,
+            };
+            let n_specs = usize::from(has_lags) + usize::from(has_bw) + usize::from(has_auto);
+            if n_specs == 0 {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "vcov='{vcov_norm}' requires exactly one of `lags`, `bandwidth`, or `auto`"
+                ))));
+            }
+            if n_specs > 1 {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "vcov='{vcov_norm}' accepts at most one of `lags`, `bandwidth`, or `auto` (mutually exclusive)"
+                ))));
+            }
+            let bw = if let Some(l_obj) = lags
+                && !l_obj.is_none()
+            {
+                HacBandwidth::FixedLags(extract_strict_nonneg_usize(l_obj, "lags")?)
+            } else if let Some(b_obj) = bandwidth
+                && !b_obj.is_none()
+            {
+                HacBandwidth::FixedBandwidth(extract_strict_scalar_f64(b_obj, "bandwidth")?)
+            } else if let Some(auto_name) = auto {
+                match auto_name.to_ascii_lowercase().as_str() {
+                    "nw94" | "newey_west_1994" | "newey-west-1994" => {
+                        HacBandwidth::AutoNeweyWest1994
+                    }
+                    "andrews" | "andrews_1991" | "andrews-1991" => HacBandwidth::AutoAndrews1991,
+                    other => {
+                        return Err(so_err_to_py(SoError::InvalidInput(format!(
+                            "invalid HAC auto bandwidth rule '{other}' (expected 'nw94'/'newey_west_1994' or 'andrews'/'andrews_1991')"
+                        ))));
+                    }
+                }
+            } else {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "vcov='{vcov_norm}' requires one of `lags`, `bandwidth`, or `auto`"
+                ))));
+            };
+            let spec = HacSpec {
+                kernel: k,
+                bandwidth: bw,
+            };
+            if vcov_norm == "hac" {
+                InferenceVcov::Hac(spec)
+            } else {
+                InferenceVcov::DriscollKraay(spec)
+            }
+        }
+        other => {
+            return Err(so_err_to_py(SoError::UnsupportedOperation(format!(
+                "so-infer supports 'hc0', 'cr0', 'hac', and 'driscoll_kraay'; got '{other}'"
+            ))));
+        }
+    };
+
+    Ok(InferenceRequest::new(design)
+        .with_alpha(alpha.0)
+        .with_null(null.0))
+}
+
+fn parse_resampling_scheme(
+    scheme: &str,
+    block_length: Option<&Bound<'_, PyAny>>,
+    avg_block_len: Option<&Bound<'_, PyAny>>,
+) -> PyResult<ResamplingScheme> {
+    let scheme_norm = scheme.to_ascii_lowercase();
+    let has_bl = block_length.is_some_and(|o| !o.is_none());
+    let has_abl = avg_block_len.is_some_and(|o| !o.is_none());
+
+    match scheme_norm.as_str() {
+        "iid" | "iid_units" => {
+            if has_bl || has_abl {
+                return Err(so_err_to_py(SoError::InvalidInput(
+                    "block_length and avg_block_len are not valid for scheme='iid'".to_owned(),
+                )));
+            }
+            Ok(ResamplingScheme::IidUnits)
+        }
+        "cluster" | "one_way_cluster" => {
+            if has_bl || has_abl {
+                return Err(so_err_to_py(SoError::InvalidInput(
+                    "block_length and avg_block_len are not valid for scheme='cluster'".to_owned(),
+                )));
+            }
+            Ok(ResamplingScheme::OneWayCluster)
+        }
+        "moving_block" | "circular_block" => {
+            if has_abl {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "avg_block_len is not valid for scheme='{scheme_norm}'; pass block_length"
+                ))));
+            }
+            let Some(bl_obj) = block_length.filter(|o| !o.is_none()) else {
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "scheme='{scheme_norm}' requires `block_length`"
+                ))));
+            };
+            let block_len = extract_strict_nonneg_usize(bl_obj, "block_length")?;
+            if scheme_norm == "moving_block" {
+                Ok(ResamplingScheme::TimeBlock(TimeBlockKind::MovingBlock {
+                    block_len,
+                }))
+            } else {
+                Ok(ResamplingScheme::TimeBlock(TimeBlockKind::CircularBlock {
+                    block_len,
+                }))
+            }
+        }
+        "stationary_block" | "stationary" => {
+            if has_bl {
+                return Err(so_err_to_py(SoError::InvalidInput(
+                    "block_length is not valid for scheme='stationary_block'; pass avg_block_len"
+                        .to_owned(),
+                )));
+            }
+            let Some(abl_obj) = avg_block_len.filter(|o| !o.is_none()) else {
+                return Err(so_err_to_py(SoError::InvalidInput(
+                    "scheme='stationary_block' requires `avg_block_len`".to_owned(),
+                )));
+            };
+            let abl = extract_strict_scalar_f64(abl_obj, "avg_block_len")?;
+            Ok(ResamplingScheme::TimeBlock(TimeBlockKind::Stationary {
+                avg_block_len: abl,
+            }))
+        }
+        other => Err(so_err_to_py(SoError::InvalidInput(format!(
+            "invalid resampling scheme '{other}' (expected 'iid', 'cluster', 'moving_block', 'circular_block', or 'stationary_block')"
+        )))),
+    }
+}
+
+fn scheme_str(scheme: ResamplingScheme) -> &'static str {
+    match scheme {
+        ResamplingScheme::IidUnits => "iid",
+        ResamplingScheme::OneWayCluster => "cluster",
+        ResamplingScheme::TimeBlock(TimeBlockKind::MovingBlock { .. }) => "moving_block",
+        ResamplingScheme::TimeBlock(TimeBlockKind::CircularBlock { .. }) => "circular_block",
+        ResamplingScheme::TimeBlock(TimeBlockKind::Stationary { .. }) => "stationary_block",
+    }
+}
+
+fn parse_bootstrap_ci_method(name: &str) -> PyResult<BootstrapCiMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "bca" => Ok(BootstrapCiMethod::Bca),
+        "percentile" => Ok(BootstrapCiMethod::Percentile),
+        "basic" => Ok(BootstrapCiMethod::Basic),
+        "normal" => Ok(BootstrapCiMethod::Normal),
+        "normal_bias_corrected" | "normal-bias-corrected" | "normal_bc" => {
+            Ok(BootstrapCiMethod::NormalBiasCorrected)
+        }
+        other => Err(so_err_to_py(SoError::InvalidInput(format!(
+            "invalid bootstrap CI method '{other}' (expected 'bca', 'percentile', 'basic', 'normal', or 'normal_bias_corrected')"
+        )))),
+    }
+}
+
+fn parse_posterior_interval_kind(name: &str) -> PyResult<PosteriorIntervalKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "equal_tailed" | "equal-tailed" | "eti" => Ok(PosteriorIntervalKind::EqualTailed),
+        "shortest_hpd" | "shortest-hpd" | "hpd" | "hdi" => Ok(PosteriorIntervalKind::ShortestHpd),
+        other => Err(so_err_to_py(SoError::InvalidInput(format!(
+            "invalid posterior credible interval kind '{other}' (expected 'equal_tailed' or 'shortest_hpd')"
+        )))),
+    }
+}
+
+fn bootstrap_status_str(status: BootstrapStatus) -> &'static str {
+    match status {
+        BootstrapStatus::Ok => "ok",
+        BootstrapStatus::Degenerate => "degenerate",
+        BootstrapStatus::UnstableDenominator => "unstable_denominator",
+    }
+}
+
+fn posterior_status_str(status: PosteriorStatus) -> &'static str {
+    match status {
+        PosteriorStatus::Ok => "ok",
+        PosteriorStatus::Degenerate => "degenerate",
+        PosteriorStatus::UnstableDenominator => "unstable_denominator",
+    }
+}
+
+fn format_bounded_py_label(raw: String) -> String {
+    const MAX_BYTES: usize = 128;
+    if raw.len() <= MAX_BYTES {
+        return raw;
+    }
+    let mut end = MAX_BYTES - 3;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&raw[..end]);
+    out.push_str("...");
+    out
+}
+
+fn json_value_to_py<'py>(py: Python<'py>, val: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+    match val {
+        serde_json::Value::Null => Ok(py.None().into_bound(py)),
+        serde_json::Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.into_pyobject(py)?.into_any())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.into_pyobject(py)?.into_any())
+            } else if let Some(f) = n.as_f64() {
+                Ok(f.into_pyobject(py)?.into_any())
+            } else {
+                Err(so_err_to_py(SoError::NumericalInstability(
+                    "non-representable JSON number in EvidenceReport".to_owned(),
+                )))
+            }
+        }
+        serde_json::Value::String(s) => Ok(s.into_pyobject(py)?.into_any()),
+        serde_json::Value::Array(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                list.append(json_value_to_py(py, item)?)?;
+            }
+            Ok(list.into_any())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, json_value_to_py(py, v)?)?;
+            }
+            Ok(dict.into_any())
+        }
+    }
+}
+
+fn evidence_report_to_pydict<'py>(
+    py: Python<'py>,
+    report: &EvidenceReport,
+) -> PyResult<Bound<'py, PyDict>> {
+    let val = serde_json::to_value(report).map_err(|e| {
+        so_err_to_py(SoError::NumericalInstability(format!(
+            "failed to serialize EvidenceReport: {e}"
+        )))
+    })?;
+    let py_obj = json_value_to_py(py, &val)?;
+    py_obj.cast_into::<PyDict>().map_err(|_| {
+        so_err_to_py(SoError::NumericalInstability(
+            "serialized EvidenceReport did not produce a JSON object".to_owned(),
+        ))
+    })
 }
 
 fn vcov_str(vcov: InferenceVcov) -> &'static str {
@@ -345,6 +628,59 @@ fn extract_strict_nonneg_usize(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<u
     )))
 }
 
+/// Extract a required non-negative `u64` integer rejecting `bool`, `np.bool_`, floats,
+/// `MaskedConstant`, `None`, negative integers, and values exceeding `u64::MAX`.
+fn extract_strict_nonneg_u64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
+    reject_numpy_masked(obj, name)?;
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a non-negative integer, not bool"
+        )));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a non-negative integer, not float"
+        )));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        let raw = obj.extract::<i128>().map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} integer value out of u64 range"
+            )))
+        })?;
+        return u64::try_from(raw).map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} must be a non-negative u64 integer, got {raw}"
+            )))
+        });
+    }
+    let ty_name = obj
+        .get_type()
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if ty_name == "bool_" {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a non-negative integer, not bool_"
+        )));
+    }
+    if ty_name.starts_with("int") || ty_name.starts_with("uint") {
+        let raw = obj.extract::<i128>().map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} integer value out of u64 range"
+            )))
+        })?;
+        return u64::try_from(raw).map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} must be a non-negative u64 integer, got {raw}"
+            )))
+        });
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a non-negative integer, got {ty_name}"
+    )))
+}
+
 /// Strict `f64` PyO3 parameter extractor that rejects `bool`, `np.bool_`, `None`, and
 /// `MaskedConstant` while accepting Python `float`/`int` and NumPy numeric scalars.
 #[derive(Clone, Copy)]
@@ -355,6 +691,28 @@ impl<'a, 'py> FromPyObject<'a, 'py> for StrictF64 {
 
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         extract_strict_scalar_f64(&obj, "numeric parameter").map(Self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StrictUsize(usize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictUsize {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        extract_strict_nonneg_usize(&obj, "integer parameter").map(Self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StrictU64(u64);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictU64 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        extract_strict_nonneg_u64(&obj, "seed").map(Self)
     }
 }
 
@@ -558,12 +916,78 @@ fn require_bool_column<'a>(table: &'a Table, col_name: &str) -> SoResult<&'a [bo
     }
 }
 
+fn collect_arith_vars<'a>(expr: &'a ArithExpr, out: &mut Vec<&'a str>) {
+    match expr {
+        ArithExpr::Var(name) => out.push(name.as_str()),
+        ArithExpr::Literal(_) => {}
+        ArithExpr::Unary { expr, .. } => collect_arith_vars(expr, out),
+        ArithExpr::Binary { lhs, rhs, .. } => {
+            collect_arith_vars(lhs, out);
+            collect_arith_vars(rhs, out);
+        }
+    }
+}
+
+fn collect_factor_vars<'a>(factor: &'a Factor, out: &mut Vec<&'a str>) {
+    match factor {
+        Factor::Var(v)
+        | Factor::Categorical { var: v, .. }
+        | Factor::Lag { var: v, .. }
+        | Factor::Diff { var: v, .. } => out.push(v.as_str()),
+        Factor::Dot => {}
+        Factor::Identity(e)
+        | Factor::Log(e)
+        | Factor::Exp(e)
+        | Factor::Sqrt(e)
+        | Factor::Abs(e)
+        | Factor::Center(e)
+        | Factor::Scale(e)
+        | Factor::Poly { expr: e, .. }
+        | Factor::BSpline { expr: e, .. }
+        | Factor::NaturalSpline { expr: e, .. } => collect_arith_vars(e, out),
+    }
+}
+
 fn validate_formula_table_lossless_i64(formula: &str, table: &Table) -> SoResult<()> {
     let Ok(parsed) = Formula::parse(formula) else {
         return Ok(());
     };
+    let mut vars: Vec<&str> = Vec::new();
+    if let Some(lhs) = &parsed.lhs {
+        collect_factor_vars(lhs, &mut vars);
+    }
+    for term in &parsed.terms {
+        for factor in &term.factors {
+            collect_factor_vars(factor, &mut vars);
+        }
+    }
+    for offset in &parsed.offsets {
+        collect_arith_vars(offset, &mut vars);
+    }
+    for fe in &parsed.fe_terms {
+        for var in &fe.vars {
+            vars.push(var.as_str());
+        }
+    }
+    if let Some(iv) = &parsed.iv {
+        for term in iv.endog.iter().chain(iv.instruments.iter()) {
+            for factor in &term.factors {
+                collect_factor_vars(factor, &mut vars);
+            }
+        }
+    }
+    for re in &parsed.random_effects {
+        for term in &re.terms {
+            for factor in &term.factors {
+                collect_factor_vars(factor, &mut vars);
+            }
+        }
+        for var in &re.group_vars {
+            vars.push(var.as_str());
+        }
+    }
     let view = table.as_view();
-    let check_col = |col_name: &str| -> SoResult<()> {
+    for col_name in vars {
         if let Ok(ColumnView::I64(vals)) = view.column(col_name) {
             for (idx, &v) in vals.iter().enumerate() {
                 if v.unsigned_abs() > (MAX_EXACT_F64_INT as u64) {
@@ -572,15 +996,6 @@ fn validate_formula_table_lossless_i64(formula: &str, table: &Table) -> SoResult
                     )));
                 }
             }
-        }
-        Ok(())
-    };
-    if let Some(Factor::Var(lhs_name)) = &parsed.lhs {
-        check_col(lhs_name)?;
-    }
-    for term in &parsed.terms {
-        if let Some(Factor::Var(col_name)) = term.factors.first() {
-            check_col(col_name)?;
         }
     }
     Ok(())
@@ -1129,6 +1544,13 @@ impl PyExplanation {
         Ok(out)
     }
 
+    /// Project this audit trail into a compact, flat JSON-compatible `EvidenceReport` dict
+    /// (`schema_version == 1`) with strictly disjoint `verified_checks` and `unverified_assumptions`.
+    fn to_evidence_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let rep = py.detach(|| self.inner.to_evidence_report());
+        evidence_report_to_pydict(py, &rep)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Explanation(label={:?}, estimate={:?}, vcov={:?}, n_leaves={}, union_support_len={})",
@@ -1159,6 +1581,46 @@ struct PySample {
     row_subset: Option<Vec<usize>>,
 }
 
+fn resolve_attached_table_source<'py>(
+    py: Python<'py>,
+    table_owner: Option<&Py<PyAny>>,
+    unit_col: Option<&str>,
+    row_subset: Option<&[usize]>,
+    data: Option<&Bound<'py, PyAny>>,
+    unit: Option<&str>,
+) -> PyResult<(Table, Option<Vec<usize>>, String)> {
+    if let Some(df) = data {
+        let ucol = unit
+            .map(str::to_owned)
+            .or_else(|| unit_col.map(str::to_owned))
+            .ok_or_else(|| {
+                so_err_to_py(SoError::InvalidInput(
+                    "table-backed estimation requires a `unit` column name to verify ID alignment against Sample"
+                        .to_owned(),
+                ))
+            })?;
+        let table = extract_table(py, df)?;
+        Ok((table, None, ucol))
+    } else {
+        let owner = table_owner.ok_or_else(|| {
+            so_err_to_py(SoError::InvalidInput(
+                "Sample has no attached table; pass `data=` explicitly or construct with `so.infer.sample(df, unit=...)`"
+                    .to_owned(),
+            ))
+        })?;
+        let ucol = unit
+            .map(str::to_owned)
+            .or_else(|| unit_col.map(str::to_owned))
+            .ok_or_else(|| {
+                so_err_to_py(SoError::InvalidInput(
+                    "Sample has no unit column name; pass `unit=` explicitly".to_owned(),
+                ))
+            })?;
+        let table = extract_table(py, owner.bind(py))?;
+        Ok((table, row_subset.map(<[usize]>::to_vec), ucol))
+    }
+}
+
 impl PySample {
     fn resolve_table_source<'py>(
         &self,
@@ -1166,63 +1628,44 @@ impl PySample {
         data: Option<&Bound<'py, PyAny>>,
         unit: Option<&str>,
     ) -> PyResult<(Table, Option<Vec<usize>>, String)> {
-        if let Some(df) = data {
-            let ucol = unit
-                .map(str::to_owned)
-                .or_else(|| self.unit_col.clone())
-                .ok_or_else(|| {
-                    so_err_to_py(SoError::InvalidInput(
-                        "table-backed estimation requires a `unit` column name to verify ID alignment against Sample"
-                            .to_owned(),
-                    ))
-                })?;
-            let table = extract_table(py, df)?;
-            Ok((table, None, ucol))
-        } else {
-            let owner = self.table_owner.as_ref().ok_or_else(|| {
-                so_err_to_py(SoError::InvalidInput(
-                    "Sample has no attached table; pass `data=` explicitly or construct with `so.infer.sample(df, unit=...)`"
-                        .to_owned(),
-                ))
-            })?;
-            let ucol = unit
-                .map(str::to_owned)
-                .or_else(|| self.unit_col.clone())
-                .ok_or_else(|| {
-                    so_err_to_py(SoError::InvalidInput(
-                        "Sample has no unit column name; pass `unit=` explicitly".to_owned(),
-                    ))
-                })?;
-            let table = extract_table(py, owner.bind(py))?;
-            Ok((table, self.row_subset.clone(), ucol))
-        }
+        resolve_attached_table_source(
+            py,
+            self.table_owner.as_ref(),
+            self.unit_col.as_deref(),
+            self.row_subset.as_deref(),
+            data,
+            unit,
+        )
     }
 }
 
 #[pymethods]
 impl PySample {
-    /// Create a table-backed `Sample` with unique integer `unit` IDs and optional `cluster` IDs.
+    /// Create a table-backed `Sample` with unique integer `unit` IDs, optional `cluster` IDs,
+    /// and optional integer `time` axis column.
     #[staticmethod]
-    #[pyo3(signature = (data, unit, cluster = None))]
+    #[pyo3(signature = (data, unit, cluster = None, *, time = None))]
     fn from_table(
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         unit: &str,
         cluster: Option<&str>,
+        time: Option<&str>,
     ) -> PyResult<Self> {
-        sample(py, data, unit, cluster)
+        sample(py, data, unit, cluster, time)
     }
 
-    /// Create an array-only `Sample` directly from unique integer `unit_ids` and optional
-    /// `cluster_ids` without attaching a Python table.
+    /// Create an array-only `Sample` directly from unique integer `unit_ids`, optional
+    /// `cluster_ids`, and optional integer `time_ids` without attaching a Python table.
     #[staticmethod]
-    #[pyo3(signature = (unit_ids, cluster_ids = None))]
+    #[pyo3(signature = (unit_ids, cluster_ids = None, *, time_ids = None))]
     fn from_ids(
         py: Python<'_>,
         unit_ids: &Bound<'_, PyAny>,
         cluster_ids: Option<&Bound<'_, PyAny>>,
+        time_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        sample_from_ids(py, unit_ids, cluster_ids)
+        sample_from_ids(py, unit_ids, cluster_ids, time_ids)
     }
 
     #[getter]
@@ -1243,6 +1686,39 @@ impl PySample {
     #[getter]
     fn n_clusters(&self) -> Option<usize> {
         self.rows.root_n_clusters()
+    }
+
+    #[getter]
+    fn has_time_axis(&self) -> bool {
+        self.root.time_axis().is_some()
+    }
+
+    /// Construct a nominal-identity [`ResamplingPlan`] over this `Sample`'s selected rows.
+    ///
+    /// Supports `scheme` in `("iid", "cluster", "moving_block", "circular_block", "stationary_block")`.
+    #[pyo3(
+        signature = (scheme = "iid", *, n_replicates = StrictUsize(1000), seed = StrictU64(0), block_length = None, avg_block_len = None),
+        text_signature = "($self, scheme='iid', *, n_replicates=1000, seed=0, block_length=None, avg_block_len=None)"
+    )]
+    fn resampling_plan(
+        &self,
+        py: Python<'_>,
+        scheme: &str,
+        n_replicates: StrictUsize,
+        seed: StrictU64,
+        block_length: Option<&Bound<'_, PyAny>>,
+        avg_block_len: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyResamplingPlan> {
+        let rs_scheme = parse_resampling_scheme(scheme, block_length, avg_block_len)?;
+        let plan = py
+            .detach(|| ResamplingPlan::new(&self.rows, rs_scheme, n_replicates.0, seed.0))
+            .map_err(so_err_to_py)?;
+        Ok(PyResamplingPlan {
+            inner: plan,
+            table_owner: self.table_owner.as_ref().map(|o| o.clone_ref(py)),
+            unit_col: self.unit_col.clone(),
+            row_subset: self.row_subset.clone(),
+        })
     }
 
     fn __len__(&self) -> usize {
@@ -1503,6 +1979,7 @@ impl PySample {
                     &ucol,
                     &where_spec,
                 )?;
+                validate_formula_table_lossless_i64(formula, &active_table)?;
                 OlsModel::fit_stage_formula(&active_rows, &active_table.as_view(), formula)
             })
             .map_err(so_err_to_py)?;
@@ -1553,6 +2030,7 @@ impl PySample {
                     &ucol,
                     &where_spec,
                 )?;
+                validate_formula_table_lossless_i64(formula, &active_table)?;
                 LogitModel::fit_stage_formula(&active_rows, &active_table.as_view(), formula)
             })
             .map_err(so_err_to_py)?;
@@ -1817,10 +2295,14 @@ impl PyEstimate {
     }
 
     /// Compute pointwise first-order asymptotic normal inference under explicit `vcov`
-    /// (`"hc0"` or `"cr0"`), without refitting.
+    /// (`"hc0"`, `"cr0"`, `"hac"`, or `"driscoll_kraay"`), without refitting.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
     #[pyo3(
-        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0)),
-        text_signature = "($self, vcov, alpha=0.05, null=0.0)"
+        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, vcov, alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
     )]
     fn infer(
         &self,
@@ -1828,20 +2310,25 @@ impl PyEstimate {
         vcov: &str,
         alpha: StrictF64,
         null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
     ) -> PyResult<PyInference> {
-        let design = parse_infer_vcov(vcov)?;
-        let req = InferenceRequest::new(design)
-            .with_alpha(alpha.0)
-            .with_null(null.0);
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
         let out = py.detach(|| self.inner.infer(&req)).map_err(so_err_to_py)?;
         Ok(PyInference { inner: out })
     }
 
-    /// Produce a structured audit trail under explicit `vcov` (`"hc0"` or `"cr0"`),
-    /// matching `infer` validation and numerical refusal semantics without refitting.
+    /// Produce a structured audit trail under explicit `vcov` (`"hc0"`, `"cr0"`, `"hac"`, or
+    /// `"driscoll_kraay"`), matching `infer` validation and refusal semantics without refitting.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
     #[pyo3(
-        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0)),
-        text_signature = "($self, vcov, alpha=0.05, null=0.0)"
+        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, vcov, alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
     )]
     fn explain(
         &self,
@@ -1849,15 +2336,44 @@ impl PyEstimate {
         vcov: &str,
         alpha: StrictF64,
         null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
     ) -> PyResult<PyExplanation> {
-        let design = parse_infer_vcov(vcov)?;
-        let req = InferenceRequest::new(design)
-            .with_alpha(alpha.0)
-            .with_null(null.0);
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
         let out = py
             .detach(|| self.inner.explain(&req))
             .map_err(so_err_to_py)?;
         Ok(PyExplanation { inner: out })
+    }
+
+    /// Assemble a structured, JSON-compatible `EvidenceReport` dict (`schema_version == 1`)
+    /// separating mechanically verified checks from unverified statistical assumptions.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
+    #[pyo3(
+        signature = (vcov, alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, vcov, alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
+    )]
+    fn evidence<'py>(
+        &self,
+        py: Python<'py>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
+        let rep = py
+            .detach(|| self.inner.evidence(&req))
+            .map_err(so_err_to_py)?;
+        evidence_report_to_pydict(py, &rep)
     }
 
     fn __neg__(&self, py: Python<'_>) -> PyResult<Self> {
@@ -2090,6 +2606,101 @@ impl PyOlsStage {
         Ok(PyGeneratedColumn { inner: col })
     }
 
+    /// Extract a composable scalar `Estimate` for the 0-based `col_index` coefficient
+    /// reusing this stage's retained factorization without refitting.
+    #[pyo3(signature = (col_index))]
+    fn estimate_coef(&self, py: Python<'_>, col_index: &Bound<'_, PyAny>) -> PyResult<PyEstimate> {
+        let idx = extract_strict_nonneg_usize(col_index, "col_index")?;
+        let est = py
+            .detach(|| self.inner.estimate_coef(idx))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Extract a composable scalar `Estimate` for named formula `term` without refitting.
+    #[pyo3(signature = (term))]
+    fn estimate_term(&self, py: Python<'_>, term: &str) -> PyResult<PyEstimate> {
+        let est = py
+            .detach(|| self.inner.estimate_term(term))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Extract a composable scalar `Estimate` for linear contrast `c^T beta` without refitting.
+    #[pyo3(signature = (contrast))]
+    fn estimate_contrast(
+        &self,
+        py: Python<'_>,
+        contrast: &Bound<'_, PyAny>,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(contrast, "contrast")?;
+        let c_arr = Array1F64::extract(contrast)?;
+        let c_slice = c_arr.as_slice()?;
+        let est = py
+            .detach(|| self.inner.estimate_contrast(c_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Evaluate a batch of linear contrasts `contrasts` of shape `(n_features, n_contrasts)`
+    /// directly to a list of [`Inference`] results reusing this stage's retained factorization.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
+    #[pyo3(
+        signature = (contrasts, vcov = "hc0", alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, contrasts, vcov='hc0', alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
+    )]
+    fn infer_contrasts(
+        &self,
+        py: Python<'_>,
+        contrasts: &Bound<'_, PyAny>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
+    ) -> PyResult<Vec<PyInference>> {
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
+        validate_numeric_py_input(contrasts, "contrasts")?;
+        let c_arr = Array2F64::extract(contrasts)?;
+        let c_ref = c_arr.as_mat_ref()?;
+        let out = py
+            .detach(|| self.inner.infer_contrasts(c_ref, &req))
+            .map_err(so_err_to_py)?;
+        Ok(out.into_iter().map(|inner| PyInference { inner }).collect())
+    }
+
+    /// Evaluate inference for all fitted coefficients of this stage in a single batch pass.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
+    #[pyo3(
+        signature = (vcov = "hc0", alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, vcov='hc0', alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
+    )]
+    fn infer_coefs(
+        &self,
+        py: Python<'_>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
+    ) -> PyResult<Vec<PyInference>> {
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
+        let out = py
+            .detach(|| self.inner.infer_coefs(&req))
+            .map_err(so_err_to_py)?;
+        Ok(out.into_iter().map(|inner| PyInference { inner }).collect())
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "OlsStage(label={:?}, n_selected={}, n_features={})",
@@ -2200,6 +2811,101 @@ impl PyLogitStage {
         Ok(PyGeneratedColumn { inner: col })
     }
 
+    /// Extract a composable scalar `Estimate` for the 0-based `col_index` coefficient
+    /// reusing this stage's retained Fisher factorization without refitting.
+    #[pyo3(signature = (col_index))]
+    fn estimate_coef(&self, py: Python<'_>, col_index: &Bound<'_, PyAny>) -> PyResult<PyEstimate> {
+        let idx = extract_strict_nonneg_usize(col_index, "col_index")?;
+        let est = py
+            .detach(|| self.inner.estimate_coef(idx))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Extract a composable scalar `Estimate` for named formula `term` without refitting.
+    #[pyo3(signature = (term))]
+    fn estimate_term(&self, py: Python<'_>, term: &str) -> PyResult<PyEstimate> {
+        let est = py
+            .detach(|| self.inner.estimate_term(term))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Extract a composable scalar `Estimate` for linear contrast `c^T beta` without refitting.
+    #[pyo3(signature = (contrast))]
+    fn estimate_contrast(
+        &self,
+        py: Python<'_>,
+        contrast: &Bound<'_, PyAny>,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(contrast, "contrast")?;
+        let c_arr = Array1F64::extract(contrast)?;
+        let c_slice = c_arr.as_slice()?;
+        let est = py
+            .detach(|| self.inner.estimate_contrast(c_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Evaluate a batch of linear contrasts `contrasts` of shape `(n_features, n_contrasts)`
+    /// directly to a list of [`Inference`] results reusing this stage's retained factorization.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
+    #[pyo3(
+        signature = (contrasts, vcov = "hc0", alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, contrasts, vcov='hc0', alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
+    )]
+    fn infer_contrasts(
+        &self,
+        py: Python<'_>,
+        contrasts: &Bound<'_, PyAny>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
+    ) -> PyResult<Vec<PyInference>> {
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
+        validate_numeric_py_input(contrasts, "contrasts")?;
+        let c_arr = Array2F64::extract(contrasts)?;
+        let c_ref = c_arr.as_mat_ref()?;
+        let out = py
+            .detach(|| self.inner.infer_contrasts(c_ref, &req))
+            .map_err(so_err_to_py)?;
+        Ok(out.into_iter().map(|inner| PyInference { inner }).collect())
+    }
+
+    /// Evaluate inference for all fitted coefficients of this stage in a single batch pass.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 method signature exposes explicit keyword-only HAC options"
+    )]
+    #[pyo3(
+        signature = (vcov = "hc0", alpha = StrictF64(0.05), null = StrictF64(0.0), *, kernel = None, lags = None, bandwidth = None, auto = None),
+        text_signature = "($self, vcov='hc0', alpha=0.05, null=0.0, *, kernel=None, lags=None, bandwidth=None, auto=None)"
+    )]
+    fn infer_coefs(
+        &self,
+        py: Python<'_>,
+        vcov: &str,
+        alpha: StrictF64,
+        null: StrictF64,
+        kernel: Option<&str>,
+        lags: Option<&Bound<'_, PyAny>>,
+        bandwidth: Option<&Bound<'_, PyAny>>,
+        auto: Option<&str>,
+    ) -> PyResult<Vec<PyInference>> {
+        let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto)?;
+        let out = py
+            .detach(|| self.inner.infer_coefs(&req))
+            .map_err(so_err_to_py)?;
+        Ok(out.into_iter().map(|inner| PyInference { inner }).collect())
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "LogitStage(label={:?}, n_selected={}, n_features={})",
@@ -2292,18 +2998,720 @@ impl PyGeneratedColumn {
 }
 
 // ============================================================================
+// Phase 4A/4B handles: ResamplingPlan, BootstrapEstimate, PosteriorEstimate
+// ============================================================================
+
+/// Nominal-identity resampling plan (`Arc::ptr_eq`) for cross-domain paired bootstrap
+/// estimation (`iid`, `cluster`, `moving_block`, `circular_block`, `stationary_block`).
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "ResamplingPlan",
+    module = "statoxide.infer"
+)]
+struct PyResamplingPlan {
+    inner: ResamplingPlan,
+    table_owner: Option<Py<PyAny>>,
+    unit_col: Option<String>,
+    row_subset: Option<Vec<usize>>,
+}
+
+impl PyResamplingPlan {
+    fn resolve_table_source<'py>(
+        &self,
+        py: Python<'py>,
+        data: Option<&Bound<'py, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<(Table, Option<Vec<usize>>, String)> {
+        resolve_attached_table_source(
+            py,
+            self.table_owner.as_ref(),
+            self.unit_col.as_deref(),
+            self.row_subset.as_deref(),
+            data,
+            unit,
+        )
+    }
+}
+
+#[pymethods]
+impl PyResamplingPlan {
+    #[getter]
+    fn scheme(&self) -> &'static str {
+        scheme_str(self.inner.scheme())
+    }
+
+    #[getter]
+    fn n_units(&self) -> usize {
+        self.inner.n_units()
+    }
+
+    #[getter]
+    fn n_replicates(&self) -> usize {
+        self.inner.n_replicates()
+    }
+
+    #[getter]
+    fn seed(&self) -> u64 {
+        self.inner.seed()
+    }
+
+    #[getter]
+    fn n_clusters(&self) -> Option<usize> {
+        self.inner.n_clusters()
+    }
+
+    /// Return `True` iff `self` and `other` reference the exact same nominal plan instance.
+    fn same_plan(&self, other: &Self) -> bool {
+        self.inner.is_same_plan(&other.inner)
+    }
+
+    /// Bootstrap the sample mean of numeric `column` (optionally filtered to a subgroup via
+    /// boolean column name or 1D boolean mask `where`) on this plan's shared resampled worlds.
+    #[pyo3(signature = (column, r#where = None, *, data = None, unit = None))]
+    fn mean(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        r#where: Option<&Bound<'_, PyAny>>,
+        data: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    plan.rows(),
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                let vals = extract_numeric_column(&active_table, column)?;
+                if active_rows.same_selection(plan.rows()) {
+                    bootstrap_mean_with_plan(&plan, &vals)
+                } else {
+                    bootstrap_subgroup_mean_with_plan(&plan, &active_rows, &vals)
+                }
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format_bounded_py_label(format!("mean:{column}")),
+        })
+    }
+
+    /// Bootstrap the sample mean directly from a 1D numeric array `y` aligned with this plan.
+    #[pyo3(signature = (y))]
+    fn mean_values(&self, py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyBootstrapEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        let y_arr = Array1F64::extract(y)?;
+        let y_slice = y_arr.as_slice()?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| bootstrap_mean_with_plan(&plan, y_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: "mean".to_owned(),
+        })
+    }
+
+    /// Bootstrap full-rank OLS via Wilkinson-Rogers `formula` on this plan's resampled worlds
+    /// and extract the paired [`BootstrapEstimate`] for `term`.
+    #[pyo3(signature = (formula, term, *, data = None, r#where = None, unit = None))]
+    fn ols(
+        &self,
+        py: Python<'_>,
+        formula: &str,
+        term: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    plan.rows(),
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                if !active_rows.same_selection(plan.rows()) {
+                    return Err(SoError::UnsupportedOperation(
+                        "ResamplingPlan.ols requires the full plan frame; construct a ResamplingPlan on sample.filter(where) for subgroup OLS bootstrap"
+                            .to_owned(),
+                    ));
+                }
+                validate_formula_table_lossless_i64(formula, &active_table)?;
+                OlsModel::bootstrap_formula_with_plan(&active_table.as_view(), formula, term, &plan)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format_bounded_py_label(format!("ols:{term}")),
+        })
+    }
+
+    /// Bootstrap full-rank OLS directly on design matrix `x` and response vector `y` aligned
+    /// with this plan, extracting the 0-based `term_index` coefficient.
+    #[pyo3(signature = (x, y, term_index))]
+    fn ols_xy(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        term_index: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        let col_idx = extract_strict_nonneg_usize(term_index, "term_index")?;
+        validate_numeric_py_input(x, "x")?;
+        validate_numeric_py_input(y, "y")?;
+        let x_arr = Array2F64::extract(x)?;
+        let y_arr = Array1F64::extract(y)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let y_slice = y_arr.as_slice()?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| {
+                let joint = OlsModel::bootstrap_with_plan(x_ref, y_slice, &plan)?;
+                joint.component(col_idx)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format!("ols[{col_idx}]"),
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResamplingPlan(scheme={:?}, n_units={}, n_replicates={}, seed={})",
+            scheme_str(self.inner.scheme()),
+            self.inner.n_units(),
+            self.inner.n_replicates(),
+            self.inner.seed()
+        )
+    }
+}
+
+/// Composable scalar bootstrap estimate bound to a nominal [`ResamplingPlan`].
+///
+/// Supports paired arithmetic with other `BootstrapEstimate` instances sharing the exact same
+/// `ResamplingPlan` as well as finite scalar constants, propagating both replicate alignment
+/// and delete-1 jackknife acceleration for BCa intervals.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "BootstrapEstimate",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyBootstrapEstimate {
+    inner: BootstrapEstimate,
+    label: String,
+}
+
+#[pymethods]
+impl PyBootstrapEstimate {
+    #[getter]
+    fn estimate(&self) -> f64 {
+        self.inner.estimate()
+    }
+
+    #[getter]
+    fn std_error(&self) -> f64 {
+        self.inner.std_error()
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        bootstrap_status_str(self.inner.status())
+    }
+
+    #[getter]
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    #[getter]
+    fn n_replicates(&self) -> usize {
+        self.inner.plan().n_replicates()
+    }
+
+    /// Return `True` iff `self` and `other` originate from the exact same nominal `ResamplingPlan`.
+    fn same_plan(&self, other: &Self) -> bool {
+        self.inner.plan().is_same_plan(other.inner.plan())
+    }
+
+    /// Compute a two-sided bootstrap confidence interval under `method` (`"bca"`,
+    /// `"percentile"`, `"basic"`, `"normal"`, or `"normal_bias_corrected"`).
+    ///
+    /// Returns `None` when `status` is `"degenerate"` or `"unstable_denominator"`.
+    #[pyo3(
+        signature = (method = "bca", conf_level = StrictF64(0.95)),
+        text_signature = "($self, method='bca', conf_level=0.95)"
+    )]
+    fn ci(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        conf_level: StrictF64,
+    ) -> PyResult<Option<PyConfInt>> {
+        let ci_method = parse_bootstrap_ci_method(method)?;
+        let out = py
+            .detach(|| self.inner.ci(ci_method, conf_level.0))
+            .map_err(so_err_to_py)?;
+        Ok(out.map(|inner| PyConfInt { inner }))
+    }
+
+    /// Assemble a structured, JSON-compatible `EvidenceReport` dict (`schema_version == 1`).
+    #[pyo3(
+        signature = (method = "bca", conf_level = StrictF64(0.95)),
+        text_signature = "($self, method='bca', conf_level=0.95)"
+    )]
+    fn evidence<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+        conf_level: StrictF64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ci_method = parse_bootstrap_ci_method(method)?;
+        let lbl = self.label.clone();
+        let rep = py
+            .detach(|| self.inner.evidence(lbl, ci_method, conf_level.0))
+            .map_err(so_err_to_py)?;
+        evidence_report_to_pydict(py, &rep)
+    }
+
+    fn __neg__(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.scale(-1.0)).map_err(so_err_to_py)?;
+        Ok(Self {
+            inner,
+            label: format_bounded_py_label(format!("(-{})", self.label)),
+        })
+    }
+
+    fn __pos__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let rhs_lbl = other.label.clone();
+            let inner = py
+                .detach(|| self.inner.try_add(&rhs_est))
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} + {rhs_lbl})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py.detach(|| self.inner.shift(k)).map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} + {k})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py.detach(|| self.inner.shift(k)).map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({k} + {})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __sub__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let rhs_lbl = other.label.clone();
+            let inner = py
+                .detach(|| self.inner.try_sub(&rhs_est))
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} - {rhs_lbl})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py.detach(|| self.inner.shift(-k)).map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} - {k})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rsub__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py
+                .detach(|| self.inner.scale(-1.0)?.shift(k))
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({k} - {})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let rhs_lbl = other.label.clone();
+            let inner = py
+                .detach(|| self.inner.try_mul(&rhs_est))
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} * {rhs_lbl})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py.detach(|| self.inner.scale(k)).map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} * {k})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py.detach(|| self.inner.scale(k)).map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({k} * {})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __truediv__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let rhs_lbl = other.label.clone();
+            let inner = py
+                .detach(|| self.inner.try_div(&rhs_est))
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} / {rhs_lbl})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py
+                .detach(|| self.inner.div_scalar(k))
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({} / {k})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rtruediv__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py
+                .detach(|| {
+                    if !k.is_finite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "numerator".to_owned(),
+                            index: 0,
+                        });
+                    }
+                    let plan = self.inner.plan().clone();
+                    let reps = vec![k; plan.n_replicates()];
+                    let deltas = plan.jackknife_units().map(|u| vec![0.0_f64; u]);
+                    let k_est =
+                        BootstrapEstimate::from_replicates_with_deltas(plan, k, reps, deltas)?;
+                    k_est.try_div(&self.inner)
+                })
+                .map_err(so_err_to_py)?;
+            let label = format_bounded_py_label(format!("({k} / {})", self.label));
+            return Ok(Py::new(py, Self { inner, label })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BootstrapEstimate(label={:?}, estimate={:?}, status={:?}, n_replicates={})",
+            self.label,
+            self.inner.estimate(),
+            bootstrap_status_str(self.inner.status()),
+            self.inner.plan().n_replicates()
+        )
+    }
+}
+
+/// Composable 2D `(n_chains, n_draws)` Bayesian posterior quantity bound to a nominal
+/// `PosteriorDrawPlan`, preserving Markov chain geometry across paired arithmetic.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "PosteriorEstimate",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+pub(crate) struct PyPosteriorEstimate {
+    pub(crate) inner: PosteriorEstimate,
+}
+
+#[pymethods]
+impl PyPosteriorEstimate {
+    #[getter]
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        posterior_status_str(self.inner.status())
+    }
+
+    #[getter]
+    fn n_chains(&self) -> usize {
+        self.inner.n_chains()
+    }
+
+    #[getter]
+    fn n_draws(&self) -> usize {
+        self.inner.n_draws()
+    }
+
+    #[getter]
+    fn mean(&self) -> f64 {
+        self.inner.mean()
+    }
+
+    #[getter]
+    fn median(&self) -> f64 {
+        self.inner.median()
+    }
+
+    #[getter]
+    fn sd(&self) -> f64 {
+        self.inner.sd()
+    }
+
+    #[getter]
+    fn draws<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        PyArray1::from_slice(py, self.inner.draws())
+            .reshape([self.inner.n_chains(), self.inner.n_draws()])
+    }
+
+    /// Return `True` iff `self` and `other` originate from the exact same joint MCMC run.
+    fn same_plan(&self, other: &Self) -> bool {
+        self.inner.plan().is_same_plan(other.inner.plan())
+    }
+
+    /// Compute an `"equal_tailed"` (ETI) or `"shortest_hpd"` (Chen-Shao HDI) credible interval.
+    ///
+    /// Returns `None` when `status` is `"degenerate"` or `"unstable_denominator"`.
+    #[pyo3(
+        signature = (kind = "equal_tailed", prob = StrictF64(0.95)),
+        text_signature = "($self, kind='equal_tailed', prob=0.95)"
+    )]
+    fn credible_interval(
+        &self,
+        py: Python<'_>,
+        kind: &str,
+        prob: StrictF64,
+    ) -> PyResult<Option<PyConfInt>> {
+        let interval_kind = parse_posterior_interval_kind(kind)?;
+        let out = py
+            .detach(|| self.inner.credible_interval(interval_kind, prob.0))
+            .map_err(so_err_to_py)?;
+        Ok(out.map(|inner| PyConfInt { inner }))
+    }
+
+    /// Vehtari et al. (2021) split rank-normalized R-hat preserving 2D `(n_chains, n_draws)` geometry.
+    fn r_hat(&self, py: Python<'_>) -> PyResult<f64> {
+        py.detach(|| self.inner.r_hat()).map_err(so_err_to_py)
+    }
+
+    /// Vehtari et al. (2021) rank-normalized Bulk-ESS preserving 2D `(n_chains, n_draws)` geometry.
+    fn ess_bulk(&self, py: Python<'_>) -> PyResult<f64> {
+        py.detach(|| self.inner.ess_bulk()).map_err(so_err_to_py)
+    }
+
+    /// Vehtari et al. (2021) quantile Tail-ESS preserving 2D `(n_chains, n_draws)` geometry.
+    fn ess_tail(&self, py: Python<'_>) -> PyResult<f64> {
+        py.detach(|| self.inner.ess_tail()).map_err(so_err_to_py)
+    }
+
+    /// Monte Carlo standard error of the posterior mean (`None` if `"unstable_denominator"`).
+    fn mcse_mean(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        py.detach(|| self.inner.mcse_mean()).map_err(so_err_to_py)
+    }
+
+    /// Monte Carlo standard error of the posterior SD (`None` if `"unstable_denominator"`).
+    fn mcse_sd(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        py.detach(|| self.inner.mcse_sd()).map_err(so_err_to_py)
+    }
+
+    /// Assemble a structured, JSON-compatible `EvidenceReport` dict (`schema_version == 1`).
+    #[pyo3(
+        signature = (kind = "equal_tailed", prob = StrictF64(0.95)),
+        text_signature = "($self, kind='equal_tailed', prob=0.95)"
+    )]
+    fn evidence<'py>(
+        &self,
+        py: Python<'py>,
+        kind: &str,
+        prob: StrictF64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let interval_kind = parse_posterior_interval_kind(kind)?;
+        let rep = py
+            .detach(|| self.inner.evidence(interval_kind, prob.0))
+            .map_err(so_err_to_py)?;
+        evidence_report_to_pydict(py, &rep)
+    }
+
+    fn __neg__(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.neg()).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    fn __pos__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __add__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let inner = py
+                .detach(|| self.inner.try_add(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py.detach(|| self.inner.shift(k)).map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __radd__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py.detach(|| self.inner.shift(k)).map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __sub__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let inner = py
+                .detach(|| self.inner.try_sub(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py
+                .detach(|| self.inner.sub_scalar(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rsub__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py
+                .detach(|| self.inner.rsub_scalar(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __mul__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let inner = py
+                .detach(|| self.inner.try_mul(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py.detach(|| self.inner.scale(k)).map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rmul__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py.detach(|| self.inner.scale(k)).map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __truediv__(&self, py: Python<'_>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = rhs.extract::<PyRef<'_, Self>>() {
+            let rhs_est = other.inner.clone();
+            let inner = py
+                .detach(|| self.inner.try_div(&rhs_est))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        if let Some(k) = extract_scalar_const_opt(rhs)? {
+            let inner = py
+                .detach(|| self.inner.div_scalar(k))
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __rtruediv__(&self, py: Python<'_>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(k) = extract_scalar_const_opt(lhs)? {
+            let inner = py
+                .detach(|| {
+                    if !k.is_finite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "numerator".to_owned(),
+                            index: 0,
+                        });
+                    }
+                    let plan = self.inner.plan().clone();
+                    let k_est = PosteriorEstimate::from_draws(
+                        plan.clone(),
+                        vec![k; plan.total_draws()],
+                        format!("{k}"),
+                    )?;
+                    k_est.try_div(&self.inner)
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(Py::new(py, Self { inner })?.into_any());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PosteriorEstimate(label={:?}, status={:?}, shape=({}, {}))",
+            self.inner.label(),
+            posterior_status_str(self.inner.status()),
+            self.inner.n_chains(),
+            self.inner.n_draws()
+        )
+    }
+}
+
+// ============================================================================
 // Module-level constructors & registration
 // ============================================================================
 
 /// Construct a table-backed root [`Sample`] from a Polars/PyArrow/Pandas DataFrame or
-/// column dict with unique non-missing integer `unit` IDs and optional one-way `cluster` IDs.
+/// column dict with unique non-missing integer `unit` IDs, optional one-way `cluster` IDs,
+/// and optional integer `time` axis column.
 #[pyfunction]
-#[pyo3(signature = (data, unit, cluster = None))]
+#[pyo3(signature = (data, unit, cluster = None, *, time = None))]
 fn sample(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     unit: &str,
     cluster: Option<&str>,
+    time: Option<&str>,
 ) -> PyResult<PySample> {
     let table = extract_table(py, data)?;
     let root = py
@@ -2313,7 +3721,14 @@ fn sample(
                 Some(col) => Some(require_i64_column(&table, col, "cluster")?),
                 None => None,
             };
-            Sample::new(unit_ids, cluster_ids)
+            let s = Sample::new(unit_ids, cluster_ids)?;
+            match time {
+                Some(tcol) => {
+                    let time_ids = require_i64_column(&table, tcol, "time")?;
+                    s.with_time_axis(time_ids)
+                }
+                None => Ok(s),
+            }
         })
         .map_err(so_err_to_py)?;
     let rows = root.rows();
@@ -2327,21 +3742,32 @@ fn sample(
 }
 
 /// Construct an array-only root [`Sample`] directly from unique non-missing integer
-/// `unit_ids` and optional one-way `cluster_ids`.
+/// `unit_ids`, optional one-way `cluster_ids`, and optional integer `time_ids`.
 #[pyfunction]
-#[pyo3(signature = (unit_ids, cluster_ids = None))]
+#[pyo3(signature = (unit_ids, cluster_ids = None, *, time_ids = None))]
 fn sample_from_ids(
     py: Python<'_>,
     unit_ids: &Bound<'_, PyAny>,
     cluster_ids: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySample> {
     let ids = extract_strict_i64_vec(unit_ids, "unit_ids")?;
     let clusters = match cluster_ids {
         Some(obj) if !obj.is_none() => Some(extract_strict_i64_vec(obj, "cluster_ids")?),
         _ => None,
     };
+    let times = match time_ids {
+        Some(obj) if !obj.is_none() => Some(extract_strict_i64_vec(obj, "time_ids")?),
+        _ => None,
+    };
     let root = py
-        .detach(|| Sample::new(&ids, clusters.as_deref()))
+        .detach(|| {
+            let s = Sample::new(&ids, clusters.as_deref())?;
+            match times.as_deref() {
+                Some(ts) => s.with_time_axis(ts),
+                None => Ok(s),
+            }
+        })
         .map_err(so_err_to_py)?;
     let rows = root.rows();
     Ok(PySample {
@@ -2380,6 +3806,9 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyLogitStage>()?;
     sub.add_class::<PyGeneratedColumn>()?;
     sub.add_class::<PyEstimate>()?;
+    sub.add_class::<PyResamplingPlan>()?;
+    sub.add_class::<PyBootstrapEstimate>()?;
+    sub.add_class::<PyPosteriorEstimate>()?;
     sub.add_class::<PyConfInt>()?;
     sub.add_class::<PyDenominatorCheck>()?;
     sub.add_class::<PyLeafInfo>()?;
