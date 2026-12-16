@@ -62,8 +62,8 @@ pub use iv::{
 pub use panel::{
     BetweenModel, DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod,
     FeOlsConfig, FeOlsFit, FeOlsModel, FirstDifferenceModel, PanelLinearConfig, PanelLinearFit,
-    PanelVcovSpec, PooledOlsModel, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel,
-    ReVarianceMethod, hausman_test, pesaran_cd_test,
+    PanelVcovSpec, PooledOlsModel, PreparedFeOls, RandomEffectsConfig, RandomEffectsFit,
+    RandomEffectsModel, ReVarianceMethod, hausman_test, pesaran_cd_test,
 };
 pub use rdd::{RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, rdd_density_test};
 pub use synth::{

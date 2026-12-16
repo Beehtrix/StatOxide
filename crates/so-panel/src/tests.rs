@@ -1,16 +1,16 @@
-use so_core::{OwnedColumn, SoRng, Table};
-use so_linalg::Mat;
-use so_reg::OlsModel;
+use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoError, SoRng, Table};
+use so_linalg::{ColPivQrSolver, HdfeSpec, Mat, col_ref_from_slice};
+use so_reg::{OlsModel, WlsModel};
 
 use crate::{
     AugSynthConfig, AugmentedSynth, BetweenModel, BorusyakConfig, BorusyakImputation,
     CallawaySantAnna, CallawaySantAnnaConfig, ControlGroup, DidAggregation, DidEstMethod,
     DynamicPanelConfig, DynamicPanelGmm, DynamicPanelMethod, EventStudy, EventStudyConfig,
-    FamaMacBeth, FamaMacBethConfig, FamaMacBethSeMethod, FeOlsConfig, FeOlsModel,
+    FamaMacBeth, FamaMacBethConfig, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel,
     FirstDifferenceModel, HonestDidMethod, HonestDidSensitivity, IvConfig, IvEstimator, IvModel,
-    PanelLinearConfig, PanelVcovSpec, PooledOlsModel, RandomEffectsConfig, RandomEffectsModel,
-    RddConfig, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidSeMethod, SunAbraham,
-    SunAbrahamConfig, SurConfig, SurModel, SynthConfig, SyntheticControl, SyntheticDid,
+    PanelLinearConfig, PanelVcovSpec, PooledOlsModel, PreparedFeOls, RandomEffectsConfig,
+    RandomEffectsModel, RddConfig, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidSeMethod,
+    SunAbraham, SunAbrahamConfig, SurConfig, SurModel, SynthConfig, SyntheticControl, SyntheticDid,
     SystemEquation, ThreeSlsModel, hausman_test, pesaran_cd_test, rdd_density_test,
 };
 
@@ -33,20 +33,20 @@ fn fe_ols_two_way_hdfe_matches_full_dummy_ols_and_formula() {
     let firm_fe: Vec<f64> = (0..n_firms).map(|i| 0.7 * (i as f64) - 2.0).collect();
     let year_fe: Vec<f64> = (0..n_years).map(|t| -0.5 * (t as f64) + 1.0).collect();
 
-    for f in 0..n_firms {
-        for t in 0..n_years {
+    for (f, &alpha_f) in firm_fe.iter().enumerate() {
+        for (t, &gamma_t) in year_fe.iter().enumerate() {
             // Make slightly unbalanced without creating singletons.
             if f == 0 && t == 0 {
                 continue;
             }
-            let v1 = 0.4 * firm_fe[f] + rng.standard_normal();
-            let v2 = -0.3 * year_fe[t] + rng.standard_normal();
+            let v1 = 0.4 * alpha_f + rng.standard_normal();
+            let v2 = -0.3 * gamma_t + rng.standard_normal();
             let eps = 0.5 * rng.standard_normal();
             firms.push(f);
             years.push(t);
             x1.push(v1);
             x2.push(v2);
-            y.push(2.5 * v1 - 1.3 * v2 + firm_fe[f] + year_fe[t] + eps);
+            y.push(2.5 * v1 - 1.3 * v2 + alpha_f + gamma_t + eps);
         }
     }
     // Append a singleton firm to verify Correia singleton pruning.
@@ -1107,4 +1107,1040 @@ fn rdd_sharp_fuzzy_and_cjm_density_manipulation_test() {
         "manipulated density p={}",
         dens_bad.p_value
     );
+}
+
+// ============================================================================
+// 8. HDFE Bug H1/H2, PreparedFeOls Preconditions (C1a-C4), & Multi-Outcome Parity
+// ============================================================================
+
+/// Exact small-sample dummy-variable OLS/WLS oracle with iterative Correia singleton pruning.
+fn exact_dummy_fe_oracle(
+    y: &[f64],
+    x: &Mat<f64>,
+    fe_groups: &[&[usize]],
+    weights: Option<&[f64]>,
+    drop_singletons: bool,
+) -> (Vec<f64>, Vec<f64>, usize, usize, usize) {
+    let n = y.len();
+    let p = x.ncols();
+    let mut active: Vec<bool> = match weights {
+        Some(w) => w.iter().map(|&wi| wi > 0.0).collect(),
+        None => vec![true; n],
+    };
+
+    if drop_singletons {
+        loop {
+            let mut dropped = 0usize;
+            for &grp in fe_groups {
+                let mut counts = std::collections::BTreeMap::<usize, usize>::new();
+                for (i, &g) in grp.iter().enumerate() {
+                    if active[i] {
+                        *counts.entry(g).or_insert(0) += 1;
+                    }
+                }
+                for (i, &g) in grp.iter().enumerate() {
+                    if active[i] && counts[&g] <= 1 {
+                        active[i] = false;
+                        dropped += 1;
+                    }
+                }
+            }
+            if dropped == 0 {
+                break;
+            }
+        }
+    }
+
+    let act_idx: Vec<usize> = active
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &a)| a.then_some(i))
+        .collect();
+    let n_act = act_idx.len();
+    let n_sing = match weights {
+        Some(w) => active
+            .iter()
+            .zip(w.iter())
+            .filter(|&(&a, &wi)| !a && wi > 0.0)
+            .count(),
+        None => n - n_act,
+    };
+
+    let mut d_cols: Vec<Vec<f64>> = Vec::new();
+    for &grp in fe_groups {
+        let mut levels: Vec<usize> = act_idx.iter().map(|&i| grp[i]).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        for lvl in levels {
+            d_cols.push(
+                act_idx
+                    .iter()
+                    .map(|&i| if grp[i] == lvl { 1.0 } else { 0.0 })
+                    .collect(),
+            );
+        }
+    }
+
+    let sw: Vec<f64> = match weights {
+        Some(w) => act_idx.iter().map(|&i| w[i].sqrt()).collect(),
+        None => vec![1.0; n_act],
+    };
+    let d_w = Mat::from_fn(n_act, d_cols.len(), |r, c| sw[r] * d_cols[c][r]);
+    let qr_d = ColPivQrSolver::factor(d_w.as_ref(), Some(1e-12)).expect("dummy QR");
+    let absorbed_dof = qr_d.rank();
+
+    // Residualize X and y against D via dummy QR (exact weighted FWL projection).
+    let d_raw = Mat::from_fn(n_act, d_cols.len(), |r, c| d_cols[c][r]);
+    let residualize = |col: &[f64]| -> Vec<f64> {
+        let col_w: Vec<f64> = col.iter().zip(sw.iter()).map(|(&v, &s)| s * v).collect();
+        let gamma = qr_d.solve_ls(col_ref_from_slice(&col_w)).expect("proj ls");
+        (0..n_act)
+            .map(|r| {
+                let mut fit = 0.0_f64;
+                for c in 0..d_cols.len() {
+                    fit += d_raw[(r, c)] * gamma[c];
+                }
+                col[r] - fit
+            })
+            .collect()
+    };
+
+    let y_act: Vec<f64> = act_idx.iter().map(|&i| y[i]).collect();
+    let y_til = residualize(&y_act);
+    let mut x_til_cols = Vec::with_capacity(p);
+    for j in 0..p {
+        let xj: Vec<f64> = act_idx.iter().map(|&i| x[(i, j)]).collect();
+        x_til_cols.push(residualize(&xj));
+    }
+    let x_til_w = Mat::from_fn(n_act, p, |r, c| sw[r] * x_til_cols[c][r]);
+    let y_til_w: Vec<f64> = y_til.iter().zip(sw.iter()).map(|(&v, &s)| s * v).collect();
+    let qr_x = ColPivQrSolver::factor(x_til_w.as_ref(), None).expect("x_tilde QR");
+    let beta_col = qr_x
+        .solve_ls(col_ref_from_slice(&y_til_w))
+        .expect("beta ls");
+    let beta: Vec<f64> = (0..p).map(|j| beta_col[j]).collect();
+    let xtx_inv = qr_x.xtx_pinv().expect("xtx_pinv");
+
+    let mut rss = 0.0_f64;
+    for r in 0..n_act {
+        let mut fit = 0.0_f64;
+        for j in 0..p {
+            fit += x_til_cols[j][r] * beta[j];
+        }
+        let e = y_til[r] - fit;
+        let wi = weights.map_or(1.0, |w| w[act_idx[r]]);
+        rss += wi * e * e;
+    }
+    let df_resid = (n_act - qr_x.rank() - absorbed_dof) as f64;
+    let sig2 = rss / df_resid;
+    let se: Vec<f64> = (0..p).map(|j| (sig2 * xtx_inv[(j, j)]).sqrt()).collect();
+
+    (beta, se, n_act, n_sing, absorbed_dof)
+}
+
+fn assert_feols_fit_close(got: &FeOlsFit, expected: &FeOlsFit, tol: f64, ctx: &str) {
+    assert_eq!(got.n_obs_input, expected.n_obs_input, "{ctx}: n_obs_input");
+    assert_eq!(got.n_obs, expected.n_obs, "{ctx}: n_obs");
+    assert_eq!(
+        got.n_singletons_dropped, expected.n_singletons_dropped,
+        "{ctx}: n_singletons_dropped"
+    );
+    assert_eq!(got.active_mask, expected.active_mask, "{ctx}: active_mask");
+    assert_eq!(got.rank, expected.rank, "{ctx}: rank");
+    assert_eq!(
+        got.absorbed_dof, expected.absorbed_dof,
+        "{ctx}: absorbed_dof"
+    );
+    assert_eq!(
+        got.connected_components, expected.connected_components,
+        "{ctx}: connected_components"
+    );
+    assert_eq!(got.vcov_kind, expected.vcov_kind, "{ctx}: vcov_kind");
+    assert!(
+        (got.df_resid - expected.df_resid).abs() <= tol,
+        "{ctx}: df_resid"
+    );
+    assert!((got.df_t - expected.df_t).abs() <= tol, "{ctx}: df_t");
+    for j in 0..expected.coefficients.len() {
+        let b_scale = expected.coefficients[j].abs().max(1.0);
+        assert!(
+            (got.coefficients[j] - expected.coefficients[j]).abs() <= tol * b_scale,
+            "{ctx}: coef[{j}] got={} exp={}",
+            got.coefficients[j],
+            expected.coefficients[j]
+        );
+        let se_scale = expected.std_errors[j].abs().max(1.0);
+        assert!(
+            (got.std_errors[j] - expected.std_errors[j]).abs() <= tol * se_scale,
+            "{ctx}: se[{j}] got={} exp={}",
+            got.std_errors[j],
+            expected.std_errors[j]
+        );
+        let t_scale = expected.t_values[j].abs().max(1.0);
+        assert!(
+            (got.t_values[j] - expected.t_values[j]).abs() <= tol * t_scale,
+            "{ctx}: t[{j}] got={} exp={}",
+            got.t_values[j],
+            expected.t_values[j]
+        );
+        assert!(
+            (got.p_values[j] - expected.p_values[j]).abs() <= tol,
+            "{ctx}: p[{j}] got={} exp={}",
+            got.p_values[j],
+            expected.p_values[j]
+        );
+        for k in 0..expected.coefficients.len() {
+            let v_scale = expected.vcov[(j, k)].abs().max(1.0);
+            assert!(
+                (got.vcov[(j, k)] - expected.vcov[(j, k)]).abs() <= tol * v_scale,
+                "{ctx}: vcov[{j},{k}] got={} exp={}",
+                got.vcov[(j, k)],
+                expected.vcov[(j, k)]
+            );
+        }
+    }
+    let rss_scale = expected.rss.abs().max(1.0);
+    assert!(
+        (got.rss - expected.rss).abs() <= tol * rss_scale,
+        "{ctx}: rss got={} exp={}",
+        got.rss,
+        expected.rss
+    );
+    let sig_scale = expected.sigma.abs().max(1.0);
+    assert!(
+        (got.sigma - expected.sigma).abs() <= tol * sig_scale,
+        "{ctx}: sigma got={} exp={}",
+        got.sigma,
+        expected.sigma
+    );
+    assert!(
+        (got.within_r2 - expected.within_r2).abs() <= tol,
+        "{ctx}: within_r2"
+    );
+    assert!(
+        (got.adj_within_r2 - expected.adj_within_r2).abs() <= tol,
+        "{ctx}: adj_within_r2"
+    );
+    assert!(
+        (got.overall_r2 - expected.overall_r2).abs() <= tol,
+        "{ctx}: overall_r2"
+    );
+    let f_scale = expected.f_statistic.abs().max(1.0);
+    assert!(
+        (got.f_statistic - expected.f_statistic).abs() <= tol * f_scale,
+        "{ctx}: f_statistic"
+    );
+}
+
+#[test]
+fn test_bug_h1_hdfe_scale_equivariance() {
+    let mut rng = SoRng::seed(42);
+    let n = 40usize;
+    let firms: Vec<usize> = (0..n).map(|i| i / 4).collect();
+    let years: Vec<usize> = (0..n).map(|i| i % 4).collect();
+    let u_t = [-3.0, 1.0, -1.0, 3.0];
+
+    let mut x_vec = Vec::with_capacity(n);
+    let mut y_vec = Vec::with_capacity(n);
+    for i in 0..n {
+        let u_f = -2.0 + 4.0 * (firms[i] as f64) / 9.0;
+        let t_eff = u_t[years[i]];
+        let xi = 0.8 * t_eff + 0.3 * rng.standard_normal();
+        let yi = 2.5 * xi + u_f + 4.0 * t_eff + 0.1 * rng.standard_normal();
+        x_vec.push(xi);
+        y_vec.push(yi);
+    }
+    let x_base = Mat::from_fn(n, 1, |i, _| x_vec[i]);
+    let cfg = FeOlsConfig {
+        hdfe_tol: 1e-12,
+        ..FeOlsConfig::default()
+    };
+
+    let (oracle_b, oracle_se, _, _, _) =
+        exact_dummy_fe_oracle(&y_vec, &x_base, &[&firms, &years], None, true);
+    let base_fit =
+        FeOlsModel::fit(&y_vec, x_base.as_ref(), &[&firms, &years], &cfg).expect("base FeOls fit");
+    assert!((base_fit.coefficients[0] - oracle_b[0]).abs() <= 1e-11);
+    assert!((base_fit.std_errors[0] - oracle_se[0]).abs() <= 1e-11);
+
+    let prepared_base =
+        FeOlsModel::prepare(x_base.as_ref(), &[&firms, &years], &cfg).expect("prepare base");
+
+    for &alpha in &[1e-15_f64, 1e-12, 1.0, 1e12] {
+        // 1. Joint scaling (X, y) -> alpha * (X, y): coefficients, std_errors, and t_values invariant.
+        let x_s = Mat::from_fn(n, 1, |i, _| alpha * x_vec[i]);
+        let y_s: Vec<f64> = y_vec.iter().map(|&v| alpha * v).collect();
+        let fit_joint =
+            FeOlsModel::fit(&y_s, x_s.as_ref(), &[&firms, &years], &cfg).expect("joint scaled fit");
+        assert!(
+            (fit_joint.coefficients[0] - base_fit.coefficients[0]).abs() <= 1e-11,
+            "joint alpha={alpha:e}: beta={} vs {}",
+            fit_joint.coefficients[0],
+            base_fit.coefficients[0]
+        );
+        assert!(
+            (fit_joint.std_errors[0] - base_fit.std_errors[0]).abs() <= 1e-11,
+            "joint alpha={alpha:e}: se={} vs {}",
+            fit_joint.std_errors[0],
+            base_fit.std_errors[0]
+        );
+        assert!(
+            (fit_joint.t_values[0] - base_fit.t_values[0]).abs()
+                <= 1e-11 * base_fit.t_values[0].abs().max(1.0),
+            "joint alpha={alpha:e}: t={} vs {}",
+            fit_joint.t_values[0],
+            base_fit.t_values[0]
+        );
+
+        // 2. Outcome-only scaling (X, y) -> (X, alpha * y): coef & SE scale by |alpha|, t_values invariant.
+        let fit_y = prepared_base
+            .fit_outcome(&y_s, None)
+            .expect("outcome-scaled prepared fit");
+        let b_rel = (fit_y.coefficients[0] - alpha * base_fit.coefficients[0]).abs()
+            / (alpha.abs() * base_fit.coefficients[0].abs());
+        let se_rel = (fit_y.std_errors[0] - alpha.abs() * base_fit.std_errors[0]).abs()
+            / (alpha.abs() * base_fit.std_errors[0].abs());
+        let t_rel =
+            (fit_y.t_values[0] - base_fit.t_values[0]).abs() / base_fit.t_values[0].abs().max(1.0);
+        assert!(
+            b_rel <= 1e-11,
+            "outcome alpha={alpha:e}: coef rel_err={b_rel:.3e}"
+        );
+        assert!(
+            se_rel <= 1e-11,
+            "outcome alpha={alpha:e}: se rel_err={se_rel:.3e}"
+        );
+        assert!(
+            t_rel <= 1e-11,
+            "outcome alpha={alpha:e}: t rel_err={t_rel:.3e}"
+        );
+    }
+}
+
+#[test]
+fn test_bug_h2_hdfe_subnormal_weight_guard() {
+    let g = [0usize, 0, 1, 1];
+    let x = Mat::from_fn(4, 1, |i, _| [1.0, 2.0, 3.0, 5.0][i]);
+    let y = [1.0, 2.2, 2.9, 5.1];
+    let cfg_sub = FeOlsConfig {
+        weights: Some(vec![1e-315, 1e-315, 1.0, 1.0]),
+        ..FeOlsConfig::default()
+    };
+    let err = FeOlsModel::fit(&y, x.as_ref(), &[&g], &cfg_sub).unwrap_err();
+    assert!(matches!(err, SoError::NumericalInstability(_)));
+
+    // Proportional subnormal rescaling via PreparedFeOls::fit_outcome_with_config is also guarded.
+    let prepared = FeOlsModel::prepare(x.as_ref(), &[&g], &FeOlsConfig::default()).expect("prep");
+    let cfg_all_sub = FeOlsConfig {
+        weights: Some(vec![1e-315; 4]),
+        ..FeOlsConfig::default()
+    };
+    let err_prop = prepared
+        .fit_outcome_with_config(&y, &cfg_all_sub)
+        .unwrap_err();
+    assert!(matches!(err_prop, SoError::NumericalInstability(_)));
+}
+
+#[test]
+fn test_hdfe_prepared_preconditions_c1_to_c4() {
+    // Canonical 11-row 2-way panel exposing C1a, C1b, C1c, C2, and C3.
+    let firms = [0usize, 0, 1, 1, 1, 2, 2, 3, 3, 0, 0];
+    let years = [0usize, 1, 0, 1, 2, 2, 3, 3, 2, 0, 1];
+    let x_vals = [1.0, 2.0, 0.5, 15.0, 4.0, -1.0, 2.0, 1.5, -0.5, 0.0, 1.0];
+    let y1 = [2.0, 4.1, 1.2, 31.0, 8.5, -1.5, 3.8, 3.1, -0.9, 0.2, 2.1];
+    let x = Mat::from_fn(11, 1, |i, _| x_vals[i]);
+    let cfg = FeOlsConfig {
+        hdfe_tol: 1e-12,
+        ..FeOlsConfig::default()
+    };
+
+    let prepared_full: PreparedFeOls =
+        FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg).expect("prepare full");
+    assert_eq!(prepared_full.n_obs_input(), 11);
+    assert_eq!(prepared_full.n_obs(), 11);
+    assert_eq!(prepared_full.n_singletons_dropped(), 0);
+    assert_eq!(prepared_full.connected_components(), 1);
+    assert_eq!(prepared_full.absorbed_dof(), 7);
+    assert_eq!(prepared_full.rank(), 1);
+    assert_eq!(prepared_full.n_features(), 1);
+    assert_eq!(prepared_full.hdfe_tol(), 1e-12);
+    assert_eq!(prepared_full.x_demean_iterations().len(), 1);
+
+    // C1a: NaN on bipartite bridge row 4 splits components 1 -> 2 and drops absorbed_dof 7 -> 6.
+    let mut y_c1a = y1;
+    y_c1a[4] = f64::NAN;
+    assert!(matches!(
+        prepared_full.fit_outcome(&y_c1a, None),
+        Err(SoError::NonFiniteInput { index: 4, .. })
+    ));
+    assert!(matches!(
+        FeOlsModel::fit_multi(
+            &[&y1, &y_c1a],
+            x.as_ref(),
+            &[&firms, &years],
+            &cfg,
+            MissingPolicy::Raise
+        ),
+        Err(SoError::NonFiniteInput { index: 4, .. })
+    ));
+    let fits_c1a = FeOlsModel::fit_multi(
+        &[&y1, &y_c1a],
+        x.as_ref(),
+        &[&firms, &years],
+        &cfg,
+        MissingPolicy::Omit,
+    )
+    .expect("C1a common-sample fit_multi");
+    assert_eq!(fits_c1a[1].n_obs_input, 11);
+    assert_eq!(fits_c1a[1].n_obs, 10);
+    assert_eq!(fits_c1a[1].connected_components, 2);
+    assert_eq!(fits_c1a[1].absorbed_dof, 6);
+    assert!(!fits_c1a[1].active_mask[4]);
+    let keep_c1a: Vec<usize> = (0..11).filter(|&i| i != 4).collect();
+    let x_c1a = Mat::from_fn(10, 1, |r, _| x_vals[keep_c1a[r]]);
+    let y_c1a_sub: Vec<f64> = keep_c1a.iter().map(|&i| y1[i]).collect();
+    let f_c1a: Vec<usize> = keep_c1a.iter().map(|&i| firms[i]).collect();
+    let t_c1a: Vec<usize> = keep_c1a.iter().map(|&i| years[i]).collect();
+    let (b_c1a, se_c1a, n_c1a, _, dof_c1a) =
+        exact_dummy_fe_oracle(&y_c1a_sub, &x_c1a, &[&f_c1a, &t_c1a], None, true);
+    assert_eq!(n_c1a, 10);
+    assert_eq!(dof_c1a, 6);
+    assert!((fits_c1a[1].coefficients[0] - b_c1a[0]).abs() <= 1e-12);
+    assert!((fits_c1a[1].std_errors[0] - se_c1a[0]).abs() <= 1e-12);
+
+    // C1b: NaN on interior cycle row 3 (0 singletons dropped) — slicing X_tilde would inflate
+    // Gram by +40.50 and bias beta from 1.78 to 0.0533; PreparedFeOls rejects loudly and
+    // fit_multi(Omit) recovers exact 1.78!
+    let mut y_c1b = y1;
+    y_c1b[3] = f64::NAN;
+    assert!(matches!(
+        prepared_full.fit_outcome(&y_c1b, None),
+        Err(SoError::NonFiniteInput { index: 3, .. })
+    ));
+    let fits_c1b = FeOlsModel::fit_multi(
+        &[&y1, &y_c1b],
+        x.as_ref(),
+        &[&firms, &years],
+        &cfg,
+        MissingPolicy::Omit,
+    )
+    .expect("C1b common-sample fit_multi");
+    assert_eq!(fits_c1b[1].n_obs, 10);
+    assert_eq!(fits_c1b[1].n_singletons_dropped, 0);
+    assert_eq!(fits_c1b[1].absorbed_dof, 7);
+    let keep_c1b: Vec<usize> = (0..11).filter(|&i| i != 3).collect();
+    let x_c1b = Mat::from_fn(10, 1, |r, _| x_vals[keep_c1b[r]]);
+    let y_c1b_sub: Vec<f64> = keep_c1b.iter().map(|&i| y1[i]).collect();
+    let f_c1b: Vec<usize> = keep_c1b.iter().map(|&i| firms[i]).collect();
+    let t_c1b: Vec<usize> = keep_c1b.iter().map(|&i| years[i]).collect();
+    let (b_c1b, se_c1b, _, _, _) =
+        exact_dummy_fe_oracle(&y_c1b_sub, &x_c1b, &[&f_c1b, &t_c1b], None, true);
+    assert!((b_c1b[0] - 1.78).abs() < 1e-6);
+    assert!((fits_c1b[1].coefficients[0] - b_c1b[0]).abs() <= 1e-12);
+    assert!((fits_c1b[1].std_errors[0] - se_c1b[0]).abs() <= 1e-12);
+
+    // Explicitly prove stale-X_tilde slicing produces the +40.50 Gram inflation & 0.0533 bias.
+    let hdfe_full = HdfeSpec::new(&[&firms, &years])
+        .unwrap()
+        .with_tol(1e-12)
+        .unwrap()
+        .demean_columns(&[&x_vals])
+        .unwrap();
+    let hdfe_sub = HdfeSpec::new(&[&f_c1b, &t_c1b])
+        .unwrap()
+        .with_tol(1e-12)
+        .unwrap()
+        .demean_columns(&[
+            x_c1b.col(0).try_as_col_major().unwrap().as_slice(),
+            &y_c1b_sub,
+        ])
+        .unwrap();
+    let x_stale: Vec<f64> = keep_c1b.iter().map(|&i| hdfe_full.demeaned[0][i]).collect();
+    let x_true = &hdfe_sub.demeaned[0];
+    let y_true = &hdfe_sub.demeaned[1];
+    let gram_stale: f64 = x_stale.iter().map(|&v| v * v).sum();
+    let gram_true: f64 = x_true.iter().map(|&v| v * v).sum();
+    let gram_inflation = gram_stale - gram_true;
+    let beta_stale = x_stale
+        .iter()
+        .zip(y_true.iter())
+        .map(|(&a, &b)| a * b)
+        .sum::<f64>()
+        / gram_stale;
+    assert!((gram_inflation - 40.5).abs() < 1e-6);
+    assert!((beta_stale - 0.053_293_413).abs() < 1e-4);
+
+    // C1c: Single NaN on row 7 triggers 4-round Correia singleton cascade (10 -> 6 rows, dof 7 -> 3).
+    let mut y_c1c = y1;
+    y_c1c[7] = f64::NAN;
+    assert!(matches!(
+        prepared_full.fit_outcome(&y_c1c, None),
+        Err(SoError::NonFiniteInput { index: 7, .. })
+    ));
+    let fits_c1c = FeOlsModel::fit_multi(
+        &[&y1, &y_c1c],
+        x.as_ref(),
+        &[&firms, &years],
+        &cfg,
+        MissingPolicy::Omit,
+    )
+    .expect("C1c common-sample fit_multi");
+    assert_eq!(fits_c1c[1].n_obs_input, 11);
+    assert_eq!(fits_c1c[1].n_obs, 6);
+    assert_eq!(fits_c1c[1].n_singletons_dropped, 4);
+    assert_eq!(fits_c1c[1].absorbed_dof, 3);
+    let keep_c1c: Vec<usize> = (0..11).filter(|&i| i != 7).collect();
+    let x_c1c = Mat::from_fn(10, 1, |r, _| x_vals[keep_c1c[r]]);
+    let y_c1c_sub: Vec<f64> = keep_c1c.iter().map(|&i| y1[i]).collect();
+    let f_c1c: Vec<usize> = keep_c1c.iter().map(|&i| firms[i]).collect();
+    let t_c1c: Vec<usize> = keep_c1c.iter().map(|&i| years[i]).collect();
+    let (b_c1c, se_c1c, n_c1c, sing_c1c, dof_c1c) =
+        exact_dummy_fe_oracle(&y_c1c_sub, &x_c1c, &[&f_c1c, &t_c1c], None, true);
+    assert_eq!((n_c1c, sing_c1c, dof_c1c), (6, 4, 3));
+    assert!((fits_c1c[1].coefficients[0] - b_c1c[0]).abs() <= 1e-12);
+    assert!((fits_c1c[1].std_errors[0] - se_c1c[0]).abs() <= 1e-12);
+
+    // ±Inf is never treated as missing even under MissingPolicy::Omit; Propagate is rejected.
+    let mut y_inf = y1;
+    y_inf[2] = f64::INFINITY;
+    assert!(matches!(
+        FeOlsModel::fit_multi(
+            &[&y1, &y_inf],
+            x.as_ref(),
+            &[&firms, &years],
+            &cfg,
+            MissingPolicy::Omit
+        ),
+        Err(SoError::NonFiniteInput { index: 2, .. })
+    ));
+    assert!(matches!(
+        FeOlsModel::fit_multi(
+            &[&y1],
+            x.as_ref(),
+            &[&firms, &years],
+            &cfg,
+            MissingPolicy::Propagate
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // C2: Non-proportional weights rejected; proportional 7.5 * w_b accepted and exact to <= 1e-12.
+    let w_a = vec![1.0_f64; 11];
+    let mut w_b = vec![1.0_f64; 11];
+    w_b[3] = 20.0;
+    let w_c: Vec<f64> = w_b.iter().map(|&v| 7.5 * v).collect();
+
+    let cfg_wa = FeOlsConfig {
+        weights: Some(w_a),
+        ..cfg.clone()
+    };
+    let cfg_wb = FeOlsConfig {
+        weights: Some(w_b.clone()),
+        ..cfg.clone()
+    };
+    let cfg_wc = FeOlsConfig {
+        weights: Some(w_c),
+        ..cfg.clone()
+    };
+    let prep_wa = FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_wa).expect("prep wa");
+    assert!(matches!(
+        prep_wa.fit_outcome_with_config(&y1, &cfg_wb),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    let prep_wb = FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_wb).expect("prep wb");
+    let fit_wc_via_prep = prep_wb
+        .fit_outcome_with_config(&y1, &cfg_wc)
+        .expect("proportional 7.5*w_b");
+    let fit_wc_direct =
+        FeOlsModel::fit(&y1, x.as_ref(), &[&firms, &years], &cfg_wc).expect("direct 7.5*w_b");
+    let (b_wb, se_wb, _, _, _) =
+        exact_dummy_fe_oracle(&y1, &x, &[&firms, &years], Some(&w_b), true);
+    assert_feols_fit_close(
+        &fit_wc_via_prep,
+        &fit_wc_direct,
+        1e-12,
+        "C2 proportional 7.5w",
+    );
+    assert!((fit_wc_via_prep.coefficients[0] - b_wb[0]).abs() <= 1e-12);
+    assert!((fit_wc_via_prep.std_errors[0] - se_wb[0]).abs() <= 1e-12);
+    assert!((b_wb[0] - 2.055_387).abs() < 1e-4);
+
+    // C3: Zero weight w[7] = 0.0 rejected on all-ones prepared; fresh prepare triggers 4-round cascade.
+    let mut w_c3 = vec![1.0_f64; 11];
+    w_c3[7] = 0.0;
+    let cfg_c3 = FeOlsConfig {
+        weights: Some(w_c3.clone()),
+        ..cfg.clone()
+    };
+    assert!(matches!(
+        prep_wa.fit_outcome_with_config(&y1, &cfg_c3),
+        Err(SoError::InvalidInput(_))
+    ));
+    let fit_c3 = FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_c3)
+        .expect("prep C3")
+        .fit_outcome(&y1, None)
+        .expect("fit C3");
+    assert_eq!(fit_c3.n_obs_input, 11);
+    assert_eq!(fit_c3.n_obs, 6);
+    assert_eq!(fit_c3.n_singletons_dropped, 4);
+    assert_eq!(fit_c3.absorbed_dof, 3);
+    let (b_c3, se_c3, _, _, _) =
+        exact_dummy_fe_oracle(&y1, &x, &[&firms, &years], Some(&w_c3), true);
+    assert!((fit_c3.coefficients[0] - b_c3[0]).abs() <= 1e-12);
+    assert!((fit_c3.std_errors[0] - se_c3[0]).abs() <= 1e-12);
+
+    // drop_singletons mismatch (P2) is also rejected.
+    let cfg_no_drop = FeOlsConfig {
+        drop_singletons: false,
+        ..cfg.clone()
+    };
+    assert!(matches!(
+        prepared_full.fit_outcome_with_config(&y1, &cfg_no_drop),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // C4: hdfe_tol mismatch (P5): loose cache (1e-1) rejected for strict query (1e-12),
+    // while strict cache (1e-12) is validly reused for looser query (1e-1).
+    let mut rng_c4 = SoRng::seed(2026);
+    let n_c4 = 400usize;
+    let f_c4: Vec<usize> = (0..n_c4).map(|i| i % 40).collect();
+    let t_c4: Vec<usize> = (0..n_c4).map(|i| (i + i / 40) % 20).collect();
+    let fe1: Vec<f64> = (0..40).map(|i| -50.0 + 100.0 * (i as f64) / 39.0).collect();
+    let fe2: Vec<f64> = (0..20).map(|t| (t as f64).cos() * 40.0).collect();
+    let x_c4_vec: Vec<f64> = (0..n_c4)
+        .map(|i| fe1[f_c4[i]] + fe2[t_c4[i]] + 0.5 * rng_c4.standard_normal())
+        .collect();
+    let y_c4: Vec<f64> = (0..n_c4)
+        .map(|i| {
+            1.5 * x_c4_vec[i] + 2.0 * fe1[f_c4[i]] - 1.5 * fe2[t_c4[i]]
+                + 0.2 * rng_c4.standard_normal()
+        })
+        .collect();
+    let x_c4 = Mat::from_fn(n_c4, 1, |i, _| x_c4_vec[i]);
+
+    let cfg_loose = FeOlsConfig {
+        hdfe_tol: 1e-1,
+        ..FeOlsConfig::default()
+    };
+    let cfg_strict = FeOlsConfig {
+        hdfe_tol: 1e-12,
+        ..FeOlsConfig::default()
+    };
+    let prep_loose =
+        FeOlsModel::prepare(x_c4.as_ref(), &[&f_c4, &t_c4], &cfg_loose).expect("loose");
+    assert!(matches!(
+        prep_loose.fit_outcome_with_config(&y_c4, &cfg_strict),
+        Err(SoError::InvalidInput(_))
+    ));
+    let prep_strict =
+        FeOlsModel::prepare(x_c4.as_ref(), &[&f_c4, &t_c4], &cfg_strict).expect("strict");
+    let fit_strict_direct =
+        FeOlsModel::fit(&y_c4, x_c4.as_ref(), &[&f_c4, &t_c4], &cfg_strict).expect("direct strict");
+    let fit_strict_for_loose = prep_strict
+        .fit_outcome_with_config(&y_c4, &cfg_loose)
+        .expect("monotone tol reuse");
+    assert_feols_fit_close(
+        &fit_strict_for_loose,
+        &fit_strict_direct,
+        1e-12,
+        "C4 monotone tol",
+    );
+}
+
+#[test]
+fn test_prepared_fe_ols_and_fit_multi_all_vcov_variants_and_dummy_parity() {
+    let mut rng = SoRng::seed(909);
+    let n_firms = 14usize;
+    let n_years = 6usize;
+
+    let mut firms = Vec::new();
+    let mut years = Vec::new();
+    let mut states = Vec::new();
+    let mut x1 = Vec::new();
+    let mut x2 = Vec::new();
+    let mut y1 = Vec::new();
+    let mut y2 = Vec::new();
+    let mut y3 = Vec::new();
+    let mut weights = Vec::new();
+
+    for f in 0..n_firms {
+        let state = if f == 0 { usize::MAX } else { f / 2 }; // exercises usize::MAX cluster label!
+        let alpha_f = 0.6 * (f as f64) - 2.0;
+        for t in 0..n_years {
+            if f == 0 && t == 0 {
+                continue;
+            }
+            let gamma_t = -0.4 * (t as f64) + 1.0;
+            let v1 = 0.3 * alpha_f + rng.standard_normal();
+            let v2 = -0.25 * gamma_t + rng.standard_normal();
+            firms.push(f);
+            years.push(t);
+            states.push(state);
+            x1.push(v1);
+            x2.push(v2);
+            y1.push(2.1 * v1 - 1.4 * v2 + alpha_f + gamma_t + 0.4 * rng.standard_normal());
+            y2.push(-0.8 * v1 + 3.2 * v2 + 0.5 * alpha_f - gamma_t + 0.6 * rng.standard_normal());
+            y3.push(
+                0.5 * v1 + 0.7 * v2 + 1.5 * alpha_f + 0.3 * gamma_t + 0.3 * rng.standard_normal(),
+            );
+            weights.push(0.5 + ((f + t) % 4) as f64 * 0.5);
+        }
+    }
+    // Append a singleton observation to verify active-mask & VCOV subsetting parity.
+    firms.push(999);
+    years.push(0);
+    states.push(999);
+    x1.push(5.0);
+    x2.push(-3.0);
+    y1.push(50.0);
+    y2.push(-40.0);
+    y3.push(20.0);
+    weights.push(1.0);
+
+    let n = y1.len();
+    let x = Mat::from_fn(n, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+    let ys: [&[f64]; 3] = [&y1, &y2, &y3];
+
+    let vcov_specs = vec![
+        ("Homoskedastic", PanelVcovSpec::Homoskedastic),
+        ("HC0", PanelVcovSpec::HC0),
+        ("HC1", PanelVcovSpec::HC1),
+        ("HC2", PanelVcovSpec::HC2),
+        ("HC3", PanelVcovSpec::HC3),
+        ("HC4", PanelVcovSpec::HC4),
+        (
+            "Hac",
+            PanelVcovSpec::Hac {
+                kernel: HacKernel::Bartlett,
+                lags: Some(2),
+            },
+        ),
+        (
+            "OneWayCluster(nested_firm)",
+            PanelVcovSpec::OneWayCluster {
+                clusters: firms.clone(),
+                small_sample_correction: true,
+            },
+        ),
+        (
+            "OneWayCluster(nested_state_with_usize_max)",
+            PanelVcovSpec::OneWayCluster {
+                clusters: states.clone(),
+                small_sample_correction: true,
+            },
+        ),
+        (
+            "TwoWayCluster(firm,year)",
+            PanelVcovSpec::MultiWayCluster {
+                clusters: vec![firms.clone(), years.clone()],
+                small_sample_correction: true,
+                clip_psd: true,
+            },
+        ),
+        (
+            "DriscollKraay",
+            PanelVcovSpec::DriscollKraay {
+                time_ids: years.clone(),
+                lags: Some(2),
+            },
+        ),
+    ];
+
+    for use_weights in [false, true] {
+        let base_cfg = FeOlsConfig {
+            weights: use_weights.then(|| weights.clone()),
+            hdfe_tol: 1e-12,
+            ..FeOlsConfig::default()
+        };
+        let prepared =
+            FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &base_cfg).expect("prepare");
+
+        // Verify PreparedFeOls(Some(vcov)) and fit_multi match independent FeOlsModel::fit
+        // to <= 1e-12 across every PanelVcovSpec variant!
+        for (label, vcov) in &vcov_specs {
+            let cfg = FeOlsConfig {
+                vcov: vcov.clone(),
+                ..base_cfg.clone()
+            };
+            let multi_fits = FeOlsModel::fit_multi(
+                &ys,
+                x.as_ref(),
+                &[&firms, &years],
+                &cfg,
+                MissingPolicy::Raise,
+            )
+            .expect("fit_multi");
+            assert_eq!(multi_fits.len(), 3);
+
+            for (k, &yk) in ys.iter().enumerate() {
+                let direct = FeOlsModel::fit(yk, x.as_ref(), &[&firms, &years], &cfg)
+                    .expect("direct FeOlsModel::fit");
+                let via_prep = prepared
+                    .fit_outcome(yk, Some(vcov))
+                    .expect("prepared fit_outcome");
+                let ctx = format!("{label} weighted={use_weights} y[{k}]");
+                assert_feols_fit_close(&via_prep, &direct, 1e-12, &format!("prep {ctx}"));
+                assert_feols_fit_close(&multi_fits[k], &direct, 1e-12, &format!("multi {ctx}"));
+
+                if *label == "Homoskedastic" {
+                    let (b_orc, se_orc, _, _, _) = exact_dummy_fe_oracle(
+                        yk,
+                        &x,
+                        &[&firms, &years],
+                        base_cfg.weights.as_deref(),
+                        true,
+                    );
+                    for j in 0..2 {
+                        assert!((direct.coefficients[j] - b_orc[j]).abs() <= 1e-11);
+                        assert!((direct.std_errors[j] - se_orc[j]).abs() <= 1e-11);
+                    }
+                }
+            }
+        }
+    }
+
+    // Unabsorbed (fe_groups = &[]) path matches WlsModel / OlsModel and PreparedFeOls cleanly.
+    let x_const = Mat::from_fn(n - 1, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x1[i],
+        _ => x2[i],
+    });
+    let w_sub = &weights[..n - 1];
+    let y1_sub = &y1[..n - 1];
+    let y2_sub = &y2[..n - 1];
+    let wls_cfg = FeOlsConfig {
+        weights: Some(w_sub.to_vec()),
+        ..FeOlsConfig::default()
+    };
+    let unabs_fits = FeOlsModel::fit_multi(
+        &[y1_sub, y2_sub],
+        x_const.as_ref(),
+        &[],
+        &wls_cfg,
+        MissingPolicy::Raise,
+    )
+    .expect("unabsorbed fit_multi");
+    let wls_ref = WlsModel::fit(x_const.as_ref(), y1_sub, w_sub, None).expect("WlsModel ref");
+    for j in 0..3 {
+        assert!((unabs_fits[0].coefficients[j] - wls_ref.coefficients[j]).abs() <= 1e-12);
+        assert!((unabs_fits[0].std_errors[j] - wls_ref.std_errors[j]).abs() <= 1e-12);
+    }
+}
+
+#[test]
+fn test_fe_ols_proportional_weight_scale_invariance_extreme_c() {
+    let mut rng = SoRng::seed(202612);
+    let n = 40usize;
+    let firms: Vec<usize> = (0..n).map(|i| i / 4).collect();
+    let years: Vec<usize> = (0..n).map(|i| i % 4).collect();
+    let u_t = [-3.0, 1.0, -1.0, 3.0];
+
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let mut w_base = Vec::with_capacity(n);
+    for i in 0..n {
+        let u_f = -2.0 + 4.0 * (firms[i] as f64) / 9.0;
+        let t_eff = u_t[years[i]];
+        let v1 = 0.6 * t_eff + 0.4 * rng.standard_normal();
+        let v2 = -0.4 * u_f + 0.5 * rng.standard_normal();
+        x1.push(v1);
+        x2.push(v2);
+        y.push(2.2 * v1 - 1.1 * v2 + u_f + 3.0 * t_eff + 0.25 * rng.standard_normal());
+        w_base.push(0.5 + ((i * 5) % 7) as f64 * 0.3);
+    }
+    let x = Mat::from_fn(n, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+
+    let vcov_cases = [
+        ("Homoskedastic", PanelVcovSpec::Homoskedastic),
+        ("HC0", PanelVcovSpec::HC0),
+        (
+            "OneWayCluster",
+            PanelVcovSpec::OneWayCluster {
+                clusters: firms.clone(),
+                small_sample_correction: true,
+            },
+        ),
+    ];
+
+    for (vcov_name, vcov) in &vcov_cases {
+        let cfg_base = FeOlsConfig {
+            vcov: vcov.clone(),
+            weights: Some(w_base.clone()),
+            hdfe_tol: 1e-12,
+            ..FeOlsConfig::default()
+        };
+        let base_fit =
+            FeOlsModel::fit(&y, x.as_ref(), &[&firms, &years], &cfg_base).expect("base fit");
+        let prep_base =
+            FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_base).expect("prep base");
+
+        for &c in &[1e-200_f64, 1e-165, 1.0, 1e160, 1e200] {
+            let wc: Vec<f64> = w_base.iter().map(|&wi| c * wi).collect();
+            let cfg_c = FeOlsConfig {
+                weights: Some(wc),
+                ..cfg_base.clone()
+            };
+            let direct_c = FeOlsModel::fit(&y, x.as_ref(), &[&firms, &years], &cfg_c)
+                .unwrap_or_else(|e| panic!("direct {vcov_name} c={c:e} failed: {e}"));
+            let via_prep_c = prep_base
+                .fit_outcome_with_config(&y, &cfg_c)
+                .unwrap_or_else(|e| panic!("prep {vcov_name} c={c:e} failed: {e}"));
+
+            // Invariant quantities match baseline c=1 and direct == prepared to <= 1e-11.
+            for (tag, fit) in [("direct", &direct_c), ("via_prep", &via_prep_c)] {
+                for j in 0..2 {
+                    assert!(
+                        (fit.coefficients[j] - base_fit.coefficients[j]).abs()
+                            <= 1e-11 * base_fit.coefficients[j].abs().max(1.0),
+                        "{tag} {vcov_name} c={c:e} coef[{j}]: {} vs {}",
+                        fit.coefficients[j],
+                        base_fit.coefficients[j]
+                    );
+                    assert!(
+                        (fit.std_errors[j] - base_fit.std_errors[j]).abs()
+                            <= 1e-11 * base_fit.std_errors[j].abs().max(1.0),
+                        "{tag} {vcov_name} c={c:e} se[{j}]: {} vs {}",
+                        fit.std_errors[j],
+                        base_fit.std_errors[j]
+                    );
+                    assert!(
+                        (fit.t_values[j] - base_fit.t_values[j]).abs()
+                            <= 1e-11 * base_fit.t_values[j].abs().max(1.0),
+                        "{tag} {vcov_name} c={c:e} t[{j}]: {} vs {}",
+                        fit.t_values[j],
+                        base_fit.t_values[j]
+                    );
+                }
+                assert!(
+                    (fit.within_r2 - base_fit.within_r2).abs() <= 1e-11,
+                    "{tag} {vcov_name} c={c:e} within_r2"
+                );
+                assert!(
+                    (fit.overall_r2 - base_fit.overall_r2).abs() <= 1e-11,
+                    "{tag} {vcov_name} c={c:e} overall_r2"
+                );
+                let exp_rss = c * base_fit.rss;
+                let exp_sigma = c.sqrt() * base_fit.sigma;
+                assert!(
+                    (fit.rss - exp_rss).abs() <= 1e-11 * exp_rss.abs().max(f64::MIN_POSITIVE),
+                    "{tag} {vcov_name} c={c:e} rss: {} vs {exp_rss}",
+                    fit.rss
+                );
+                assert!(
+                    (fit.sigma - exp_sigma).abs() <= 1e-11 * exp_sigma.abs().max(f64::MIN_POSITIVE),
+                    "{tag} {vcov_name} c={c:e} sigma: {} vs {exp_sigma}",
+                    fit.sigma
+                );
+            }
+        }
+    }
+
+    // Cross-extreme reuse: prepared at c=1e-200 queried at c=1e200 (and vice versa)
+    // does not overflow intermediate c_B / c_A ratio!
+    let cfg_lo = FeOlsConfig {
+        weights: Some(w_base.iter().map(|&w| 1e-200 * w).collect()),
+        hdfe_tol: 1e-12,
+        ..FeOlsConfig::default()
+    };
+    let cfg_hi = FeOlsConfig {
+        weights: Some(w_base.iter().map(|&w| 1e200 * w).collect()),
+        hdfe_tol: 1e-12,
+        ..FeOlsConfig::default()
+    };
+    let prep_lo = FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_lo).expect("prep_lo");
+    let prep_hi = FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_hi).expect("prep_hi");
+    let fit_lo_to_hi = prep_lo
+        .fit_outcome_with_config(&y, &cfg_hi)
+        .expect("lo -> hi");
+    let fit_hi_to_lo = prep_hi
+        .fit_outcome_with_config(&y, &cfg_lo)
+        .expect("hi -> lo");
+    let direct_hi = FeOlsModel::fit(&y, x.as_ref(), &[&firms, &years], &cfg_hi).expect("direct_hi");
+    let direct_lo = FeOlsModel::fit(&y, x.as_ref(), &[&firms, &years], &cfg_lo).expect("direct_lo");
+    assert_feols_fit_close(&fit_lo_to_hi, &direct_hi, 1e-11, "lo -> hi");
+    assert_feols_fit_close(&fit_hi_to_lo, &direct_lo, 1e-11, "hi -> lo");
+}
+
+#[test]
+fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
+    // Minor polish 2.1: Unabsorbed (fe_groups = &[]) enforces identical subnormal/overflow
+    // active weight-sum reciprocal guards in prepare, fit, and fit_outcome_with_config.
+    let x_small = Mat::from_fn(4, 2, |i, j| if j == 0 { 1.0 } else { (i + 1) as f64 });
+    let y_small = [1.0, 2.2, 2.9, 4.1];
+
+    let cfg_sub = FeOlsConfig {
+        weights: Some(vec![1e-315; 4]),
+        ..FeOlsConfig::default()
+    };
+    assert!(matches!(
+        FeOlsModel::fit(&y_small, x_small.as_ref(), &[], &cfg_sub),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    let cfg_ov = FeOlsConfig {
+        weights: Some(vec![1e308; 4]),
+        ..FeOlsConfig::default()
+    };
+    assert!(matches!(
+        FeOlsModel::fit(&y_small, x_small.as_ref(), &[], &cfg_ov),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    let prep_unw =
+        FeOlsModel::prepare(x_small.as_ref(), &[], &FeOlsConfig::default()).expect("prep");
+    assert!(matches!(
+        prep_unw.fit_outcome_with_config(&y_small, &cfg_sub),
+        Err(SoError::NumericalInstability(_))
+    ));
+    assert!(matches!(
+        prep_unw.fit_outcome_with_config(&y_small, &cfg_ov),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    // Extreme normal proportional weights work cleanly on Unabsorbed too.
+    let cfg_1e200 = FeOlsConfig {
+        weights: Some(vec![1e200; 4]),
+        ..FeOlsConfig::default()
+    };
+    let fit_unw = prep_unw.fit_outcome(&y_small, None).expect("unw");
+    let fit_1e200 =
+        FeOlsModel::fit(&y_small, x_small.as_ref(), &[], &cfg_1e200).expect("unabs 1e200");
+    for j in 0..2 {
+        assert!((fit_1e200.coefficients[j] - fit_unw.coefficients[j]).abs() <= 1e-12);
+        assert!((fit_1e200.std_errors[j] - fit_unw.std_errors[j]).abs() <= 1e-12);
+    }
+
+    // Minor polish 2.2: Dead w[0] == 0.0 row must NOT spoof active-sample constant-column detection.
+    // Row 0 has x[(0, 0)] = 999.0 with w[0] = 0.0; active rows 1..6 all have exact intercept 1.0.
+    let x_dead = Mat::from_fn(6, 2, |i, j| match (i, j) {
+        (0, 0) => 999.0,
+        (_, 0) => 1.0,
+        (0, 1) => -50.0,
+        (_, 1) => i as f64,
+        _ => 0.0,
+    });
+    let y_dead = [1000.0, 2.1, 3.9, 6.2, 7.8, 10.1];
+    let w_dead = [0.0, 1.0, 2.0, 1.5, 0.5, 1.0];
+    let cfg_dead = FeOlsConfig {
+        weights: Some(w_dead.to_vec()),
+        ..FeOlsConfig::default()
+    };
+    let fit_dead = FeOlsModel::fit(&y_dead, x_dead.as_ref(), &[], &cfg_dead).expect("dead row fit");
+
+    let x_act = Mat::from_fn(5, 2, |i, j| x_dead[(i + 1, j)]);
+    let y_act = &y_dead[1..];
+    let w_act = &w_dead[1..];
+    let cfg_act = FeOlsConfig {
+        weights: Some(w_act.to_vec()),
+        ..FeOlsConfig::default()
+    };
+    let fit_act = FeOlsModel::fit(y_act, x_act.as_ref(), &[], &cfg_act).expect("active-only fit");
+
+    assert!((fit_dead.within_r2 - fit_act.within_r2).abs() <= 1e-12);
+    assert!((fit_dead.adj_within_r2 - fit_act.adj_within_r2).abs() <= 1e-12);
+    assert!((fit_dead.overall_r2 - fit_act.overall_r2).abs() <= 1e-12);
+    assert!((fit_dead.f_statistic - fit_act.f_statistic).abs() <= 1e-11);
+    assert!((fit_dead.f_p_value - fit_act.f_p_value).abs() <= 1e-12);
 }

@@ -67,7 +67,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 | Zero active observations before or after HDFE singleton pruning | `SoError::InsufficientObservations` |
 | Non-SPD pivot in dense/sparse/banded Cholesky, non-positive curvature in sparse CG, numerically singular LU pivot, singular Woodbury capacitance | `SoError::SingularMatrix` |
 | Non-convergent SVD/EVD, Schur-unstable Lyapunov ($\rho(A) \ge 1$), exceeded iteration budget in sparse CG or multi-way HDFE | `SoError::ConvergenceFailure` |
-| Intermediate overflow/non-finite solve output (e.g., overflowing $R_{11}^{-1}$) or sparse allocation failure | `SoError::NumericalInstability` |
+| Intermediate overflow/non-finite solve output (e.g., overflowing $R_{11}^{-1}$), subnormal/overflowing HDFE group weight reciprocals, or sparse allocation failure | `SoError::NumericalInstability` |
 
 ---
 
@@ -86,8 +86,11 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
    - `LuSolver::log_abs_det` returns `(sign, sum_i ln |U_ii|)` matching `numpy.linalg.slogdet`.
    - `l2_norm` and `frobenius_norm` delegate to `faer`'s 3-accumulator scaled SIMD pairwise reduction.
 6. **Zero-Allocation Hot Loops:** Smith doubling (`solve_discrete_lyapunov`, `solve_discrete_sylvester`), Jacobi-PCG (`SparseCsc::solve_spd_cg`), and CG-accelerated HDFE demeaning (`HdfeResult::demean_columns`) pre-allocate all scratch buffers outside their iteration loops.
-7. **HDFE Exactness & DOF Contract:**
-   - Iterative singleton pruning runs to a deterministic fixed point (Correia 2015).
+7. **HDFE Exactness, Scale Equivariance & DOF Contract:**
+   - Iterative singleton pruning runs to a deterministic fixed point (Correia 2015); compact active group indices are stored as `u32` (with explicit checked rejection when `n_active > u32::MAX`).
+   - Reciprocal group weight sums $1 / W_{g,c}$ are verified finite and strictly positive during `HdfeSpec::prepare`, returning `SoError::NumericalInstability` on subnormal underflow or overflow.
+   - CG stopping uses the pure relative target $\max(\text{tol} \cdot \|y\|_W, \text{f64::MIN\_POSITIVE})$ with scale-invariant curvature restarts, preserving exact scale equivariance $M_{\mathcal{F}}(\alpha v) = \alpha M_{\mathcal{F}}(v)$.
+   - `HdfeResult::for_each_demeaned_slice` and `HdfeResult::demean_slices` demean arbitrary column batches sharing one CG scratch allocation without cloning `HdfeResult`; `HdfeResult::{active_indices, tol, compact_group_ids, group_inv_weight_bounds, weight_scale, absorbed_dof_for_dims}` support zero-duplication reuse and proportional weight-scale invariance in `so-panel`.
    - Absorbed degrees of freedom are **exact** for 1-way ($K_0$) and 2-way ($K_0 + K_1 - C(0, 1)$ via bipartite Union–Find; Abowd–Creecy–Kramarz 2002), and use the standard pairwise Union–Find deduction $\sum_g K_g - \sum_{g=1}^{G-1} \max_{h < g} C(h, g)$ for $G \ge 3$ (matching `reghdfe`/`fixest`).
    - Detailed derivations and stability analyses live in [HDFE & Decompositions Algorithm Note](../../algorithms/kernel/hdfe-and-decompositions.md).
 

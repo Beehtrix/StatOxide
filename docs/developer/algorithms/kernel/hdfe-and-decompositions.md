@@ -85,8 +85,10 @@ $$(I - T) x = (I - T) y.$$
 Initializing $e_0 = M_0 y$ (already in $\operatorname{col}(D_0)^{\perp_W}$) and running $W$-inner-product Conjugate Gradient updates $e_{k+1} = e_k - \alpha_k p_k$ directly, reducing the effective condition number from $\kappa$ to $\sqrt{\kappa}$ (superlinear / square-root acceleration: typically 5–30 iterations instead of thousands).
 
 To prevent finite-precision drift in the CG residual recurrence $r_{k+1} = r_k - \alpha_k q_k$ on near-disconnected graphs, `HdfeResult` checks the **true orthogonality residual**
-$$\max_{0 \le g < G} \|P_g e_k\|_W = \max_{0 \le g < G} \sqrt{\sum_{c=0}^{K_g - 1} \frac{\left(\sum_{i : g(i) = c} w_i e_{k, i}\right)^2}{W_{g, c}}}$$
-whenever $\|r_{k+1}\|_W \le 0.1 \cdot \text{target}$ (or every 25 iterations). If the true group-mean residual still exceeds `tol * max(||y||_W, 1)`, CG automatically restarts cleanly from $r = (I - T) e_k$.
+$$\max_{0 \le g < G} \|P_g e_k\|_W = \max_{0 \le g < G} \sqrt{\sum_{c=0}^{K_g - 1} \left(\frac{S_{g, c}}{W_{g, c}}\right) S_{g, c}}, \qquad S_{g, c} = \sum_{i : g(i) = c} w_i e_{k, i}$$
+(evaluating `(s * inv_w) * s` rather than `(s * s) * inv_w` to avoid squaring group weight sums) against the **pure relative** stopping threshold $\tau = \max(\text{tol} \cdot \|y\|_W,\; \text{f64::MIN\_POSITIVE})$ whenever $\|r_{k+1}\|_W \le 0.1 \cdot \tau$ (or every 25 iterations). Using a pure relative threshold together with a scale-invariant curvature check ($p^\top q \le 10^{-30} \|p\|_W^2$), power-of-two internal weight normalization when $\max_i w_i \notin [2^{-20}, 2^{20}]$ (after raw group weight sum and reciprocal validation), and automatic input rescaling whenever $\max_i |y_i| \notin [10^{-100}, 10^{100}]$ or $\|y\|_W^2 \notin [10^{-200}, 10^{200}]$ preserves exact scale equivariance $M_{\mathcal{F}}(\alpha y) = \alpha M_{\mathcal{F}}(y)$ and proportional weight-scale invariance $M_{\mathcal{F}, c W} = M_{\mathcal{F}, W}$. If the true group-mean residual still exceeds $\tau$, CG automatically restarts cleanly from $r = (I - T) e_k$.
+
+Active compact group indices are stored as `Vec<Vec<u32>>` (with checked conversion rejecting `n_active > u32::MAX`), halving group-index memory traffic in the Gauss–Seidel inner loops. `HdfeResult::demean_slices` reuses a single `CgScratch` buffer across column batches without cloning `HdfeResult`, and `HdfeResult::absorbed_dof_for_dims` evaluates subset absorbed DOF directly on compact `u32` group slices.
 
 ---
 
@@ -120,6 +122,9 @@ Parallelism in dense GEMM, Householder QR, SVD, EVD, LU, Cholesky, and sparse Ch
 | Schur-unstable matrix ($\rho(A) \ge 1$) in Lyapunov | Doubling detects divergence / non-finiteness or iteration limit and returns `SoError::ConvergenceFailure`. |
 | Non-contractive Sylvester ($\rho(A)\rho(B) \ge 1$, invertible $I - B^\top \otimes A$) | Automatically falls back to exact Kronecker LU for $m n \le 512$. |
 | Zero weights & cascading singletons in HDFE | Zero-weight rows are masked before singleton pruning; pruning iterates to fixed point; returns `SoError::InsufficientObservations` if `n_active == 0`. |
+| Subnormal or overflowing group weight sums in HDFE | `HdfeSpec::prepare` verifies every active group weight sum $W_{g,c}$ and reciprocal $1 / W_{g,c}$ is finite and strictly positive, returning `SoError::NumericalInstability` instead of silent `Inf`/`NaN`. |
+| Active observation count $> 2^{32} - 1$ in HDFE | `HdfeSpec::prepare` performs checked `u32::try_from(n_active)` conversion for compact `u32` group indices and returns `SoError::InvalidInput` on overflow. |
+| Extreme input scaling ($\alpha \in [10^{-150}, 10^{150}]$) in HDFE | Pure relative CG tolerance $\max(\text{tol} \cdot \|y\|_W, \text{f64::MIN\_POSITIVE})$, scale-invariant curvature check, and automatic rescaling outside $[10^{-100}, 10^{100}]$ preserve exact $M_{\mathcal{F}}(\alpha y) = \alpha M_{\mathcal{F}}(y)$ equivariance. |
 | Constant or collinear-with-FE column in HDFE | Exact convergence in 1 CG step; zero-norm columns short-circuit in 0 iterations. |
 | CG curvature loss near machine precision in HDFE | Checks true `max_group_mean_norm`, takes one guaranteed-descent symmetric projection step, and restarts CG cleanly. |
 

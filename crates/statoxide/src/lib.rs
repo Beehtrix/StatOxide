@@ -237,12 +237,12 @@ pub mod prelude {
         FamaMacBethConfig, FamaMacBethFit, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel,
         FirstDifferenceModel, HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig,
         IvDiagnostics, IvEstimator, IvFit, IvModel, PanelLinearConfig, PanelLinearFit,
-        PanelVcovSpec, PooledOlsModel, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel,
-        RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig,
-        SdidFit, SdidSeMethod, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit,
-        SurModel, SynthConfig, SynthFit, SyntheticControl, SyntheticDid, SystemEquation,
-        ThreeSlsFit, ThreeSlsModel, c_statistic, endogeneity_c_statistic, hausman_test,
-        pesaran_cd_test, rdd_density_test,
+        PanelVcovSpec, PooledOlsModel, PreparedFeOls, RandomEffectsConfig, RandomEffectsFit,
+        RandomEffectsModel, RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel,
+        ReVarianceMethod, SdidConfig, SdidFit, SdidSeMethod, SunAbraham, SunAbrahamConfig,
+        SunAbrahamFit, SurConfig, SurFit, SurModel, SynthConfig, SynthFit, SyntheticControl,
+        SyntheticDid, SystemEquation, ThreeSlsFit, ThreeSlsModel, c_statistic,
+        endogeneity_c_statistic, hausman_test, pesaran_cd_test, rdd_density_test,
     };
 
     #[cfg(feature = "tsa")]

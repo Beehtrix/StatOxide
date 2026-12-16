@@ -27,7 +27,13 @@ $$\tilde{y} = M_D y, \qquad \tilde{X} = M_D X, \qquad \hat{\beta} = \arg\min_\be
 
 where $M_D$ is evaluated by `so_linalg::HdfeSpec` (Correia 2015 iterative singleton pruning, Union–Find bipartite connected-component DOF $K_{\text{FE}} = \sum_g K_g - \text{redundant}$, and Conjugate-Gradient-accelerated symmetric alternating projections, detailed in [hdfe-and-decompositions.md](../kernel/hdfe-and-decompositions.md)). Solving the demeaned system via `ColPivQrSolver` avoids squaring $\kappa_2(\tilde{X})$.
 
-For cluster-robust variance estimation with finite-sample correction $\frac{G_c}{G_c - 1}\frac{n - 1}{\text{df}_{\text{resid,cl}}}$, any fixed-effect dimension $g$ strictly nested inside at least one clustering dimension $c$ (every level $f \in g$ maps to a unique cluster $c(f)$) does not inflate the cluster-level estimation degrees of freedom (Correia 2015; Berge `fixest`). `FeOlsModel` and `IvModel` test nesting exactly on the active sample and compute `df_resid_vcov` by deducting only non-nested absorbed FE degrees of freedom.
+For cluster-robust variance estimation with finite-sample correction $\frac{G_c}{G_c - 1}\frac{n - 1}{\text{df}_{\text{resid,cl}}}$, any fixed-effect dimension $g$ strictly nested inside at least one clustering dimension $c$ (every level $f \in g$ maps to a unique cluster $c(f)$) does not inflate the cluster-level estimation degrees of freedom (Correia 2015; Berge `fixest`). `FeOlsModel` tests nesting in $O(n_{\text{active}})$ directly on compact `u32` group indices from `HdfeResult` and computes non-nested absorbed DOF via `HdfeResult::absorbed_dof_for_dims` without duplicating raw FE arrays.
+
+#### Shared-State Multi-Outcome Reuse (`PreparedFeOls` & `FeOlsModel::fit_multi`)
+
+When estimating $K$ outcomes $Y_1, \dots, Y_K$ against the same regressor matrix $X$, fixed-effect partitions $\mathcal{F}$, and weights $W$, `FeOlsModel::prepare` constructs `PreparedFeOls` holding the prepared `HdfeResult`, demeaned $\tilde{X}$, weighted `ColPivQrSolver`, bread $(X^\top W M_D X)^+$, lazily evaluated leverage diagonal `hat_diag` (materialized only for `HC2`–`HC4`), and precomputed nested-FE cluster DOF. `FeOlsModel::fit` delegates directly to `prepare` + `fit_outcome`, while `FeOlsModel::fit_multi` streams all $K$ outcomes through one shared `HdfeResult::for_each_demeaned_slice` CG scratch buffer directly into the cached QR factorization (zero $N \times K$ temporary matrix copies), reducing CG solves from $K(p + 1)$ to $p + K$ and QR factorizations from $K$ to $1$.
+
+Exact algebraic equivalence with independent `FeOlsModel::fit` calls requires five verified preconditions: (P1) identical non-missing row mask $S$, (P2) identical FE codes and `drop_singletons` policy, (P3) proportional positive weights $w_B = c\,w_A$ ($c > 0$) with identical zero-weight support, (P4) identical regressors $X$, and (P5) monotone tolerance $\text{tol}_{\text{cached}} \le \text{tol}_{\text{query}}$. Slicing pre-demeaned $\tilde{X}_{S_1}$ onto a strict subset $S_2 \subsetneq S_1$ is mathematically invalid because $(\tilde{X}_{S_1})_{S_2}^\top (\tilde{X}_{S_1})_{S_2} = \tilde{X}_{S_2}^\top \tilde{X}_{S_2} + \|P_{D(S_2)}(\tilde{X}_{S_1})_{S_2}\|_2^2$ strictly inflates the Gram matrix and can alter bipartite connected components and multi-round Correia singleton cascades. Accordingly, `PreparedFeOls::fit_outcome` rejects any `NaN`/`±Inf` in $Y_k$ loudly, `fit_outcome_with_config` validates (P1)–(P5) explicitly, and `FeOlsModel::fit_multi` under `MissingPolicy::Omit` restricts all inputs to the joint common-sample mask $S$ *prior* to singleton pruning and HDFE preparation.
 
 ### 2.2 Unbalanced Random Effects GLS & Hausman Specification Test
 
@@ -89,7 +95,7 @@ Let $X = [X_1, X_2]$, $Z = [X_1, Z_2]$, and $\hat{X} = P_Z X$ obtained via `ColP
 
 | Algorithm | Time Complexity | Memory Profile | Parallelism |
 | :--- | :--- | :--- | :--- |
-| `FeOlsModel` ($G$-way HDFE) | $O(I_{\text{CG}} G n p + n p^2)$ | $O(n p + \sum K_g)$ | `faer` BLAS-3 internals |
+| `FeOlsModel` / `PreparedFeOls` ($G$-way HDFE, $K$ outcomes) | $O(I_{\text{CG}} G n (p + K) + n p^2 + K n p)$ | $O(n p + G n_{\text{u32}} + \sum K_g)$ | `faer` BLAS-3 internals |
 | `DynamicPanelGmm` + Windmeijer | $O(N (m_i L k + L^2) + k L^3)$ | $O(L^2 + \sum m_i L)$ | Sequential |
 | `IvModel` (2SLS/LIML/GMM/CUE) | $O(n L^2 + L^3)$ (+ L-BFGS for CUE) | $O(n L + L^2)$ | Sequential |
 | `SurModel` / `ThreeSlsModel` | $O(M^2 n K + M n K^2)$ | $O(M n K + K^2)$ | `faer` BLAS-3 internals |
