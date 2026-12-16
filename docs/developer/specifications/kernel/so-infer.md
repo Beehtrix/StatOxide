@@ -111,7 +111,9 @@ so_infer
   Estimate::try_add_upstream(&upstream)                              -> SoResult<Estimate>
   trait UpstreamPullback { fn pullback(&self, adjoint: &[f64]) -> SoResult<Estimate>; }
   GeneratedColumn::new(rows, values, label, pullback)                -> SoResult<GeneratedColumn>
-  GeneratedColumn::{rows, values, len, is_empty, label, pullback}
+  GeneratedColumn::new_two_part(rows, values, values_lo, err_bound, label, pullback)
+                                                                     -> SoResult<GeneratedColumn>
+  GeneratedColumn::{rows, values, values_lo, err_bound, len, is_empty, label, pullback}
 
 so_stats
   mean_generated(predicted: &GeneratedColumn)                        -> SoResult<Estimate>
@@ -126,5 +128,5 @@ so_reg
   OlsModel::estimate_columns(rows, columns, y, column_index, label)  -> SoResult<Estimate>
 ```
 
-- **Audit & deduplication:** Each upstream pullback attaches the Stage-1 fit's shared `StageIdentity` so multi-branch expressions (`delta = b - a`, `lift = delta / m`) sum all numerical upstream paths while deduplicating Stage-1 provenance in `Explanation::leaves` and lattice-merging any direction-specific `Cr0Restriction`.
-- **Alignment & failure guards:** `GeneratedColumn::pullback` validates adjoint length, finiteness, matching root sample, and zero upstream point shift. `OlsModel::estimate_columns` requires `same_selection` (identical root, subset, and local order) for every generated column. Predictor columns are validated in `predict_table`; response columns are validated in `residual_mean_table`. Single active cluster in either stage restricts CR0 only (`InsufficientObservations`), preserving HC0.
+- **Audit & deduplication:** Each upstream pullback attaches the Stage-1 fit's shared `StageIdentity` so multi-branch expressions (`delta = b - a`, `lift = delta / m`) sum all numerical upstream paths while deduplicating Stage-1 provenance in `Explanation::leaves`. Shared-stage merges are strictly commutative: `Cr0Restriction` merges via the restriction lattice, `active_clusters` and `selected_count` take the conservative minimum, and equal-magnitude `centering_residual` ties break deterministically.
+- **Alignment, precision & failure guards:** `GeneratedColumn::pullback` validates adjoint length, finiteness, matching root sample, and zero upstream point shift. `GeneratedColumn::new_two_part` optionally carries normalized low-order prediction limbs and a scalar precision bound (collapsing all-zero limbs to `None` with zero extra allocation) for large-offset prediction fidelity. `OlsModel::estimate_columns` requires `same_selection` (identical root, subset, and local order) for every generated column, rejects generated-predictor low-order distortion exceeding the total whitened perturbation tolerance (`1e-3`), and rejects non-representable nonzero adjoint products (`NumericalInstability`). Predictor columns are validated in `predict_table`; response columns are validated in `residual_mean_table`. Single active cluster in either stage restricts CR0 only (`InsufficientObservations`), preserving HC0.

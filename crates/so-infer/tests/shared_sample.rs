@@ -1388,3 +1388,178 @@ fn phase2_same_selection_stage_identity_dedup_and_cr0_lattice_merge() {
         Err(SoError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn shared_stage_identity_merge_active_clusters_and_centering_are_commutative() {
+    use so_infer::{GeneratedColumn, Rows, StageIdentity, UpstreamPullback};
+    use std::sync::Arc;
+
+    // 1. Shared StageIdentity attached to a 2-cluster selection on one branch and a 1-cluster
+    //    selection on another branch must merge `active_clusters` and `selected_count`
+    //    commutatively via `min`, rejecting CR0 regardless of operand order.
+    let sample = Sample::new(&[1, 2, 3, 4], Some(&[0, 0, 1, 1])).expect("4-unit sample");
+    let rows_2c = sample.rows();
+    let rows_1c = sample.select(&[1, 2]).expect("single-cluster subset");
+    let stage = StageIdentity::new();
+
+    let u_2c =
+        Estimate::from_upstream_pullback(&rows_2c, &stage, &[0.1, -0.1, 0.1, -0.1], "ext").unwrap();
+    let u_1c = Estimate::from_upstream_pullback(&rows_1c, &stage, &[0.1, -0.1], "ext").unwrap();
+
+    let e1 = Estimate::from_contributions(&rows_2c, 2.0, &[0.2, -0.2, 0.3, -0.3], "e1").unwrap();
+    let e2 = Estimate::from_contributions(&rows_2c, 3.0, &[-0.1, 0.1, 0.2, -0.2], "e2").unwrap();
+    let b1 = e1.try_add_upstream(&u_2c).unwrap();
+    let b2 = e2.try_add_upstream(&u_1c).unwrap();
+
+    let hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+    let ab = b1.try_add(&b2).unwrap();
+    let ba = b2.try_add(&b1).unwrap();
+
+    for combo in [&ab, &ba] {
+        assert_eq!(combo.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+        assert!(matches!(
+            combo.infer(&cr0),
+            Err(SoError::InsufficientObservations {
+                required: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            combo.explain(&cr0),
+            Err(SoError::InsufficientObservations {
+                required: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        let ext_leaf = combo
+            .leaves()
+            .find(|l| l.label == "ext")
+            .expect("merged ext leaf");
+        assert_eq!(ext_leaf.active_clusters, Some(1));
+        assert_eq!(ext_leaf.selected_count, 2);
+    }
+
+    // 2. Deterministic tie-breaking on equal-magnitude opposite-sign `centering_residual`.
+    let stage_tie = StageIdentity::new();
+    let u_pos =
+        Estimate::from_upstream_pullback(&rows_2c, &stage_tie, &[0.25, 0.0, 0.0, 0.0], "tie")
+            .unwrap();
+    let u_neg =
+        Estimate::from_upstream_pullback(&rows_2c, &stage_tie, &[-0.25, 0.0, 0.0, 0.0], "tie")
+            .unwrap();
+    let p_branch = e1.try_add_upstream(&u_pos).unwrap();
+    let n_branch = e2.try_add_upstream(&u_neg).unwrap();
+    let pn_leaf = p_branch
+        .try_add(&n_branch)
+        .unwrap()
+        .leaves()
+        .find(|l| l.label == "tie")
+        .unwrap()
+        .clone();
+    let np_leaf = n_branch
+        .try_add(&p_branch)
+        .unwrap()
+        .leaves()
+        .find(|l| l.label == "tie")
+        .unwrap()
+        .clone();
+    assert_eq!(pn_leaf.centering_residual, np_leaf.centering_residual);
+    assert_close(pn_leaf.centering_residual, 0.25, "positive tie-break");
+
+    // 3. GeneratedColumn::new_two_part normalization, zero-lo collapse, and validation.
+    struct ZeroPullback {
+        rows: Rows,
+        stage: StageIdentity,
+    }
+    impl UpstreamPullback for ZeroPullback {
+        fn pullback(&self, _adjoint: &[f64]) -> so_core::SoResult<Estimate> {
+            Estimate::from_upstream_pullback(
+                &self.rows,
+                &self.stage,
+                &vec![0.0; self.rows.len()],
+                "zero",
+            )
+        }
+    }
+    let pb: Arc<dyn UpstreamPullback> = Arc::new(ZeroPullback {
+        rows: rows_2c.clone(),
+        stage: StageIdentity::new(),
+    });
+    let b53 = 2.0_f64.powi(53);
+
+    // All-zero `values_lo` collapses to `None` while retaining `err_bound`.
+    let collapsed = GeneratedColumn::new_two_part(
+        rows_2c.clone(),
+        vec![1.0, 2.0, 3.0, 4.0],
+        Some(vec![0.0; 4]),
+        1e-12,
+        "collapsed",
+        Arc::clone(&pb),
+    )
+    .unwrap();
+    assert!(collapsed.values_lo().is_none());
+    assert_eq!(collapsed.err_bound(), 1e-12);
+
+    // Nonzero `values_lo` is normalized via TwoSum and preserved.
+    let two_part = GeneratedColumn::new_two_part(
+        rows_2c.clone(),
+        vec![b53, b53, b53, b53],
+        Some(vec![1.0, 1.0, 1.0, 1.0]),
+        0.0,
+        "two_part",
+        Arc::clone(&pb),
+    )
+    .unwrap();
+    assert_eq!(two_part.values(), &[b53, b53, b53, b53]);
+    assert_eq!(two_part.values_lo(), Some(&[1.0, 1.0, 1.0, 1.0][..]));
+    assert_eq!(two_part.err_bound(), 0.0);
+
+    // Invalid err_bound or mismatched/non-finite values_lo fail loudly.
+    assert!(matches!(
+        GeneratedColumn::new_two_part(
+            rows_2c.clone(),
+            vec![1.0, 2.0, 3.0, 4.0],
+            None,
+            -1e-12,
+            "neg_err",
+            Arc::clone(&pb),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        GeneratedColumn::new_two_part(
+            rows_2c.clone(),
+            vec![1.0, 2.0, 3.0, 4.0],
+            None,
+            f64::NAN,
+            "nan_err",
+            Arc::clone(&pb),
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        GeneratedColumn::new_two_part(
+            rows_2c.clone(),
+            vec![1.0, 2.0, 3.0, 4.0],
+            Some(vec![0.0; 3]),
+            0.0,
+            "bad_len",
+            Arc::clone(&pb),
+        ),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+    assert!(matches!(
+        GeneratedColumn::new_two_part(
+            rows_2c,
+            vec![1.0, 2.0, 3.0, 4.0],
+            Some(vec![0.0, f64::INFINITY, 0.0, 0.0]),
+            0.0,
+            "inf_lo",
+            pb,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+}

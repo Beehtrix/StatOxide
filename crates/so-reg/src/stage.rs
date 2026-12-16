@@ -14,14 +14,14 @@ use so_formula::Formula;
 use so_infer::{Estimate, GeneratedColumn, Rows, StageIdentity, UpstreamPullback};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SvdSolver, accurate_mean_and_residuals, col_ref_from_slice,
-    col_to_vec, l2_norm, neumaier_sum, validate_finite_mat,
+    col_to_vec, dd_add_with_err, l2_norm, neumaier_sum, validate_finite_mat,
 };
 
 #[cfg(test)]
 use crate::linear::bump_solver_count;
 use crate::linear::{
-    Cr0Estimability, OlsModel, check_ols_cr0_estimability, detect_binary_treatment_design,
-    exact_unit_intercept_column, select_exact_response_shift, solve_ols_estimate_with_gen_h,
+    Cr0Estimability, OlsModel, detect_binary_treatment_design, exact_unit_intercept_column,
+    prescreen_cr0_clusters, select_exact_response_shift, solve_ols_local_parts,
     target_null_distance_dir, try_equilibrated_cholesky_ls, validate_raw_numeric_ols_formula,
 };
 use crate::utils::{mat_vec_mul, validate_xy};
@@ -135,107 +135,51 @@ impl OlsStageFactor {
 }
 
 /// Pre-screened candidate-cluster state retained ONLY when cluster labels exist AND at least
-/// one active cluster on $F$ has total leverage $\ell_c \ge 1 - 10^{-6}$.
+/// one active cluster on $F$ exceeds the certified leverage threshold (or the QR fallback
+/// design lies inside the CR0 rank-ambiguity band).
 struct StageCr0State {
     x_fit: Mat<f64>,
-    hat_diag: Box<[f64]>,
     codes: Box<[usize]>,
-    root_n_clusters: usize,
     cluster_counts: Box<[usize]>,
     candidates: Box<[usize]>,
     col_max_abs: Box<[f64]>,
     col_rms_scale: Box<[f64]>,
+    base_uncertainty: Option<String>,
 }
 
 impl StageCr0State {
     /// Pre-screen cluster leverages once at Stage-1 fit time. Returns `Ok(None)` whenever
-    /// no cluster has leverage $\ge 1 - 10^{-6}$ (so every direction is leave-one-cluster-out
-    /// estimable with zero per-pullback SVD overhead) or fewer than 2 active clusters exist
-    /// (which `so-infer` rejects directly on CR0 requests).
+    /// every active cluster lies below the certified leverage threshold (so every direction is
+    /// leave-one-cluster-out estimable with zero per-pullback SVD overhead) or fewer than 2
+    /// active clusters exist (which `so-infer` rejects directly on CR0 requests).
     fn build(
         x: MatRef<'_, f64>,
         hat_diag: &[f64],
         root_n_clusters: usize,
         cluster_codes: impl ExactSizeIterator<Item = usize>,
+        used_qr_fallback: bool,
     ) -> SoResult<Option<Self>> {
-        const LEVERAGE_MARGIN: f64 = 1.0 - 1e-6;
-
-        let m = x.nrows();
-        let p = x.ncols();
         let codes: Vec<usize> = cluster_codes.collect();
-        if codes.len() != m || hat_diag.len() != m {
-            return Err(SoError::DimensionMismatch {
-                context: "OlsStage cluster leverage alignment".to_owned(),
-                expected: m,
-                actual: codes.len().min(hat_diag.len()),
-            });
-        }
-
-        let mut cluster_counts = vec![0usize; root_n_clusters];
-        let mut cluster_leverage = vec![0.0_f64; root_n_clusters];
-        for (&g, &h_i) in codes.iter().zip(hat_diag.iter()) {
-            if !h_i.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "OlsStage: non-finite leverage diagonal".to_owned(),
-                ));
-            }
-            let Some(slot) = cluster_counts.get_mut(g) else {
-                return Err(SoError::InvalidInput(format!(
-                    "OlsStage: cluster code {g} out of bounds for {root_n_clusters} root cluster(s)"
-                )));
-            };
-            *slot += 1;
-            cluster_leverage[g] += h_i;
-        }
-
-        let active_clusters = cluster_counts.iter().filter(|&&c| c > 0).count();
-        if active_clusters < 2 {
+        let Some(prescreen) = prescreen_cr0_clusters(
+            "OlsStage",
+            x,
+            hat_diag,
+            root_n_clusters,
+            &codes,
+            used_qr_fallback,
+        )?
+        else {
             return Ok(None);
-        }
-
-        let candidates: Vec<usize> = (0..root_n_clusters)
-            .filter(|&g| cluster_counts[g] > 0 && cluster_leverage[g] >= LEVERAGE_MARGIN)
-            .collect();
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-
-        let sqrt_m = (m as f64).sqrt();
-        let mut col_max_abs = vec![0.0_f64; p];
-        let mut col_rms_scale = vec![0.0_f64; p];
-        let mut col_buf = vec![0.0_f64; m];
-        for j in 0..p {
-            let mut max_abs = 0.0_f64;
-            for i in 0..m {
-                max_abs = max_abs.max(x[(i, j)].abs());
-            }
-            if !max_abs.is_finite() || max_abs == 0.0 {
-                return Err(SoError::SingularMatrix(format!(
-                    "OlsStage: design column {j} is identically zero"
-                )));
-            }
-            for (i, slot) in col_buf.iter_mut().enumerate() {
-                *slot = x[(i, j)] / max_abs;
-            }
-            let scaled_norm = l2_norm(&col_buf);
-            if !scaled_norm.is_finite() || scaled_norm == 0.0 {
-                return Err(SoError::NumericalInstability(format!(
-                    "OlsStage: non-finite column norm at column {j}"
-                )));
-            }
-            col_max_abs[j] = max_abs;
-            col_rms_scale[j] = sqrt_m / scaled_norm;
-        }
+        };
 
         Ok(Some(Self {
             x_fit: x.to_owned(),
-            hat_diag: hat_diag.to_vec().into_boxed_slice(),
             codes: codes.into_boxed_slice(),
-            root_n_clusters,
-            cluster_counts: cluster_counts.into_boxed_slice(),
-            candidates: candidates.into_boxed_slice(),
-            col_max_abs: col_max_abs.into_boxed_slice(),
-            col_rms_scale: col_rms_scale.into_boxed_slice(),
+            cluster_counts: prescreen.cluster_counts.into_boxed_slice(),
+            candidates: prescreen.candidates.into_boxed_slice(),
+            col_max_abs: prescreen.col_max_abs.into_boxed_slice(),
+            col_rms_scale: prescreen.col_rms_scale.into_boxed_slice(),
+            base_uncertainty: prescreen.base_uncertainty,
         }))
     }
 
@@ -254,23 +198,25 @@ impl StageCr0State {
         if nonzero_indices.is_empty() {
             return Ok(Cr0Estimability::Estimable);
         }
-        if nonzero_indices.len() == 1 {
-            return check_ols_cr0_estimability(
-                self.x_fit.as_ref(),
-                &self.hat_diag,
-                self.root_n_clusters,
-                self.codes.iter().copied(),
-                nonzero_indices[0],
-            );
+
+        // Pre-normalize `contrast` by its max magnitude so uniform extreme scales (e.g. 1e±200)
+        // cannot overflow or underflow during column scaling `g_tilde = D g`.
+        let contrast_max = contrast.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !contrast_max.is_finite() || contrast_max == 0.0 {
+            return Ok(Cr0Estimability::NumericalUncertainty(
+                "upstream contrast direction magnitude could not be normalized during CR0 check"
+                    .to_owned(),
+            ));
         }
 
         // Transform contrast into column-scaled coordinates `X_tilde = X D` -> `g_tilde = D g`.
         let mut g_scaled = Vec::with_capacity(p);
         for j in 0..p {
-            let v = (contrast[j] / self.col_max_abs[j]) * self.col_rms_scale[j];
-            if !v.is_finite() {
+            let cj = contrast[j] / contrast_max;
+            let v = (cj / self.col_max_abs[j]) * self.col_rms_scale[j];
+            if !v.is_finite() || (cj != 0.0 && v == 0.0) {
                 return Ok(Cr0Estimability::NumericalUncertainty(
-                    "upstream contrast direction overflowed column scaling during CR0 check"
+                    "upstream contrast direction overflowed or underflowed column scaling during CR0 check"
                         .to_owned(),
                 ));
             }
@@ -286,7 +232,7 @@ impl StageCr0State {
         let g_unit: Vec<f64> = g_scaled.iter().map(|&v| v / g_norm).collect();
 
         let base_rel = (m.max(p) as f64) * f64::EPSILON;
-        let mut first_uncertainty: Option<String> = None;
+        let mut first_uncertainty = self.base_uncertainty.clone();
 
         for &cand in &self.candidates {
             let remaining = m.saturating_sub(self.cluster_counts[cand]);
@@ -295,6 +241,22 @@ impl StageCr0State {
                     "upstream OLS contrast depends on a single cluster (no observations remain without that cluster)"
                         .to_owned(),
                 ));
+            }
+
+            // O(m) exact-zero short-circuit: if any column touched by `contrast` vanishes
+            // identically on X_{-cand}, then every vector in row(X_{-cand}) has exact 0 at that
+            // coordinate, so `contrast` is structurally non-estimable without `cand`.
+            for &nz_j in &nonzero_indices {
+                let col_nonzero = self
+                    .codes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &code)| code != cand && self.x_fit[(i, nz_j)] != 0.0);
+                if !col_nonzero {
+                    return Ok(Cr0Estimability::StructuralDependence(format!(
+                        "upstream OLS contrast direction touches column {nz_j}, which vanishes outside a single cluster"
+                    )));
+                }
             }
 
             let inv_sqrt_rem = 1.0 / (remaining as f64).sqrt();
@@ -351,8 +313,10 @@ impl StageCr0State {
                 if rank_lo == p && rank_hi == p {
                     continue;
                 }
-                // Cross-check on exact nonzero columns of X_{-g}: if every nonzero contrast entry
-                // lies strictly within a full-rank nonzero sub-block, the contrast is estimable.
+                // Cross-check on unit-normalized nonzero columns of X_{-g}: unit normalization
+                // elevates any tiny hidden link (e.g. 2^-36) to O(1) while permitting collinear
+                // nonzero columns (such as `1` and `1 - d0`) whenever `g` lies unambiguously in
+                // row(A_unit).
                 match self.confirm_contrast_nonzero_subblock(
                     cand,
                     remaining,
@@ -447,9 +411,20 @@ impl StageCr0State {
             dst += 1;
         }
 
+        let contrast_max = nz_cols
+            .iter()
+            .fold(0.0_f64, |acc, &orig_j| acc.max(contrast[orig_j].abs()));
+        if !contrast_max.is_finite() || contrast_max == 0.0 {
+            return Ok(false);
+        }
         let mut g_sub = Vec::with_capacity(k_nz);
         for (pos, &orig_j) in nz_cols.iter().enumerate() {
-            g_sub.push((contrast[orig_j] / nz_max[pos]) / nz_snorm[pos]);
+            let cj = contrast[orig_j] / contrast_max;
+            let v = (cj / nz_max[pos]) / nz_snorm[pos];
+            if !v.is_finite() || (cj != 0.0 && v == 0.0) {
+                return Ok(false);
+            }
+            g_sub.push(v);
         }
         let g_norm = l2_norm(&g_sub);
         if !g_norm.is_finite() || g_norm == 0.0 {
@@ -474,7 +449,7 @@ impl StageCr0State {
             .count();
         let d_lo = target_null_distance_dir(svd.v(), r_lo, &g_unit);
         let d_hi = target_null_distance_dir(svd.v(), r_hi, &g_unit);
-        Ok(r_lo == k_nz && r_hi == k_nz && d_lo <= dist_in_row_max && d_hi <= dist_in_row_max)
+        Ok(r_lo == r_hi && r_lo > 0 && d_lo <= dist_in_row_max && d_hi <= dist_in_row_max)
     }
 }
 
@@ -485,6 +460,8 @@ struct OlsStageInner {
     n_features: usize,
     coefficients: Box<[f64]>,
     coefficients_work: Box<[f64]>,
+    coefficients_work_lo: Box<[f64]>,
+    coefficients_err: Box<[f64]>,
     exact_shift: Option<(usize, f64)>,
     residuals: Box<[f64]>,
     factor: OlsStageFactor,
@@ -545,10 +522,11 @@ impl UpstreamPullback for OlsLinearPullback {
         let mut terms = vec![0.0_f64; m_eval];
         for j in 0..p {
             for (i, (&ai, slot)) in adjoint.iter().zip(terms.iter_mut()).enumerate() {
-                let prod = ai * self.x_eval[(i, j)];
-                if !prod.is_finite() {
+                let xij = self.x_eval[(i, j)];
+                let prod = ai * xij;
+                if !prod.is_finite() || (ai != 0.0 && xij != 0.0 && prod == 0.0) {
                     return Err(SoError::NumericalInstability(format!(
-                        "OlsStage::pullback: non-finite adjoint product at eval index {i}, col {j}"
+                        "OlsStage::pullback: nonzero adjoint product not representable at eval index {i}, col {j}"
                     )));
                 }
                 *slot = prod;
@@ -650,46 +628,95 @@ impl OlsStage {
         }
         validate_finite_mat("x_eval", x_eval)?;
 
-        let mut preds = Vec::with_capacity(m_eval);
-        if let Some((j0, shift)) = self.inner.exact_shift {
-            for i in 0..m_eval {
-                let mut lin = 0.0_f64;
-                for j in 0..p {
-                    lin += x_eval[(i, j)] * self.inner.coefficients_work[j];
-                }
-                let val = x_eval[(i, j0)].mul_add(shift, lin);
-                if !val.is_finite() {
-                    return Err(SoError::NumericalInstability(format!(
-                        "OlsStage::predict: non-finite prediction at local index {i}"
-                    )));
-                }
-                preds.push(val);
-            }
-        } else {
-            for i in 0..m_eval {
-                let mut val = 0.0_f64;
-                for j in 0..p {
-                    val += x_eval[(i, j)] * self.inner.coefficients[j];
-                }
-                if !val.is_finite() {
-                    return Err(SoError::NumericalInstability(format!(
-                        "OlsStage::predict: non-finite prediction at local index {i}"
-                    )));
-                }
-                preds.push(val);
-            }
-        }
-
         let pullback = Arc::new(OlsLinearPullback {
             stage: Arc::clone(&self.inner),
             x_eval: x_eval.to_owned(),
         });
-        GeneratedColumn::new(
-            eval_rows.clone(),
-            preds,
-            format!("pred({})", self.inner.label),
-            pullback,
-        )
+        let pred_label = format!("pred({})", self.inner.label);
+        let mut preds = Vec::with_capacity(m_eval);
+        let mut preds_lo: Option<Vec<f64>> = None;
+        let mut max_row_err = 0.0_f64;
+        for i in 0..m_eval {
+            let mut acc_hi = 0.0_f64;
+            let mut acc_lo = 0.0_f64;
+            let mut row_err = 0.0_f64;
+            for j in 0..p {
+                let xij = x_eval[(i, j)];
+                if xij == 0.0 {
+                    continue;
+                }
+                let c_hi = self.inner.coefficients_work[j];
+                let c_lo = self.inner.coefficients_work_lo[j];
+                let c_err = self.inner.coefficients_err[j];
+                if c_hi != 0.0 || c_lo != 0.0 {
+                    let p_hi = xij * c_hi;
+                    let p_lo1 = xij.mul_add(c_hi, -p_hi);
+                    if !p_hi.is_finite() || !p_lo1.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsStage::predict: non-finite two-part product at local index {i}, col {j}"
+                        )));
+                    }
+                    let ((t_hi, t_lo), e_t) = if c_lo != 0.0 {
+                        let p_lo2 = xij * c_lo;
+                        if !p_lo2.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "OlsStage::predict: non-finite two-part low product at local index {i}, col {j}"
+                            )));
+                        }
+                        dd_add_with_err(p_hi, p_lo1, p_lo2, 0.0)?
+                    } else {
+                        ((p_hi, p_lo1), 0.0)
+                    };
+                    let ((n_hi, n_lo), e_a) = dd_add_with_err(acc_hi, acc_lo, t_hi, t_lo)?;
+                    acc_hi = n_hi;
+                    acc_lo = n_lo;
+                    row_err += e_t + e_a;
+                }
+                if c_err > 0.0 {
+                    row_err += xij.abs() * c_err;
+                }
+            }
+            if let Some((j0, shift)) = self.inner.exact_shift {
+                let x0 = x_eval[(i, j0)];
+                if x0 != 0.0 {
+                    let s_hi = x0 * shift;
+                    let s_lo = x0.mul_add(shift, -s_hi);
+                    if !s_hi.is_finite() || !s_lo.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsStage::predict: non-finite shifted prediction at local index {i}"
+                        )));
+                    }
+                    let ((n_hi, n_lo), e_s) = dd_add_with_err(acc_hi, acc_lo, s_hi, s_lo)?;
+                    acc_hi = n_hi;
+                    acc_lo = n_lo;
+                    row_err += e_s;
+                }
+            }
+            if !acc_hi.is_finite() || !acc_lo.is_finite() || !row_err.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "OlsStage::predict: non-finite two-part prediction at local index {i}"
+                )));
+            }
+            preds.push(acc_hi);
+            if acc_lo != 0.0 {
+                let lo_vec = preds_lo.get_or_insert_with(|| vec![0.0_f64; m_eval]);
+                lo_vec[i] = acc_lo;
+            }
+            max_row_err = max_row_err.max(row_err);
+        }
+
+        if preds_lo.is_none() && max_row_err == 0.0 {
+            GeneratedColumn::new(eval_rows.clone(), preds, pred_label, pullback)
+        } else {
+            GeneratedColumn::new_two_part(
+                eval_rows.clone(),
+                preds,
+                preds_lo,
+                max_row_err,
+                pred_label,
+                pullback,
+            )
+        }
     }
 
     /// Generate predictions from a [`TableView`] aligned to `eval_rows` for a stage fitted via
@@ -812,7 +839,9 @@ fn fit_ols_stage_core(
             rows.root_n_clusters(),
             rows.cluster_codes(),
         ) {
-            (Some(hat), Some(root_g), Some(codes)) => StageCr0State::build(x, hat, root_g, codes)?,
+            (Some(hat), Some(root_g), Some(codes)) => {
+                StageCr0State::build(x, hat, root_g, codes, false)?
+            }
             _ => None,
         };
         return Ok(OlsStage {
@@ -823,6 +852,8 @@ fn fit_ols_stage_core(
                 n_features: 1,
                 coefficients: vec![parts.mean].into_boxed_slice(),
                 coefficients_work: vec![parts.mean].into_boxed_slice(),
+                coefficients_work_lo: vec![parts.mean_lo].into_boxed_slice(),
+                coefficients_err: vec![parts.err_bound].into_boxed_slice(),
                 exact_shift: None,
                 residuals: parts.residuals.into_boxed_slice(),
                 factor: OlsStageFactor::InterceptOnly { n: m },
@@ -874,14 +905,33 @@ fn fit_ols_stage_core(
             }
         }
 
+        let ((slope_hi, slope_lo), slope_step_err) =
+            dd_add_with_err(m1.mean, m1.mean_lo, -m0.mean, -m0.mean_lo)?;
+        let slope_err = m0.err_bound + m1.err_bound + slope_step_err;
+        if !slope_err.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "OlsModel::fit_stage: binary-treatment slope error bound overflowed".to_owned(),
+            ));
+        }
         let mut coeffs_work = vec![0.0_f64; 2];
+        let mut coeffs_work_lo = vec![0.0_f64; 2];
+        let mut coeffs_err = vec![0.0_f64; 2];
         coeffs_work[j0] = m0.mean;
-        coeffs_work[j1] = m1.mean - m0.mean;
+        coeffs_work_lo[j0] = m0.mean_lo;
+        coeffs_err[j0] = m0.err_bound;
+        coeffs_work[j1] = slope_hi;
+        coeffs_work_lo[j1] = slope_lo;
+        coeffs_err[j1] = slope_err;
+
         let mut coeffs = coeffs_work.clone();
-        let shift_pair = exact_shift.map(|(shift, _)| {
-            coeffs[j0] += shift;
-            (j0, shift)
-        });
+        let shift_pair = match exact_shift {
+            Some((shift, _)) => {
+                let ((j0_hi, _), _) = dd_add_with_err(shift, 0.0, m0.mean, m0.mean_lo)?;
+                coeffs[j0] = j0_hi;
+                Some((j0, shift))
+            }
+            None => None,
+        };
 
         let inv_n0 = 1.0 / (n0 as f64);
         let inv_n1 = 1.0 / (n1 as f64);
@@ -896,7 +946,9 @@ fn fit_ols_stage_core(
             rows.root_n_clusters(),
             rows.cluster_codes(),
         ) {
-            (Some(hat), Some(root_g), Some(codes)) => StageCr0State::build(x, hat, root_g, codes)?,
+            (Some(hat), Some(root_g), Some(codes)) => {
+                StageCr0State::build(x, hat, root_g, codes, false)?
+            }
             _ => None,
         };
 
@@ -908,6 +960,8 @@ fn fit_ols_stage_core(
                 n_features: 2,
                 coefficients: coeffs.into_boxed_slice(),
                 coefficients_work: coeffs_work.into_boxed_slice(),
+                coefficients_work_lo: coeffs_work_lo.into_boxed_slice(),
+                coefficients_err: coeffs_err.into_boxed_slice(),
                 exact_shift: shift_pair,
                 residuals: residuals.into_boxed_slice(),
                 factor: OlsStageFactor::BinaryTreatment {
@@ -939,8 +993,11 @@ fn fit_ols_stage_core(
         chol_result = Some((coeffs_work, xtx_inv, hat_opt));
     }
 
-    let (coefficients_work, factor, hat_diag) = if let Some((coeffs_w, xtx_inv, hat_opt)) =
-        chol_result
+    let (coefficients_work, factor, hat_diag, used_qr_fallback) = if let Some((
+        coeffs_w,
+        xtx_inv,
+        hat_opt,
+    )) = chol_result
     {
         (
             coeffs_w,
@@ -949,6 +1006,7 @@ fn fit_ols_stage_core(
                 xtx_inv,
             },
             hat_opt,
+            false,
         )
     } else {
         #[cfg(test)]
@@ -962,7 +1020,7 @@ fn fit_ols_stage_core(
         }
         let coeffs_w = col_to_vec(qr.solve_ls(col_ref_from_slice(y_work))?.as_ref());
         let hat_opt = has_clusters.then(|| qr.hat_diag());
-        (coeffs_w, OlsStageFactor::Qr { qr }, hat_opt)
+        (coeffs_w, OlsStageFactor::Qr { qr }, hat_opt, true)
     };
 
     let fitted_work = mat_vec_mul(x, &coefficients_work);
@@ -978,10 +1036,14 @@ fn fit_ols_stage_core(
     }
 
     let mut coefficients = coefficients_work.clone();
-    let shift_pair = exact_shift.map(|(j0, shift, _)| {
-        coefficients[j0] += shift;
-        (j0, shift)
-    });
+    let shift_pair = match exact_shift {
+        Some((j0, shift, _)) => {
+            let ((j0_hi, _), _) = dd_add_with_err(shift, 0.0, coefficients_work[j0], 0.0)?;
+            coefficients[j0] = j0_hi;
+            Some((j0, shift))
+        }
+        None => None,
+    };
     if !coefficients.iter().all(|v| v.is_finite()) {
         return Err(SoError::NumericalInstability(
             "OlsModel::fit_stage: non-finite coefficient".to_owned(),
@@ -993,7 +1055,9 @@ fn fit_ols_stage_core(
         rows.root_n_clusters(),
         rows.cluster_codes(),
     ) {
-        (Some(hat), Some(root_g), Some(codes)) => StageCr0State::build(x, hat, root_g, codes)?,
+        (Some(hat), Some(root_g), Some(codes)) => {
+            StageCr0State::build(x, hat, root_g, codes, used_qr_fallback)?
+        }
         _ => None,
     };
 
@@ -1005,6 +1069,8 @@ fn fit_ols_stage_core(
             n_features: p,
             coefficients: coefficients.into_boxed_slice(),
             coefficients_work: coefficients_work.into_boxed_slice(),
+            coefficients_work_lo: vec![0.0_f64; p].into_boxed_slice(),
+            coefficients_err: vec![0.0_f64; p].into_boxed_slice(),
             exact_shift: shift_pair,
             residuals: residuals.into_boxed_slice(),
             factor,
@@ -1056,7 +1122,7 @@ impl OlsModel {
             });
         }
         let parsed = Formula::parse(formula)?;
-        validate_raw_numeric_ols_formula(&parsed, table)?;
+        validate_raw_numeric_ols_formula("OlsModel::fit_stage_formula", &parsed, table)?;
 
         let dm = parsed.materialize(table, MissingPolicy::Raise)?;
         let y_col = dm.y.as_ref().ok_or_else(|| {
@@ -1167,19 +1233,23 @@ impl OlsModel {
             }
         }
 
-        let label_str = label.into();
-        let (mut total_est, ctx_opt) = solve_ols_estimate_with_gen_h(
-            rows,
-            w.as_ref(),
-            y,
-            column_index,
-            &label_str,
-            &gen_indices,
-        )?;
+        let need_h_diag = gen_cols
+            .iter()
+            .any(|(_, g)| g.values_lo().is_some() || g.err_bound() > 0.0);
 
-        if let Some(ctx) = ctx_opt {
+        let label_str = label.into();
+        let parts =
+            solve_ols_local_parts(rows, w.as_ref(), y, column_index, &gen_indices, need_h_diag)?;
+
+        let mut extra_err_bound = 0.0_f64;
+        let mut upstreams = Vec::with_capacity(gen_cols.len());
+        if let Some(ctx) = parts.ctx {
+            const MAX_ORTHO_PERTURB: f64 = 1e-3;
+            let mut eta_total = 0.0_f64;
             let mut adjoint = vec![0.0_f64; m];
-            for (&(k, gen_col), &(h_col, h_k)) in gen_cols.iter().zip(ctx.h_entries.iter()) {
+            for (pos, (&(k, gen_col), &(h_col, h_k))) in
+                gen_cols.iter().zip(ctx.h_entries.iter()).enumerate()
+            {
                 debug_assert_eq!(k, h_col);
                 let gamma_k = ctx.coefficients[k];
                 if !h_k.is_finite() || !gamma_k.is_finite() {
@@ -1194,7 +1264,19 @@ impl OlsModel {
                     .zip(adjoint.iter_mut())
                     .enumerate()
                 {
-                    let ai = h_k * ei - gamma_k * zi;
+                    let term_e = h_k * ei;
+                    if !term_e.is_finite() || (h_k != 0.0 && ei != 0.0 && term_e == 0.0) {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsModel::estimate_columns: nonzero adjoint residual term not representable at index {i}, generated column {k}"
+                        )));
+                    }
+                    let term_z = gamma_k * zi;
+                    if !term_z.is_finite() || (gamma_k != 0.0 && zi != 0.0 && term_z == 0.0) {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsModel::estimate_columns: nonzero adjoint projection term not representable at index {i}, generated column {k}"
+                        )));
+                    }
+                    let ai = term_e - term_z;
                     if !ai.is_finite() {
                         return Err(SoError::NumericalInstability(format!(
                             "OlsModel::estimate_columns: non-finite row adjoint at index {i}, generated column {k}"
@@ -1202,9 +1284,99 @@ impl OlsModel {
                     }
                     *slot = ai;
                 }
-                let upstream = gen_col.pullback(&adjoint)?;
-                total_est = total_est.try_add_upstream(&upstream)?;
+
+                // When a generated predictor carries low-order limbs or a scalar error bound,
+                // accumulate the total whitened spectral perturbation
+                //   eta_total = sum_k ||Delta w_k||_2 * sqrt(((W^T W)^{-1})_{kk}) <= 1e-3
+                // (aligned with so-infer's 1e-3 relative SE contract) and propagate the
+                // nonlinear-inflated scalar bound into Estimate.
+                let col_lo = gen_col.values_lo();
+                let col_err = gen_col.err_bound();
+                if col_lo.is_some() || col_err > 0.0 {
+                    let h_kk = ctx.h_diag_entries.get(pos).map_or(f64::NAN, |&(_, v)| v);
+                    let mut scale = 0.0_f64;
+                    let mut ssq = 1.0_f64;
+                    let mut delta_k = 0.0_f64;
+                    for (i, &ai) in adjoint.iter().enumerate() {
+                        let lo_abs = col_lo.map_or(0.0, |s| s[i].abs());
+                        let dp = lo_abs + col_err;
+                        if !dp.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "OlsModel::estimate_columns: predictor precision bound overflowed at index {i}, generated column {k}"
+                            )));
+                        }
+                        if dp > 0.0 {
+                            if scale < dp {
+                                let r = scale / dp;
+                                ssq = 1.0 + ssq * r * r;
+                                scale = dp;
+                            } else {
+                                let r = dp / scale;
+                                ssq += r * r;
+                            }
+                        }
+                        delta_k += ai.abs() * dp;
+                    }
+                    let pert_norm = scale * ssq.sqrt();
+                    let eta_k = pert_norm * h_kk.max(0.0).sqrt();
+                    eta_total += eta_k;
+                    if !h_kk.is_finite()
+                        || h_kk < 0.0
+                        || !eta_k.is_finite()
+                        || !eta_total.is_finite()
+                        || eta_total > MAX_ORTHO_PERTURB
+                    {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsModel::estimate_columns: generated column {k} carries low-order precision loss (total whitened perturbation {eta_total:.3e} > {MAX_ORTHO_PERTURB:.0e}) that cannot be represented in f64 Stage-2 OLS; center large-offset predictors before Stage 2"
+                        )));
+                    }
+                    extra_err_bound += delta_k;
+                    if !extra_err_bound.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsModel::estimate_columns: Stage-2 scalar error bound overflowed for generated column {k}"
+                        )));
+                    }
+                }
+
+                upstreams.push(gen_col.pullback(&adjoint)?);
             }
+            if eta_total > 0.0 {
+                let denom = (1.0 - eta_total) * (1.0 - eta_total);
+                extra_err_bound /= denom;
+                if !extra_err_bound.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "OlsModel::estimate_columns: nonlinear-adjusted Stage-2 scalar error bound overflowed"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let total_err = parts.beta_err + extra_err_bound;
+        if !total_err.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "OlsModel::estimate_columns: scalar error bound overflowed".to_owned(),
+            ));
+        }
+        let mut total_est = Estimate::from_contributions_two_part(
+            rows,
+            parts.beta_hi,
+            parts.beta_lo,
+            total_err,
+            &parts.signed,
+            &label_str,
+        )?;
+        match parts.cr0 {
+            Cr0Estimability::Estimable => {}
+            Cr0Estimability::StructuralDependence(reason) => {
+                total_est = total_est.with_cr0_restriction(reason, 1)?;
+            }
+            Cr0Estimability::NumericalUncertainty(reason) => {
+                total_est = total_est.with_cr0_numerical_uncertainty(reason)?;
+            }
+        }
+        for upstream in &upstreams {
+            total_est = total_est.try_add_upstream(upstream)?;
         }
 
         Ok(total_est)

@@ -2490,10 +2490,349 @@ fn phase2b_three_branch_exact_three_fit_reuse_and_qr_fallback_counters() {
     .unwrap();
     assert_eq!(ols_solver_counts().scalar_solves, 4);
     assert_eq!(ols_solver_counts().qr_fallbacks, 1);
-    assert_eq!(
-        a_qr.infer(&InferenceRequest::new(InferenceVcov::Hc0))
+    let a_qr_hc0 = a_qr
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    assert_eq!(a_qr_hc0.status, InferenceStatus::Ok);
+
+    // Stage-1 shift invariance on near-collinear QR fallback: shifting `d_fit` by +10.0
+    // activates `exact_shift` and produces sub-ULP `values_lo` with `eta_1 ~ 6.3e-6 <= 1e-3`;
+    // Stage-2 estimation and HC0 inference must succeed and match unshifted `a_qr`.
+    let d_fit_shifted: Vec<f64> = d_fit.iter().map(|&v| v + 10.0).collect();
+    let st_shifted = OlsModel::fit_stage(
+        &fit_rows_pos,
+        x_fit.as_ref(),
+        &d_fit_shifted,
+        "refit_shifted",
+    )
+    .unwrap();
+    let p_a_shifted = st_shifted.predict(&a_rows_pos, x_a.as_ref()).unwrap();
+    assert!(p_a_shifted.values_lo().is_some());
+    let z_near_shifted: Vec<f64> = p_a_shifted
+        .values()
+        .iter()
+        .enumerate()
+        .map(|(i, &pi)| pi + 1e-10 * ((i % 3) as f64 - 1.0))
+        .collect();
+    let a_qr_shifted = OlsModel::estimate_columns(
+        &a_rows_pos,
+        &[
+            DesignColumn::Fixed(&ones_a),
+            DesignColumn::Generated(&p_a_shifted),
+            DesignColumn::Fixed(&z_near_shifted),
+        ],
+        &y_a,
+        1,
+        "a_qr_shifted",
+    )
+    .unwrap();
+    let a_qr_shifted_hc0 = a_qr_shifted
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    assert_eq!(a_qr_shifted_hc0.status, InferenceStatus::Ok);
+    let rel_pt =
+        (a_qr_shifted_hc0.estimate - a_qr_hc0.estimate).abs() / a_qr_hc0.estimate.abs().max(1.0);
+    let rel_se = (a_qr_shifted_hc0.std_error.unwrap() - a_qr_hc0.std_error.unwrap()).abs()
+        / a_qr_hc0.std_error.unwrap();
+    assert!(
+        rel_pt < 1e-4 && rel_se < 1e-4,
+        "Stage-1 shift invariance mismatch on near-collinear QR fallback: rel_pt={rel_pt:.3e}, rel_se={rel_se:.3e}"
+    );
+}
+
+#[test]
+fn stage_cr0_contrast_reparameterization_invariance_and_subspace_closure() {
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    let ids: [i64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let clusters: [i64; 10] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+    let t: [f64; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let d0: [f64; 10] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let not_d0: [f64; 10] = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let y: [f64; 10] = [3.1, 4.9, 1.2, 2.8, 2.0, 3.6, 5.4, 7.1, 6.2, 8.3];
+
+    let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+    let full = sample.rows();
+    let eval_out = sample.select(&ids[2..]).unwrap();
+    let eval_c0 = sample.select(&ids[..2]).unwrap();
+
+    // 1. Invertible reparameterization `1 + t + d0` vs `1 + t + (1 - d0)`:
+    //    both models span the identical column space and yield identical predictions and
+    //    CR0-estimable contrasts outside cluster 0 (`rows 2..10`).
+    let x_a = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t[i],
+        _ => d0[i],
+    });
+    let x_b = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t[i],
+        _ => not_d0[i],
+    });
+    let stage_a = OlsModel::fit_stage(&full, x_a.as_ref(), &y, "stage_d0").unwrap();
+    let stage_b = OlsModel::fit_stage(&full, x_b.as_ref(), &y, "stage_not_d0").unwrap();
+
+    let x_a_out = Mat::from_fn(8, 3, |r, c| x_a[(r + 2, c)]);
+    let x_b_out = Mat::from_fn(8, 3, |r, c| x_b[(r + 2, c)]);
+    let pred_a_out = stage_a.predict(&eval_out, x_a_out.as_ref()).unwrap();
+    let pred_b_out = stage_b.predict(&eval_out, x_b_out.as_ref()).unwrap();
+    let adj = [-0.125_f64; 8];
+    let up_a = pred_a_out.pullback(&adj).unwrap();
+    let up_b = pred_b_out.pullback(&adj).unwrap();
+    let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+    let out_a = up_a.infer(&cr0).unwrap();
+    let out_b = up_b.infer(&cr0).unwrap();
+    assert_eq!(out_a.status, InferenceStatus::Ok);
+    assert_eq!(out_b.status, InferenceStatus::Ok);
+    assert!(
+        (out_a.std_error.unwrap() - out_b.std_error.unwrap()).abs() <= 1e-13,
+        "reparameterized CR0 SE mismatch: {} vs {}",
+        out_a.std_error.unwrap(),
+        out_b.std_error.unwrap()
+    );
+
+    // Contrasts supported inside cluster 0 (`g_B = [1, 0, 0]` on `1 + t + (1 - d0)`) remain
+    // structurally non-estimable under CR0 because col 0 == col 2 on X_{-0}.
+    let x_b_c0 = Mat::from_fn(2, 3, |r, c| x_b[(r, c)]);
+    let pred_b_c0 = stage_b.predict(&eval_c0, x_b_c0.as_ref()).unwrap();
+    let up_b_c0 = pred_b_c0.pullback(&[0.5, 0.5]).unwrap();
+    assert!(matches!(
+        up_b_c0.infer(&cr0),
+        Err(SoError::InsufficientObservations {
+            required: 2,
+            actual: 1,
+            ..
+        })
+    ));
+
+    // 2. Linear subspace closure on 4-column design `[1, t, x1, x2]` where `x1 == x2` outside
+    //    cluster 0 and `x2[0] = x1[0] + 1`: e0, e1, e0 + e1, and e2 + e3 are all in row(X_{-0})
+    //    and CR0-estimable, while e2 and e2 - e3 depend structurally on cluster 0.
+    let x1 = [1.0, -1.0, 1.0, 2.0, -1.0, 1.0, 2.0, -2.0, 0.5, -0.5];
+    let mut x2 = x1;
+    x2[0] += 1.0;
+    let x4 = Mat::from_fn(10, 4, |i, j| match j {
+        0 => 1.0,
+        1 => t[i],
+        2 => x1[i],
+        _ => x2[i],
+    });
+    let stage4 = OlsModel::fit_stage(&full, x4.as_ref(), &y, "stage4").unwrap();
+    let eval_2 = sample.select(&ids[..2]).unwrap();
+    let eval_contrast = |g: [f64; 4]| {
+        let x_e = Mat::from_fn(2, 4, |r, c| if r == 0 { g[c] } else { 0.0 });
+        stage4
+            .predict(&eval_2, x_e.as_ref())
             .unwrap()
-            .status,
-        InferenceStatus::Ok
+            .pullback(&[1.0, 0.0])
+            .unwrap()
+    };
+    for estimable in [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ] {
+        let out = eval_contrast(estimable).infer(&cr0).unwrap();
+        assert_eq!(out.status, InferenceStatus::Ok, "contrast {estimable:?}");
+    }
+    for restricted in [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, -1.0]] {
+        assert!(
+            matches!(
+                eval_contrast(restricted).infer(&cr0),
+                Err(SoError::InsufficientObservations {
+                    required: 2,
+                    actual: 1,
+                    ..
+                })
+            ),
+            "expected structural CR0 rejection for {restricted:?}"
+        );
+    }
+
+    // 3. Hidden tiny-link (2^-36) collinear outside one cluster remains rejected (never falsely Ok).
+    //    Outside cluster 2 (rows 0..4), col 1 == 2^-36 * col 0; unit-normalizing A_unit rotates
+    //    the null vector to O(1) so g = [1, 0] is rejected instead of slipping through at 2^-36.
+    let s6 = Sample::new(&[1, 2, 3, 4, 5, 6], Some(&[0, 0, 1, 1, 2, 2])).unwrap();
+    let rows6 = s6.rows();
+    let x_tiny = Mat::from_fn(6, 2, |i, j| {
+        [[1.0, 2.0_f64.powi(-36)], [0.0, 1.0]][usize::from(i >= 4)][j]
+    });
+    let y_wl = [1.0, 3.0, 3.0, 5.0, 0.0, 2.0_f64.powi(37)];
+    let stage_tiny = OlsModel::fit_stage(&rows6, x_tiny.as_ref(), &y_wl, "stage_tiny").unwrap();
+    let x_e_tiny = Mat::from_fn(2, 2, |r, c| if r == 0 && c == 0 { 1.0 } else { 0.0 });
+    let up_tiny = stage_tiny
+        .predict(&s6.select(&[1, 2]).unwrap(), x_e_tiny.as_ref())
+        .unwrap()
+        .pullback(&[1.0, 0.0])
+        .unwrap();
+    assert!(matches!(
+        up_tiny.infer(&cr0),
+        Err(SoError::InsufficientObservations { .. } | SoError::NumericalInstability(_))
+    ));
+}
+
+#[test]
+fn ill_conditioned_qr_cr0_prescreen_rejects_rank_deficient_leave_one_cluster_out() {
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+    use so_linalg::ColPivQrSolver;
+
+    let hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+
+    // 1. Exact rank-1 X_{-0} (bit-for-bit identical columns outside singleton cluster 0) whose
+    //    Householder QR hat_diag[0] drops below 1 - 1e-6 due to ill-conditioning: find a
+    //    deterministic perturbation accepted as full-rank by `ColPivQrSolver` with
+    //    `hat_diag[0] < 1 - 1e-6`, then verify BOTH `OlsModel::estimate` and `OlsStage` reject
+    //    CR0 while keeping HC0 valid.
+    let ids: [i64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let clusters_sing: [i64; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+    let sample_sing = Sample::new(&ids, Some(&clusters_sing)).unwrap();
+    let rows_sing = sample_sing.rows();
+    let mut bypassed_x_sing = None;
+    for k in 0..120_i32 {
+        let eta = 1e-15_f64 * 1.12_f64.powi(k);
+        let cand = Mat::from_fn(10, 2, |i, j| {
+            let s = 1.0 + 0.13 * (i as f64);
+            if j == 1 && i == 0 { s * (1.0 + eta) } else { s }
+        });
+        if let Ok(qr) = ColPivQrSolver::factor(cand.as_ref(), None)
+            && qr.is_full_rank()
+            && qr.hat_diag()[0] < 1.0 - 1e-6
+        {
+            bypassed_x_sing = Some(cand);
+            break;
+        }
+    }
+    let x_sing = bypassed_x_sing
+        .expect("deterministic exact rank-1 X_{-0} bypassing fixed 1-1e-6 QR leverage must exist");
+    let y = [1.2, 2.7, 1.9, 3.4, 2.8, 4.1, 3.6, 5.2, 4.7, 6.0];
+
+    let est_sing = OlsModel::estimate(&rows_sing, x_sing.as_ref(), &y, 1).unwrap();
+    assert_eq!(est_sing.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+    assert!(matches!(
+        est_sing.infer(&cr0),
+        Err(SoError::InsufficientObservations { .. } | SoError::NumericalInstability(_))
+    ));
+
+    let st_sing = OlsModel::fit_stage(&rows_sing, x_sing.as_ref(), &y, "qr_stage_sing").unwrap();
+    let x_e2 = Mat::from_fn(2, 2, |r, c| if r == 0 && c == 1 { 1.0 } else { 0.0 });
+    let up_sing = st_sing
+        .predict(&sample_sing.select(&[1, 2]).unwrap(), x_e2.as_ref())
+        .unwrap()
+        .pullback(&[1.0, 0.0])
+        .unwrap();
+    assert_eq!(up_sing.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+    assert!(matches!(
+        up_sing.infer(&cr0),
+        Err(SoError::InsufficientObservations { .. } | SoError::NumericalInstability(_))
+    ));
+
+    // 2. Condition-number amplification across l_0 = 0.9999 < 1 - 1e-6 for theta in {1e-10, 3e-13}:
+    //    both OlsModel::estimate and OlsStage must reject CR0 while keeping HC0 valid.
+    let clusters_pair: [i64; 10] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+    let sample_pair = Sample::new(&ids, Some(&clusters_pair)).unwrap();
+    let rows_pair = sample_pair.rows();
+    let mut q0 = [0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+    let q0_norm = q0.iter().map(|v| v * v).sum::<f64>().sqrt();
+    for v in &mut q0 {
+        *v /= q0_norm;
+    }
+    let mut u = [0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
+    let u_norm = u.iter().map(|v| v * v).sum::<f64>().sqrt();
+    for v in &mut u {
+        *v /= u_norm;
+    }
+    let l0 = 0.9999_f64;
+    let mut q1 = [0.0_f64; 10];
+    q1[0] = l0.sqrt();
+    let tail_scale = (1.0 - l0).sqrt();
+    for i in 0..10 {
+        q1[i] += tail_scale * u[i];
+    }
+
+    for theta in [1e-10_f64, 3e-13_f64] {
+        let x_amp = Mat::from_fn(10, 2, |i, j| {
+            if j == 0 {
+                q0[i]
+            } else {
+                theta.cos() * q0[i] + theta.sin() * q1[i]
+            }
+        });
+        let est_amp = OlsModel::estimate(&rows_pair, x_amp.as_ref(), &y, 1).unwrap();
+        assert_eq!(est_amp.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+        assert!(
+            matches!(
+                est_amp.infer(&cr0),
+                Err(SoError::InsufficientObservations { .. } | SoError::NumericalInstability(_))
+            ),
+            "expected CR0 rejection for theta={theta:e}"
+        );
+
+        let st_amp = OlsModel::fit_stage(&rows_pair, x_amp.as_ref(), &y, "qr_stage_amp").unwrap();
+        let up_amp = st_amp
+            .predict(&sample_pair.select(&[1, 2]).unwrap(), x_e2.as_ref())
+            .unwrap()
+            .pullback(&[1.0, 0.0])
+            .unwrap();
+        assert_eq!(up_amp.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+        assert!(
+            matches!(
+                up_amp.infer(&cr0),
+                Err(SoError::InsufficientObservations { .. } | SoError::NumericalInstability(_))
+            ),
+            "expected Stage-1 CR0 rejection for theta={theta:e}"
+        );
+    }
+
+    // 3. Positive control: well-conditioned QR fallback (m=10 < 4*p=12, 5 balanced clusters)
+    //    continues to certify CR0 cleanly.
+    let x_well_qr = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => (i as f64) - 4.5,
+        _ => ((i as f64) * 0.7).sin(),
+    });
+    let est_well = OlsModel::estimate(&rows_pair, x_well_qr.as_ref(), &y, 1).unwrap();
+    assert_eq!(est_well.infer(&cr0).unwrap().status, InferenceStatus::Ok);
+    let st_well = OlsModel::fit_stage(&rows_pair, x_well_qr.as_ref(), &y, "qr_stage_well").unwrap();
+    let x_e3 = Mat::from_fn(2, 3, |r, c| if r == 0 && c == 1 { 1.0 } else { 0.0 });
+    let up_well = st_well
+        .predict(&sample_pair.select(&[1, 2]).unwrap(), x_e3.as_ref())
+        .unwrap()
+        .pullback(&[1.0, 0.0])
+        .unwrap();
+    assert_eq!(up_well.infer(&cr0).unwrap().status, InferenceStatus::Ok);
+}
+
+#[test]
+fn fit_stage_formula_error_reports_correct_caller_name() {
+    use so_infer::Sample;
+
+    let sample = Sample::new(&[1, 2, 3, 4, 5, 6], None).unwrap();
+    let table = Table::from_columns(vec![
+        (
+            "y".to_owned(),
+            OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ),
+        (
+            "x1".to_owned(),
+            OwnedColumn::F64(vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+        ),
+        (
+            "x2".to_owned(),
+            OwnedColumn::F64(vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]),
+        ),
+    ])
+    .unwrap();
+    let err = OlsModel::fit_stage_formula(&sample.rows(), &table.as_view(), "y ~ x1:x2")
+        .expect_err("interaction term must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("OlsModel::fit_stage_formula"),
+        "expected fit_stage_formula caller in error: {msg}"
+    );
+    assert!(
+        !msg.contains("OlsModel::estimate_formula"),
+        "unexpected estimate_formula caller in error: {msg}"
     );
 }

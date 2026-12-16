@@ -516,9 +516,10 @@ impl ColPivQrSolver {
         let mut products = Vec::with_capacity(u_left.len());
         for (&a, &b) in u_left.iter().zip(u_right.iter()) {
             let prod = a * b;
-            if !prod.is_finite() {
+            if !prod.is_finite() || (a != 0.0 && b != 0.0 && prod == 0.0) {
                 return Err(SoError::NumericalInstability(
-                    "ColPivQrSolver::solve_xtx_inv_bilinear: product overflowed".to_owned(),
+                    "ColPivQrSolver::solve_xtx_inv_bilinear: nonzero product not representable in f64"
+                        .to_owned(),
                 ));
             }
             products.push(prod);
@@ -1687,6 +1688,26 @@ mod tests {
         assert!(matches!(
             qr_well.solve_xtx_inv_bilinear(&[1.0, 0.0, 0.0], &[1.0, f64::INFINITY, 0.0]),
             Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    #[test]
+    fn col_piv_qr_solve_xtx_inv_bilinear_rejects_nonzero_product_underflow() {
+        // Uniform finite scale 1e165 keeps the matrix well-conditioned and full-rank in QR,
+        // producing normal finite R^{-T} e_1 ~ 5e-166 whose square underflows to 0.0 in f64;
+        // solve_xtx_inv_bilinear must fail explicitly rather than silently returning 0.0.
+        let s = 1e165_f64;
+        let x =
+            mat_from_row_major(&[s, -1.5 * s, s, -0.5 * s, s, 0.5 * s, s, 1.5 * s], 4, 2).unwrap();
+        let qr = ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+        assert!(qr.is_full_rank());
+        assert!(matches!(
+            qr.solve_xtx_inv_bilinear(&[0.0, 1.0], &[0.0, 1.0]),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            qr.solve_xtx_inv_bilinear(&[1.0, 0.0], &[1.0, 0.0]),
+            Err(SoError::NumericalInstability(_))
         ));
     }
 }

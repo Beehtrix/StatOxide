@@ -790,12 +790,16 @@ fn merge_leaf_info(existing: &LeafInfo, incoming: &LeafInfo) -> LeafInfo {
         (None, Some(next)) => Some(next.clone()),
         (Some(prev), Some(next)) => Some(merge_cr0_restriction(Some(prev), next.clone())),
     };
-    let centering_residual =
-        if incoming.centering_residual.abs() > existing.centering_residual.abs() {
-            incoming.centering_residual
-        } else {
-            existing.centering_residual
-        };
+    let existing_abs = existing.centering_residual.abs();
+    let incoming_abs = incoming.centering_residual.abs();
+    let centering_residual = if incoming_abs > existing_abs
+        || (incoming_abs == existing_abs
+            && incoming.centering_residual > existing.centering_residual)
+    {
+        incoming.centering_residual
+    } else {
+        existing.centering_residual
+    };
     let relative_centering_residual = match (
         existing.relative_centering_residual,
         incoming.relative_centering_residual,
@@ -805,13 +809,20 @@ fn merge_leaf_info(existing: &LeafInfo, incoming: &LeafInfo) -> LeafInfo {
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
+    let active_clusters = match (existing.active_clusters, incoming.active_clusters) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let selected_count = existing.selected_count.min(incoming.selected_count);
     LeafInfo {
         label: existing.label.clone(),
-        selected_count: existing.selected_count,
+        selected_count,
         centering_residual,
         relative_centering_residual,
         all_zero_contributions: existing.all_zero_contributions && incoming.all_zero_contributions,
-        active_clusters: existing.active_clusters,
+        active_clusters,
         cr0_restriction,
     }
 }

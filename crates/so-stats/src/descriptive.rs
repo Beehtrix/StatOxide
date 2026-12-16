@@ -10,7 +10,9 @@ use so_core::{
     validate_non_empty, validate_positive, validate_probability,
 };
 use so_infer::{Estimate, GeneratedColumn, Rows};
-use so_linalg::{accurate_mean, mean_estimate_parts};
+use so_linalg::{
+    accurate_mean, accurate_mean_and_residuals, dd_add_with_err, mean_estimate_parts, two_sum,
+};
 use so_special::{NeumaierSum, norm_ppf};
 
 /// Hyndman & Fan (1996) sample quantile definitions (`R1`–`R9`).
@@ -376,11 +378,79 @@ pub fn mean_estimate(rows: &Rows, y: &[f64]) -> SoResult<Estimate> {
     )
 }
 
+/// Build a local sample-mean [`Estimate`] from primary values `hi`, optional signed low-order
+/// per-row limbs `lo_opt`, and non-negative per-row scalar precision bound `extra_err`.
+fn two_part_mean_local(
+    rows: &Rows,
+    hi: &[f64],
+    lo_opt: Option<&[f64]>,
+    extra_err: f64,
+    label: String,
+    context: &str,
+) -> SoResult<Estimate> {
+    let parts = mean_estimate_parts(hi)?;
+    if let Some(lo) = lo_opt
+        && lo.iter().any(|&v| v != 0.0)
+    {
+        let m = hi.len();
+        let mf = m as f64;
+        let lo_parts = accurate_mean_and_residuals(lo)?;
+        let ((mean_hi, mean_lo), comb_err) =
+            dd_add_with_err(parts.mean, parts.mean_lo, lo_parts.mean, lo_parts.mean_lo)?;
+        let total_err = parts.err_bound + lo_parts.err_bound + comb_err + extra_err;
+        if !total_err.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{context}: two-part mean error bound overflowed"
+            )));
+        }
+        let mut contribs = Vec::with_capacity(m);
+        for (i, (&c_hi, &r_lo)) in parts
+            .contributions
+            .iter()
+            .zip(lo_parts.residuals.iter())
+            .enumerate()
+        {
+            let c_lo = if r_lo == 0.0 { 0.0 } else { r_lo / mf };
+            if !c_lo.is_finite() || (c_hi == 0.0 && r_lo != 0.0 && c_lo == 0.0) {
+                return Err(SoError::NumericalInstability(format!(
+                    "{context}: two-part contribution not representable at local index {i}"
+                )));
+            }
+            let c = c_hi + c_lo;
+            if !c.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{context}: non-finite contribution at local index {i}"
+                )));
+            }
+            contribs.push(c);
+        }
+        return Estimate::from_contributions_two_part(
+            rows, mean_hi, mean_lo, total_err, &contribs, label,
+        );
+    }
+
+    let total_err = parts.err_bound + extra_err;
+    if !total_err.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: mean error bound overflowed"
+        )));
+    }
+    Estimate::from_contributions_two_part(
+        rows,
+        parts.mean,
+        parts.mean_lo,
+        total_err,
+        &parts.contributions,
+        label,
+    )
+}
+
 /// Compute the sample mean of a [`GeneratedColumn`] with full first-order propagation of
 /// upstream estimation uncertainty.
 ///
 /// Combines the direct sample-mean contributions $(p_i - \bar{p}) / |M|$ on `predicted.rows()`
-/// with the upstream pullback along uniform row-wise sensitivities $\alpha_i = +1/|M|$.
+/// (preserving any two-part low limbs and precision bounds carried by `predicted`) with the
+/// upstream pullback along uniform row-wise sensitivities $\alpha_i = +1/|M|$.
 ///
 /// # Errors
 ///
@@ -396,15 +466,14 @@ pub fn mean_generated(predicted: &GeneratedColumn) -> SoResult<Estimate> {
             actual: m,
         });
     }
-    let parts = mean_estimate_parts(predicted.values())?;
     let label = format!("mean:{}", predicted.label());
-    let local = Estimate::from_contributions_two_part(
+    let local = two_part_mean_local(
         predicted.rows(),
-        parts.mean,
-        parts.mean_lo,
-        parts.err_bound,
-        &parts.contributions,
+        predicted.values(),
+        predicted.values_lo(),
+        predicted.err_bound(),
         label,
+        "mean_generated",
     )?;
     let inv_m = 1.0 / (m as f64);
     let adjoint = vec![inv_m; m];
@@ -416,7 +485,8 @@ pub fn mean_generated(predicted: &GeneratedColumn) -> SoResult<Estimate> {
 /// `y` against a [`GeneratedColumn`] `predicted` aligned to the same local rows, propagating
 /// upstream estimation uncertainty via row-wise sensitivities $\alpha_i = -1/|E|$.
 ///
-/// Records declared support $F \cup E$ and retains both upstream and evaluation leaves in
+/// Preserves any two-part low limbs and precision bounds carried by `predicted`, records
+/// declared support $F \cup E$, and retains both upstream and evaluation leaves in
 /// [`so_infer::Explanation`], even when contributions cancel identically to zero.
 ///
 /// # Errors
@@ -445,27 +515,63 @@ pub fn residual_mean_estimate(predicted: &GeneratedColumn, y: &[f64]) -> SoResul
     validate_finite_slice("y", y)?;
 
     let preds = predicted.values();
-    let mut residuals = Vec::with_capacity(m);
-    for (i, (&yi, &pi)) in y.iter().zip(preds.iter()).enumerate() {
-        let ri = yi - pi;
-        if !ri.is_finite() {
-            return Err(SoError::NumericalInstability(format!(
-                "residual_mean_estimate: non-finite residual at local index {i}"
-            )));
-        }
-        residuals.push(ri);
-    }
-
-    let parts = mean_estimate_parts(&residuals)?;
     let label = format!("mean:residual({})", predicted.label());
-    let local = Estimate::from_contributions_two_part(
-        predicted.rows(),
-        parts.mean,
-        parts.mean_lo,
-        parts.err_bound,
-        &parts.contributions,
-        label,
-    )?;
+    let local = if let Some(preds_lo) = predicted.values_lo() {
+        let mut res_hi = Vec::with_capacity(m);
+        let mut res_lo = Vec::with_capacity(m);
+        let mut max_step_err = 0.0_f64;
+        for (i, (&yi, (&pi_hi, &pi_lo))) in
+            y.iter().zip(preds.iter().zip(preds_lo.iter())).enumerate()
+        {
+            let ((r_hi, r_lo), step_err) =
+                dd_add_with_err(yi, 0.0, -pi_hi, -pi_lo).map_err(|_| {
+                    SoError::NumericalInstability(format!(
+                        "residual_mean_estimate: non-finite residual at local index {i}"
+                    ))
+                })?;
+            res_hi.push(r_hi);
+            res_lo.push(r_lo);
+            max_step_err = max_step_err.max(step_err);
+        }
+        let extra_err = predicted.err_bound() + max_step_err;
+        if !extra_err.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "residual_mean_estimate: residual error bound overflowed".to_owned(),
+            ));
+        }
+        two_part_mean_local(
+            predicted.rows(),
+            &res_hi,
+            Some(&res_lo),
+            extra_err,
+            label,
+            "residual_mean_estimate",
+        )?
+    } else {
+        let mut res_hi = Vec::with_capacity(m);
+        let mut res_lo: Option<Vec<f64>> = None;
+        for (i, (&yi, &pi)) in y.iter().zip(preds.iter()).enumerate() {
+            let (r_hi, r_lo) = two_sum(yi, -pi);
+            if !r_hi.is_finite() || !r_lo.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "residual_mean_estimate: non-finite residual at local index {i}"
+                )));
+            }
+            res_hi.push(r_hi);
+            if r_lo != 0.0 {
+                let lo_vec = res_lo.get_or_insert_with(|| vec![0.0_f64; m]);
+                lo_vec[i] = r_lo;
+            }
+        }
+        two_part_mean_local(
+            predicted.rows(),
+            &res_hi,
+            res_lo.as_deref(),
+            predicted.err_bound(),
+            label,
+            "residual_mean_estimate",
+        )?
+    };
     let neg_inv_m = -1.0 / (m as f64);
     let adjoint = vec![neg_inv_m; m];
     let upstream = predicted.pullback(&adjoint)?;

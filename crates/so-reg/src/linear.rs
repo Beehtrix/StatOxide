@@ -1312,7 +1312,7 @@ impl OlsModel {
         }
 
         let parsed = Formula::parse(formula)?;
-        validate_raw_numeric_ols_formula(&parsed, table)?;
+        validate_raw_numeric_ols_formula("OlsModel::estimate_formula", &parsed, table)?;
 
         let dm = parsed.materialize(table, MissingPolicy::Raise)?;
         let y_col = dm.y.as_ref().ok_or_else(|| {
@@ -1350,61 +1350,61 @@ impl OlsModel {
 /// Validate that `parsed` stays strictly within the first-slice raw-numeric OLS subset
 /// (two-sided variable LHS, optional intercept, and single raw numeric column RHS terms).
 pub(crate) fn validate_raw_numeric_ols_formula(
+    caller: &str,
     parsed: &Formula,
     table: &TableView<'_>,
 ) -> SoResult<()> {
     match &parsed.lhs {
         None => {
-            return Err(SoError::FormulaError(
-                "OlsModel::estimate_formula requires a two-sided formula with a response variable"
-                    .to_owned(),
-            ));
+            return Err(SoError::FormulaError(format!(
+                "{caller} requires a two-sided formula with a response variable"
+            )));
         }
         Some(Factor::Var(lhs_name)) => {
             if matches!(table.column(lhs_name), Ok(ColumnView::Categorical { .. })) {
                 return Err(SoError::UnsupportedOperation(format!(
-                    "OlsModel::estimate_formula does not support categorical response `{lhs_name}`"
+                    "{caller} does not support categorical response `{lhs_name}`"
                 )));
             }
         }
         Some(other) => {
             return Err(SoError::UnsupportedOperation(format!(
-                "OlsModel::estimate_formula does not yet support transformed response `{}`",
+                "{caller} does not yet support transformed response `{}`",
                 other.canonical_name()
             )));
         }
     }
 
     if !parsed.fe_terms.is_empty() {
-        return Err(SoError::UnsupportedOperation(
-            "OlsModel::estimate_formula does not yet support absorbed fixed effects".to_owned(),
-        ));
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller} does not yet support absorbed fixed effects"
+        )));
     }
     if parsed.iv.is_some() {
-        return Err(SoError::UnsupportedOperation(
-            "OlsModel::estimate_formula does not yet support instrumental variables".to_owned(),
-        ));
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller} does not yet support instrumental variables"
+        )));
     }
     if !parsed.random_effects.is_empty() {
-        return Err(SoError::UnsupportedOperation(
-            "OlsModel::estimate_formula does not yet support random effects".to_owned(),
-        ));
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller} does not yet support random effects"
+        )));
     }
     if !parsed.offsets.is_empty() {
-        return Err(SoError::UnsupportedOperation(
-            "OlsModel::estimate_formula does not yet support offset terms".to_owned(),
-        ));
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller} does not yet support offset terms"
+        )));
     }
     if parsed.contains_dot() {
-        return Err(SoError::UnsupportedOperation(
-            "OlsModel::estimate_formula does not yet support `.` wildcard expansion".to_owned(),
-        ));
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller} does not yet support `.` wildcard expansion"
+        )));
     }
 
     for term in &parsed.terms {
         if term.factors.len() != 1 {
             return Err(SoError::UnsupportedOperation(format!(
-                "OlsModel::estimate_formula does not yet support interaction term `{}`",
+                "{caller} does not yet support interaction term `{}`",
                 term.name()
             )));
         }
@@ -1412,13 +1412,13 @@ pub(crate) fn validate_raw_numeric_ols_formula(
             Factor::Var(col_name) => {
                 if matches!(table.column(col_name), Ok(ColumnView::Categorical { .. })) {
                     return Err(SoError::UnsupportedOperation(format!(
-                        "OlsModel::estimate_formula does not yet support categorical predictor `{col_name}`"
+                        "{caller} does not yet support categorical predictor `{col_name}`"
                     )));
                 }
             }
             other => {
                 return Err(SoError::UnsupportedOperation(format!(
-                    "OlsModel::estimate_formula does not yet support formula transform `{}`",
+                    "{caller} does not yet support formula transform `{}`",
                     other.canonical_name()
                 )));
             }
@@ -1446,6 +1446,27 @@ pub(crate) struct Stage2AdjointContext {
     pub(crate) residuals: Vec<f64>,
     pub(crate) proj_target: Vec<f64>,
     pub(crate) h_entries: Vec<(usize, f64)>,
+    pub(crate) h_diag_entries: Vec<(usize, f64)>,
+}
+
+/// Raw single-fit OLS outputs returned prior to [`Estimate`] assembly so Stage-2 generated-column
+/// callers can fold predictor quantization error bounds into `value_err_bound`.
+pub(crate) struct OlsLocalParts {
+    pub(crate) beta_hi: f64,
+    pub(crate) beta_lo: f64,
+    pub(crate) beta_err: f64,
+    pub(crate) signed: Vec<f64>,
+    pub(crate) cr0: Cr0Estimability,
+    pub(crate) ctx: Option<Stage2AdjointContext>,
+}
+
+/// Pre-screened candidate-cluster state shared by single-stage OLS and multi-stage CR0 checks.
+pub(crate) struct Cr0PreScreen {
+    pub(crate) cluster_counts: Vec<usize>,
+    pub(crate) candidates: Vec<usize>,
+    pub(crate) col_max_abs: Vec<f64>,
+    pub(crate) col_rms_scale: Vec<f64>,
+    pub(crate) base_uncertainty: Option<String>,
 }
 
 /// Detect unweighted binary-treatment OLS (`p == 2`, one exact all-ones column and the
@@ -1481,9 +1502,9 @@ fn solve_binary_treatment_ols_estimate(
     y: &[f64],
     j1: usize,
     column_index: usize,
-    label: &str,
     gen_col_indices: &[usize],
-) -> SoResult<(Estimate, Option<Stage2AdjointContext>)> {
+    need_h_diag: bool,
+) -> SoResult<OlsLocalParts> {
     let m = y.len();
     let j0 = 1 - j1;
     let exact_shift = select_exact_response_shift(y);
@@ -1624,20 +1645,33 @@ fn solve_binary_treatment_ols_estimate(
                 (k, h)
             })
             .collect();
+        let h_diag_entries = if need_h_diag {
+            gen_col_indices
+                .iter()
+                .map(|&k| {
+                    let h_kk = if k == j0 {
+                        1.0 / n0_f
+                    } else {
+                        1.0 / n0_f + 1.0 / n1_f
+                    };
+                    (k, h_kk)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(Stage2AdjointContext {
             coefficients: coeffs,
             residuals: residuals_all,
             proj_target,
             h_entries,
+            h_diag_entries,
         })
     } else {
         None
     };
 
-    let mut est =
-        Estimate::from_contributions_two_part(rows, beta_hi, beta_lo, beta_err, &signed, label)?;
-
-    if let (Some(root_n_clusters), Some(cluster_codes)) =
+    let cr0 = if let (Some(root_n_clusters), Some(cluster_codes)) =
         (rows.root_n_clusters(), rows.cluster_codes())
     {
         let inv_n0 = 1.0 / n0_f;
@@ -1645,24 +1679,26 @@ fn solve_binary_treatment_ols_estimate(
         let hat_diag: Vec<f64> = (0..m)
             .map(|i| if x[(i, j1)] == 0.0 { inv_n0 } else { inv_n1 })
             .collect();
-        match check_ols_cr0_estimability(
+        check_ols_cr0_estimability(
             x,
             &hat_diag,
             root_n_clusters,
             cluster_codes,
             column_index,
-        )? {
-            Cr0Estimability::Estimable => {}
-            Cr0Estimability::StructuralDependence(reason) => {
-                est = est.with_cr0_restriction(reason, 1)?;
-            }
-            Cr0Estimability::NumericalUncertainty(reason) => {
-                est = est.with_cr0_numerical_uncertainty(reason)?;
-            }
-        }
-    }
+            false,
+        )?
+    } else {
+        Cr0Estimability::Estimable
+    };
 
-    Ok((est, ctx))
+    Ok(OlsLocalParts {
+        beta_hi,
+        beta_lo,
+        beta_err,
+        signed,
+        cr0,
+        ctx,
+    })
 }
 
 /// Core single-fit OLS producer shared by [`OlsModel::estimate`] and [`OlsModel::estimate_formula`].
@@ -1673,19 +1709,38 @@ fn solve_ols_estimate(
     column_index: usize,
     label: &str,
 ) -> SoResult<Estimate> {
-    Ok(solve_ols_estimate_with_gen_h(rows, x, y, column_index, label, &[])?.0)
+    let parts = solve_ols_local_parts(rows, x, y, column_index, &[], false)?;
+    let mut est = Estimate::from_contributions_two_part(
+        rows,
+        parts.beta_hi,
+        parts.beta_lo,
+        parts.beta_err,
+        &parts.signed,
+        label,
+    )?;
+    match parts.cr0 {
+        Cr0Estimability::Estimable => {}
+        Cr0Estimability::StructuralDependence(reason) => {
+            est = est.with_cr0_restriction(reason, 1)?;
+        }
+        Cr0Estimability::NumericalUncertainty(reason) => {
+            est = est.with_cr0_numerical_uncertainty(reason)?;
+        }
+    }
+    Ok(est)
 }
 
-/// Core single-fit OLS producer optionally returning [`Stage2AdjointContext`] for generated
-/// regressor column indices `gen_col_indices` without refitting or duplicating the factorization.
-pub(crate) fn solve_ols_estimate_with_gen_h(
+/// Core single-fit OLS producer returning raw local estimate parts plus optional
+/// [`Stage2AdjointContext`] for generated regressor column indices `gen_col_indices`
+/// without refitting or duplicating the factorization.
+pub(crate) fn solve_ols_local_parts(
     rows: &Rows,
     x: MatRef<'_, f64>,
     y: &[f64],
     column_index: usize,
-    label: &str,
     gen_col_indices: &[usize],
-) -> SoResult<(Estimate, Option<Stage2AdjointContext>)> {
+    need_h_diag: bool,
+) -> SoResult<OlsLocalParts> {
     #[cfg(test)]
     bump_solver_count(|c| c.scalar_solves += 1);
     let (m, p) = validate_xy("OlsModel::estimate", x, y)?;
@@ -1717,14 +1772,6 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
     // and two-part scalar precision.
     if p == 1 && intercept_col == Some(0) {
         let parts = mean_estimate_parts(y)?;
-        let est = Estimate::from_contributions_two_part(
-            rows,
-            parts.mean,
-            parts.mean_lo,
-            parts.err_bound,
-            &parts.contributions,
-            label,
-        )?;
         let ctx = if need_ctx {
             let residuals: Vec<f64> = parts
                 .contributions
@@ -1732,16 +1779,29 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
                 .map(|&c| c * (m as f64))
                 .collect();
             let inv_m = 1.0 / (m as f64);
+            let h_diag_entries = if need_h_diag {
+                gen_col_indices.iter().map(|&k| (k, inv_m)).collect()
+            } else {
+                Vec::new()
+            };
             Some(Stage2AdjointContext {
                 coefficients: vec![parts.mean],
                 residuals,
                 proj_target: vec![inv_m; m],
                 h_entries: gen_col_indices.iter().map(|&k| (k, inv_m)).collect(),
+                h_diag_entries,
             })
         } else {
             None
         };
-        return Ok((est, ctx));
+        return Ok(OlsLocalParts {
+            beta_hi: parts.mean,
+            beta_lo: parts.mean_lo,
+            beta_err: parts.err_bound,
+            signed: parts.contributions,
+            cr0: Cr0Estimability::Estimable,
+            ctx,
+        });
     }
 
     // Exact binary-treatment design (`[1, t]` or `[t, 1]` with `t in {0, 1}`): use analytical
@@ -1754,8 +1814,8 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
             y,
             j1,
             column_index,
-            label,
             gen_col_indices,
+            need_h_diag,
         );
     }
 
@@ -1773,19 +1833,32 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
             .iter()
             .map(|&k| (k, xtx_inv[(k, column_index)]))
             .collect();
+        let h_diag_entries: Vec<(usize, f64)> = if need_h_diag {
+            gen_col_indices
+                .iter()
+                .map(|&k| (k, xtx_inv[(k, k)]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if coeffs.iter().all(|v| v.is_finite())
             && proj.iter().all(|v| v.is_finite())
             && h_entries.iter().all(|(_, h)| h.is_finite())
+            && h_diag_entries.iter().all(|(_, h)| h.is_finite())
             && hat_opt
                 .as_ref()
                 .is_none_or(|hat| hat.iter().all(|v| v.is_finite()))
         {
-            chol_result = Some((coeffs, proj, hat_opt, h_entries));
+            chol_result = Some((coeffs, proj, hat_opt, h_entries, h_diag_entries));
         }
     }
 
-    let (coefficients, proj, hat_diag, h_entries) = if let Some(res) = chol_result {
-        res
+    let (coefficients, proj, hat_diag, h_entries, h_diag_entries, used_qr_fallback) = if let Some(
+        (coeffs, proj, hat_opt, h_entries, h_diag_entries),
+    ) =
+        chol_result
+    {
+        (coeffs, proj, hat_opt, h_entries, h_diag_entries, false)
     } else {
         #[cfg(test)]
         bump_solver_count(|c| c.qr_fallbacks += 1);
@@ -1801,14 +1874,34 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
         e_j[column_index] = 1.0;
         let proj = qr.solve_x_xtx_inv_contrast(&e_j)?;
         let mut h_entries = Vec::with_capacity(gen_col_indices.len());
+        let mut h_diag_entries = if need_h_diag {
+            Vec::with_capacity(gen_col_indices.len())
+        } else {
+            Vec::new()
+        };
         for &k in gen_col_indices {
             let mut e_k = vec![0.0_f64; p];
             e_k[k] = 1.0;
             let h_k = qr.solve_xtx_inv_bilinear(&e_k, &e_j)?;
             h_entries.push((k, h_k));
+            if need_h_diag {
+                let h_kk = if k == column_index {
+                    h_k
+                } else {
+                    qr.solve_xtx_inv_bilinear(&e_k, &e_k)?
+                };
+                h_diag_entries.push((k, h_kk));
+            }
         }
         let hat_diag = has_clusters.then(|| qr.hat_diag());
-        (coefficients, proj, hat_diag, h_entries)
+        (
+            coefficients,
+            proj,
+            hat_diag,
+            h_entries,
+            h_diag_entries,
+            true,
+        )
     };
 
     // Compute residuals strictly in shifted coordinates when an exact intercept shift was applied.
@@ -1842,11 +1935,11 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
         }
     }
 
-    let (beta_j, beta_lo) = match &exact_shift {
+    let (beta_hi, beta_lo) = match &exact_shift {
         Some((j0, shift, _)) if *j0 == column_index => two_sum(*shift, coefficients[column_index]),
         _ => (coefficients[column_index], 0.0),
     };
-    if !beta_j.is_finite() || !beta_lo.is_finite() {
+    if !beta_hi.is_finite() || !beta_lo.is_finite() {
         return Err(SoError::NumericalInstability(
             "OlsModel::estimate: target coefficient is non-finite".to_owned(),
         ));
@@ -1862,31 +1955,37 @@ pub(crate) fn solve_ols_estimate_with_gen_h(
             residuals,
             proj_target: proj,
             h_entries,
+            h_diag_entries,
         })
     } else {
         None
     };
 
-    let mut est =
-        Estimate::from_contributions_two_part(rows, beta_j, beta_lo, 0.0, &signed, label)?;
-
-    if let (Some(hat), Some(root_n_clusters), Some(cluster_codes)) = (
+    let cr0 = if let (Some(hat), Some(root_n_clusters), Some(cluster_codes)) = (
         hat_diag.as_deref(),
         rows.root_n_clusters(),
         rows.cluster_codes(),
     ) {
-        match check_ols_cr0_estimability(x, hat, root_n_clusters, cluster_codes, column_index)? {
-            Cr0Estimability::Estimable => {}
-            Cr0Estimability::StructuralDependence(reason) => {
-                est = est.with_cr0_restriction(reason, 1)?;
-            }
-            Cr0Estimability::NumericalUncertainty(reason) => {
-                est = est.with_cr0_numerical_uncertainty(reason)?;
-            }
-        }
-    }
+        check_ols_cr0_estimability(
+            x,
+            hat,
+            root_n_clusters,
+            cluster_codes,
+            column_index,
+            used_qr_fallback,
+        )?
+    } else {
+        Cr0Estimability::Estimable
+    };
 
-    Ok((est, ctx))
+    Ok(OlsLocalParts {
+        beta_hi,
+        beta_lo,
+        beta_err: 0.0,
+        signed,
+        cr0,
+        ctx,
+    })
 }
 
 /// Compute $\|P_{\operatorname{null}} u\|_2$ from thin SVD right singular vectors $V$
@@ -2048,12 +2147,202 @@ fn confirm_estimable_unit_scaled_complement(
     Ok(u_dist_lo <= dist_in_row_max && u_dist_hi <= dist_in_row_max)
 }
 
+/// Pre-screen candidate clusters for leave-one-cluster-out CR0 estimability.
+///
+/// On well-conditioned branches (`InterceptOnly`, `BinaryTreatment`, `EquilibratedChol`,
+/// where $\kappa_2(\tilde{X}) < 10^3$), uses the certified fixed threshold
+/// $\ell_g \ge 1 - 10^{-6}$ with zero column-scaling or SVD overhead when no high-leverage
+/// cluster exists. On the `ColPivQrSolver` fallback branch, computes $\sigma_{\min}(\tilde{X})$
+/// of the column-RMS-equilibrated full design and tightens the threshold dynamically to
+/// $\tau(\tilde{X}) = \max(0,\, 1 - \max(10^{-6},\, 4 m p (\text{tol\_hi}/\sigma_{\min}(\tilde{X}))^2))$,
+/// guaranteeing both $|\hat{\ell}_g - \ell_g| \ll 1 - \tau$ and $\sigma_{\min}(\tilde{X}_{-g}) > \text{tol\_hi}$
+/// for every skipped cluster (or recording a fallback `base_uncertainty` when $\tilde{X}$ lies
+/// inside the rank-ambiguity band).
+pub(crate) fn prescreen_cr0_clusters(
+    context: &str,
+    x: MatRef<'_, f64>,
+    hat_diag: &[f64],
+    root_n_clusters: usize,
+    codes: &[usize],
+    used_qr_fallback: bool,
+) -> SoResult<Option<Cr0PreScreen>> {
+    const LEVERAGE_MARGIN: f64 = 1.0 - 1e-6;
+    const DYNAMIC_FLOOR: f64 = 0.1;
+
+    let m = x.nrows();
+    let p = x.ncols();
+    if codes.len() != m || hat_diag.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} cluster leverage alignment"),
+            expected: m,
+            actual: codes.len().min(hat_diag.len()),
+        });
+    }
+
+    let mut cluster_counts = vec![0usize; root_n_clusters];
+    let mut cluster_leverage = vec![0.0_f64; root_n_clusters];
+    for (&g, &h_i) in codes.iter().zip(hat_diag.iter()) {
+        if !h_i.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{context}: non-finite leverage diagonal"
+            )));
+        }
+        let Some(count_slot) = cluster_counts.get_mut(g) else {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: cluster code {g} out of bounds for {root_n_clusters} root cluster(s)"
+            )));
+        };
+        *count_slot += 1;
+        cluster_leverage[g] += h_i;
+    }
+
+    let active_clusters = cluster_counts.iter().filter(|&&c| c > 0).count();
+    if active_clusters < 2 {
+        // Fewer than 2 active clusters is already rejected by `so-infer` on CR0 requests.
+        return Ok(None);
+    }
+
+    let compute_col_scales = || -> SoResult<(Vec<f64>, Vec<f64>)> {
+        let sqrt_m = (m as f64).sqrt();
+        let mut col_max_abs = vec![0.0_f64; p];
+        let mut col_rms_scale = vec![0.0_f64; p];
+        let mut col_buf = vec![0.0_f64; m];
+        for j in 0..p {
+            let mut max_abs = 0.0_f64;
+            for i in 0..m {
+                max_abs = max_abs.max(x[(i, j)].abs());
+            }
+            if !max_abs.is_finite() || max_abs == 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "{context}: design column {j} is identically zero"
+                )));
+            }
+            for (i, slot) in col_buf.iter_mut().enumerate() {
+                *slot = x[(i, j)] / max_abs;
+            }
+            let scaled_norm = l2_norm(&col_buf);
+            if !scaled_norm.is_finite() || scaled_norm == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "{context}: non-finite column norm at column {j}"
+                )));
+            }
+            col_max_abs[j] = max_abs;
+            col_rms_scale[j] = sqrt_m / scaled_norm;
+        }
+        Ok((col_max_abs, col_rms_scale))
+    };
+
+    if !used_qr_fallback {
+        let candidates: Vec<usize> = (0..root_n_clusters)
+            .filter(|&g| cluster_counts[g] > 0 && cluster_leverage[g] >= LEVERAGE_MARGIN)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let (col_max_abs, col_rms_scale) = compute_col_scales()?;
+        return Ok(Some(Cr0PreScreen {
+            cluster_counts,
+            candidates,
+            col_max_abs,
+            col_rms_scale,
+            base_uncertainty: None,
+        }));
+    }
+
+    // ColPivQrSolver fallback branch: guard against Householder QR subspace rotation and
+    // condition-number amplification depressing `hat_diag` below `1 - 1e-6`.
+    let (col_max_abs, col_rms_scale) = compute_col_scales()?;
+    let inv_sqrt_m = 1.0 / (m as f64).sqrt();
+    let mut x_tilde = Mat::<f64>::zeros(m, p);
+    for j in 0..p {
+        let inv_norm = col_rms_scale[j] * inv_sqrt_m;
+        for i in 0..m {
+            x_tilde[(i, j)] = (x[(i, j)] / col_max_abs[j]) * inv_norm;
+        }
+    }
+
+    let select_all_or_top = |counts: &[usize], lev: &[f64]| -> Vec<usize> {
+        if active_clusters <= 10 * p {
+            (0..root_n_clusters).filter(|&g| counts[g] > 0).collect()
+        } else {
+            (0..root_n_clusters)
+                .filter(|&g| counts[g] > 0 && lev[g] >= DYNAMIC_FLOOR)
+                .collect()
+        }
+    };
+
+    let (candidates, base_uncertainty) = match SvdSolver::factor_thin(x_tilde.as_ref()) {
+        Err(err) => (
+            select_all_or_top(&cluster_counts, &cluster_leverage),
+            Some(format!(
+                "{context}: full-sample equilibrated SVD failed during CR0 pre-screen: {err}"
+            )),
+        ),
+        Ok(svd) => {
+            let s = svd.singular_values();
+            let s_max = s.first().copied().unwrap_or(0.0);
+            let s_min = if s.len() == p { s[p - 1] } else { 0.0 };
+            let base_rel = (m.max(p) as f64) * f64::EPSILON;
+            let s_ref = s_max.max(1.0);
+            let tol_hi = (1e3 * base_rel) * s_ref;
+
+            if !s_min.is_finite() || !s_max.is_finite() || s_min <= tol_hi {
+                (
+                    select_all_or_top(&cluster_counts, &cluster_leverage),
+                    Some(format!(
+                        "{context}: ill-conditioned design sits inside the CR0 rank-ambiguity band (sigma_min={s_min:.3e} <= tol_hi={tol_hi:.3e})"
+                    )),
+                )
+            } else {
+                let ratio = tol_hi / s_min;
+                let slack = (1e-6_f64).max(4.0 * (m as f64) * (p as f64) * ratio * ratio);
+                let tau = (1.0 - slack).max(0.0);
+                if tau >= DYNAMIC_FLOOR {
+                    let cands: Vec<usize> = (0..root_n_clusters)
+                        .filter(|&g| cluster_counts[g] > 0 && cluster_leverage[g] >= tau)
+                        .collect();
+                    if cands.is_empty() {
+                        return Ok(None);
+                    }
+                    (cands, None)
+                } else if active_clusters <= 10 * p {
+                    let cands: Vec<usize> = (0..root_n_clusters)
+                        .filter(|&g| cluster_counts[g] > 0)
+                        .collect();
+                    (cands, None)
+                } else {
+                    let cands: Vec<usize> = (0..root_n_clusters)
+                        .filter(|&g| cluster_counts[g] > 0 && cluster_leverage[g] >= DYNAMIC_FLOOR)
+                        .collect();
+                    (
+                        cands,
+                        Some(format!(
+                            "{context}: ill-conditioned design (sigma_min={s_min:.3e}, dynamic CR0 margin {tau:.3e}) cannot certify all {active_clusters} clusters"
+                        )),
+                    )
+                }
+            }
+        }
+    };
+
+    if candidates.is_empty() && base_uncertainty.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(Cr0PreScreen {
+        cluster_counts,
+        candidates,
+        col_max_abs,
+        col_rms_scale,
+        base_uncertainty,
+    }))
+}
+
 /// Target-specific leave-one-cluster-out estimability check for CR0 inference.
 ///
-/// For any cluster $g$ with total leverage $\ell_g = \sum_{i \in g} h_{ii} < 1$,
+/// For any cluster $g$ below the certified leverage threshold $\tau$,
 /// $I - Q_g^\top Q_g \succ 0$ so $X_{-g}$ retains full column rank $p$ and every contrast
-/// is estimable. Only candidate clusters with $\ell_g \ge 1 - 10^{-6}$ (at most
-/// $\lfloor p / (1 - 10^{-6}) \rfloor$ clusters since $\sum_g \ell_g = p$) are inspected.
+/// is estimable. Candidate clusters above $\tau$ are inspected with thin SVD.
 ///
 /// Evidence across candidate clusters is merged in an order-independent priority lattice:
 /// definite structural dependence takes priority over numerical uncertainty, which in turn
@@ -2065,86 +2354,31 @@ pub(crate) fn check_ols_cr0_estimability(
     root_n_clusters: usize,
     cluster_codes: impl ExactSizeIterator<Item = usize>,
     column_index: usize,
+    used_qr_fallback: bool,
 ) -> SoResult<Cr0Estimability> {
-    const LEVERAGE_MARGIN: f64 = 1.0 - 1e-6;
     const DIST_IN_ROW_MAX: f64 = 1e-10;
     const DIST_OUT_ROW_MIN: f64 = 1e-6;
 
     let m = x.nrows();
     let p = x.ncols();
     let codes: Vec<usize> = cluster_codes.collect();
-    if codes.len() != m || hat_diag.len() != m {
-        return Err(SoError::DimensionMismatch {
-            context: "OlsModel::estimate cluster leverage alignment".to_owned(),
-            expected: m,
-            actual: codes.len().min(hat_diag.len()),
-        });
-    }
-
-    let mut cluster_counts = vec![0usize; root_n_clusters];
-    let mut cluster_leverage = vec![0.0_f64; root_n_clusters];
-    for (&g, &h_i) in codes.iter().zip(hat_diag.iter()) {
-        if !h_i.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "OlsModel::estimate: non-finite leverage diagonal".to_owned(),
-            ));
-        }
-        let Some(count_slot) = cluster_counts.get_mut(g) else {
-            return Err(SoError::InvalidInput(format!(
-                "OlsModel::estimate: cluster code {g} out of bounds for {root_n_clusters} root cluster(s)"
-            )));
-        };
-        *count_slot += 1;
-        cluster_leverage[g] += h_i;
-    }
-
-    let active_clusters = cluster_counts.iter().filter(|&&c| c > 0).count();
-    if active_clusters < 2 {
-        // Fewer than 2 active clusters is already rejected by `so-infer` on CR0 requests.
+    let Some(prescreen) = prescreen_cr0_clusters(
+        "OlsModel::estimate",
+        x,
+        hat_diag,
+        root_n_clusters,
+        &codes,
+        used_qr_fallback,
+    )?
+    else {
         return Ok(Cr0Estimability::Estimable);
-    }
-
-    let candidates: Vec<usize> = (0..root_n_clusters)
-        .filter(|&g| cluster_counts[g] > 0 && cluster_leverage[g] >= LEVERAGE_MARGIN)
-        .collect();
-    if candidates.is_empty() {
-        return Ok(Cr0Estimability::Estimable);
-    }
-
-    // Precompute scale-invariant full-sample RMS column factors so extreme column magnitudes
-    // never overflow/underflow and vanished columns in X_{-g} are never rescaled back to O(1).
-    let sqrt_m = (m as f64).sqrt();
-    let mut col_max_abs = vec![0.0_f64; p];
-    let mut col_rms_scale = vec![0.0_f64; p];
-    let mut col_buf = vec![0.0_f64; m];
-    for j in 0..p {
-        let mut max_abs = 0.0_f64;
-        for i in 0..m {
-            max_abs = max_abs.max(x[(i, j)].abs());
-        }
-        if !max_abs.is_finite() || max_abs == 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "OlsModel::estimate: design column {j} is identically zero"
-            )));
-        }
-        for (i, slot) in col_buf.iter_mut().enumerate() {
-            *slot = x[(i, j)] / max_abs;
-        }
-        let scaled_norm = l2_norm(&col_buf);
-        if !scaled_norm.is_finite() || scaled_norm == 0.0 {
-            return Err(SoError::NumericalInstability(format!(
-                "OlsModel::estimate: non-finite column norm at column {j}"
-            )));
-        }
-        col_max_abs[j] = max_abs;
-        col_rms_scale[j] = sqrt_m / scaled_norm;
-    }
+    };
 
     let base_rel = (m.max(p) as f64) * f64::EPSILON;
-    let mut first_uncertainty: Option<String> = None;
+    let mut first_uncertainty = prescreen.base_uncertainty;
 
-    for g in candidates {
-        let remaining = m.saturating_sub(cluster_counts[g]);
+    for g in prescreen.candidates {
+        let remaining = m.saturating_sub(prescreen.cluster_counts[g]);
         if remaining == 0 {
             return Ok(Cr0Estimability::StructuralDependence(
                 "OLS target coefficient depends on a single cluster (no observations remain without that cluster)"
@@ -2171,8 +2405,9 @@ pub(crate) fn check_ols_cr0_estimability(
                 continue;
             }
             for j in 0..p {
-                x_minus_g[(dst, j)] =
-                    (x[(i, j)] / col_max_abs[j]) * col_rms_scale[j] * inv_sqrt_rem;
+                x_minus_g[(dst, j)] = (x[(i, j)] / prescreen.col_max_abs[j])
+                    * prescreen.col_rms_scale[j]
+                    * inv_sqrt_rem;
             }
             dst += 1;
         }

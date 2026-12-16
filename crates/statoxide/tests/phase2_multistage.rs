@@ -640,18 +640,26 @@ mod phase2b {
         let ref_est =
             Estimate::from_contributions(all_rows, est.value(), expected, "ref_vec").unwrap();
         let diff = est.try_sub(&ref_est).unwrap();
-        let l2_err = diff
-            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
-            .unwrap()
-            .std_error
-            .unwrap();
+        // When `est` matches the exact oracle to ~1e-16 while carrying a truthful sub-ULP
+        // Stage-2 scalar rounding bound (~5e-17), `diff.infer(HC0)` may legitimately trip
+        // `so-infer`'s `1e-3 * SE` gate because `SE(diff) ~ 3e-16`. Verify direct L2 error when
+        // above that guard and always verify exact component-wise + L2 parity via polarization.
+        let diff_res = diff.infer(&InferenceRequest::new(InferenceVcov::Hc0));
         assert!(
-            l2_err <= tol * (n as f64).sqrt(),
-            "{label}: L2 error {l2_err:.3e}"
+            matches!(diff_res, Ok(_) | Err(SoError::NumericalInstability(_))),
+            "{label}: unexpected diff.infer result: {diff_res:?}"
         );
+        if let Ok(out) = diff_res {
+            let l2_direct = out.std_error.unwrap();
+            assert!(
+                l2_direct <= tol * (n as f64).sqrt(),
+                "{label}: direct L2 error {l2_direct:.3e}"
+            );
+        }
 
         let mut actual_c = Vec::with_capacity(n);
         let mut basis = vec![0.0_f64; n];
+        let mut delta_sq_sum = 0.0_f64;
         for i in 0..n {
             basis[i] = 1.0;
             let e_i = Estimate::from_contributions(all_rows, 0.0, &basis, "e_i").unwrap();
@@ -678,8 +686,14 @@ mod phase2b {
                 "{label}[{i}]: |actual - expected| = {:.3e} > {tol:.1e}",
                 delta_i.abs()
             );
+            delta_sq_sum += delta_i * delta_i;
             actual_c.push(expected[i] + delta_i);
         }
+        let l2_err = delta_sq_sum.sqrt();
+        assert!(
+            l2_err <= tol * (n as f64).sqrt(),
+            "{label}: polarized L2 error {l2_err:.3e}"
+        );
         actual_c
     }
 
@@ -1463,6 +1477,480 @@ mod phase2b {
                 .unwrap()
                 .status,
             InferenceStatus::Ok
+        );
+    }
+
+    #[test]
+    fn phase2_two_part_large_offset_stage1_preserves_exact_residuals_and_guards_stage2() {
+        use statoxide::stats::{mean_estimate, residual_mean_estimate};
+
+        let b53 = 2.0_f64.powi(53); // ulp(2^53) == 2.0
+        let y4 = [b53, b53 + 2.0, b53, b53 + 2.0];
+        // 4 clusters `[0, 1, 2, 3]` give 2 clusters in each arm of `t = [0, 0, 1, 1]` and
+        // 2 clusters in subset `[1, 3]`, so both HC0 and CR0 are estimable.
+        let s4 = Sample::new(&[1, 2, 3, 4], Some(&[0, 1, 2, 3])).unwrap();
+        let rows4 = s4.rows();
+        let sub_rows = s4.select(&[1, 3]).unwrap();
+        let y_sub = [b53, b53];
+        let hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+        let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+
+        // Check BOTH InterceptOnly (`[1]`) and BinaryTreatment (`[1, t]` with exact response shift).
+        let x_int = Mat::from_fn(4, 1, |_, _| 1.0);
+        let x_bin = Mat::from_fn(4, 2, |i, j| if j == 0 || i >= 2 { 1.0 } else { 0.0 });
+        let x_int_sub = Mat::from_fn(2, 1, |_, _| 1.0);
+        let x_bin_sub = Mat::from_fn(2, 2, |i, j| if j == 0 || i == 1 { 1.0 } else { 0.0 });
+
+        for (name, x_full, x_sub) in [
+            ("intercept_only", &x_int, &x_int_sub),
+            ("binary_treatment", &x_bin, &x_bin_sub),
+        ] {
+            let stage = OlsModel::fit_stage(&rows4, x_full.as_ref(), &y4, name).unwrap();
+            let pred_full = stage.predict(&rows4, x_full.as_ref()).unwrap();
+            assert_eq!(
+                pred_full.values_lo(),
+                Some(&[1.0, 1.0, 1.0, 1.0][..]),
+                "{name}: expected +1.0 low limb"
+            );
+
+            // 1. Full-sample residual mean is exact 0.0 with Degenerate SE = 0.0.
+            let res_full = residual_mean_estimate(&pred_full, &y4).unwrap();
+            for req in [hc0, cr0] {
+                let out = res_full.infer(&req).unwrap();
+                assert_eq!(out.estimate, 0.0, "{name} full residual estimate");
+                assert_eq!(out.std_error, Some(0.0), "{name} full residual SE");
+                assert_eq!(
+                    out.status,
+                    InferenceStatus::Degenerate,
+                    "{name} full status"
+                );
+            }
+
+            // 2. Subset [1, 3] (y = [2^53, 2^53]) has exact residual mean = -1.0, HC0 SE = 0.5, z = -2.0.
+            let pred_sub = stage.predict(&sub_rows, x_sub.as_ref()).unwrap();
+            let res_sub = residual_mean_estimate(&pred_sub, &y_sub).unwrap();
+            let out_sub = res_sub.infer(&hc0).unwrap();
+            assert_eq!(out_sub.status, InferenceStatus::Ok, "{name} sub status");
+            assert_rel_or_abs(out_sub.estimate, -1.0, 1e-14, 1e-14, "sub residual mean");
+            assert_rel_or_abs(out_sub.std_error.unwrap(), 0.5, 1e-14, 1e-14, "sub HC0 SE");
+            assert_rel_or_abs(out_sub.statistic.unwrap(), -2.0, 1e-14, 1e-14, "sub z");
+            assert_rel_or_abs(
+                out_sub.p_value.unwrap(),
+                0.045_500_263_896_358_39,
+                1e-12,
+                1e-12,
+                "sub p-value",
+            );
+
+            // 3. `mean_generated` preserves two-part center `(2^53, +1.0)` matching `mean_estimate`.
+            let mg = mean_generated(&pred_full).unwrap();
+            let m_direct = mean_estimate(&rows4, &y4).unwrap();
+            let mg_out = mg.infer(&hc0.with_null(b53)).unwrap();
+            let direct_out = m_direct.infer(&hc0.with_null(b53)).unwrap();
+            assert_eq!(mg_out.status, InferenceStatus::Ok);
+            assert_rel_or_abs(
+                mg_out.statistic.unwrap(),
+                direct_out.statistic.unwrap(),
+                1e-13,
+                1e-13,
+                "two-part mean_generated z",
+            );
+            assert!(
+                mg_out
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("two-part center")),
+                "{name}: expected two-part center diagnostic"
+            );
+        }
+
+        // 4. General Cholesky/QR path with `select_exact_response_shift` preserves two-part residuals.
+        let s6 = Sample::new(&[1, 2, 3, 4, 5, 6], Some(&[0, 0, 1, 1, 2, 2])).unwrap();
+        let rows6 = s6.rows();
+        let x6 = Mat::from_fn(6, 3, |i, j| match j {
+            0 => 1.0,
+            1 => [-1.0, -1.0, 0.0, 0.0, 1.0, 1.0][i],
+            _ => [1.0, 1.0, -2.0, -2.0, 1.0, 1.0][i],
+        });
+        let y6 = [b53, b53 + 2.0, b53, b53 + 2.0, b53, b53 + 2.0];
+        let st6 = OlsModel::fit_stage(&rows6, x6.as_ref(), &y6, "shifted_p3").unwrap();
+        let p6 = st6.predict(&rows6, x6.as_ref()).unwrap();
+        let r6 = residual_mean_estimate(&p6, &y6).unwrap();
+        let r6_out = r6.infer(&hc0).unwrap();
+        assert!(r6_out.estimate.abs() <= 1e-12);
+
+        // 5. Stage-2 generated-regressor OLS rejects large-offset quantized generated predictors
+        //    loudly when whitened perturbation exceeds 1e-10, while passing benign sub-ULP `values_lo`
+        //    and propagating scalar error bounds into `infer`.
+        struct ZeroPullback {
+            rows: Rows,
+            stage: StageIdentity,
+        }
+        impl UpstreamPullback for ZeroPullback {
+            fn pullback(&self, _adjoint: &[f64]) -> SoResult<Estimate> {
+                Estimate::from_upstream_pullback(
+                    &self.rows,
+                    &self.stage,
+                    &vec![0.0; self.rows.len()],
+                    "zero_pb",
+                )
+            }
+        }
+        let pb4: Arc<dyn UpstreamPullback> = Arc::new(ZeroPullback {
+            rows: rows4.clone(),
+            stage: StageIdentity::new(),
+        });
+        // Quantized large-offset predictor at 2^44 (ulp = 2^-8 ~ 3.91e-3): `W = [1, p_hi]` is
+        // full-rank in QR, while `p_lo = [0, -1.5e-3, 0, -1.5e-3]` stays in the low limb and
+        // produces whitened perturbation eta_1 ~ 1.06e-3 > 1e-3 -> rejected directly!
+        let b44 = 2.0_f64.powi(44);
+        let p_quant = GeneratedColumn::new_two_part(
+            rows4.clone(),
+            vec![b44, b44 + 2.0, b44, b44 + 2.0],
+            Some(vec![0.0, -1.5e-3, 0.0, -1.5e-3]),
+            0.0,
+            "quantized_p",
+            Arc::clone(&pb4),
+        )
+        .unwrap();
+        assert!(p_quant.values_lo().is_some());
+        let ones4 = [1.0; 4];
+        let y_stage2 = [1.0, 3.0, 1.5, 3.5];
+        assert!(matches!(
+            OlsModel::estimate_columns(
+                &rows4,
+                &[
+                    DesignColumn::Fixed(&ones4),
+                    DesignColumn::Generated(&p_quant)
+                ],
+                &y_stage2,
+                1,
+                "stage2_quantized_p",
+            ),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Cumulative multi-generated-column whitened perturbation `eta_total = eta_1 + eta_2 > 1e-3`
+        // (even when each individual column has `eta_k ~ 6e-4 < 1e-3`) is rejected directly.
+        let p_half1 = GeneratedColumn::new_two_part(
+            rows4.clone(),
+            vec![b44, b44 + 2.0, b44, b44 + 2.0],
+            Some(vec![0.0, -8.5e-4, 0.0, -8.5e-4]),
+            0.0,
+            "half1",
+            Arc::clone(&pb4),
+        )
+        .unwrap();
+        let p_half2 = GeneratedColumn::new_two_part(
+            rows4.clone(),
+            vec![b44, b44, b44 + 2.0, b44 + 2.0],
+            Some(vec![0.0, 0.0, -8.5e-4, -8.5e-4]),
+            0.0,
+            "half2",
+            Arc::clone(&pb4),
+        )
+        .unwrap();
+        assert!(matches!(
+            OlsModel::estimate_columns(
+                &rows4,
+                &[
+                    DesignColumn::Fixed(&ones4),
+                    DesignColumn::Generated(&p_half1),
+                    DesignColumn::Generated(&p_half2),
+                ],
+                &y_stage2,
+                1,
+                "stage2_cumulative_eta",
+            ),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Moderate offset `2^40` (`eta_1 ~ 7.07e-5 <= 1e-3`): passes whitened design check and
+        // propagates its nonlinear-inflated scalar bound into `so-infer`'s `1e-3 * SE` gate.
+        let b40 = 2.0_f64.powi(40);
+        let p_b40 = GeneratedColumn::new_two_part(
+            rows4.clone(),
+            vec![b40, b40 + 2.0, b40, b40 + 2.0],
+            Some(vec![0.0, -1e-4, 0.0, -1e-4]),
+            0.0,
+            "b40_p",
+            Arc::clone(&pb4),
+        )
+        .unwrap();
+        let est_b40_tight = OlsModel::estimate_columns(
+            &rows4,
+            &[DesignColumn::Fixed(&ones4), DesignColumn::Generated(&p_b40)],
+            &[1.0, 3.0 + 1e-6, 1.0, 3.0 - 1e-6],
+            1,
+            "stage2_b40_tight",
+        )
+        .unwrap();
+        assert!(matches!(
+            est_b40_tight.infer(&hc0),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Benign sub-ULP `values_lo ~ 1e-17` on normal-scale predictor succeeds cleanly,
+        // whereas excessive scalar `err_bound` relative to tiny SE is rejected by `infer`.
+        let p_benign = GeneratedColumn::new_two_part(
+            rows4.clone(),
+            vec![0.0, 1.0, 2.0, 3.0],
+            Some(vec![1e-17, -1e-17, 1e-17, -1e-17]),
+            0.0,
+            "benign_lo",
+            Arc::clone(&pb4),
+        )
+        .unwrap();
+        let est_benign = OlsModel::estimate_columns(
+            &rows4,
+            &[
+                DesignColumn::Fixed(&ones4),
+                DesignColumn::Generated(&p_benign),
+            ],
+            &y_stage2,
+            1,
+            "stage2_benign",
+        )
+        .unwrap();
+        assert_eq!(est_benign.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+
+        // Tightly fitted outcome (tiny SE ~ 1e-14) with `err_bound = 1e-13`: passes whitened
+        // design guard (`eta_1 ~ 1e-13 <= 1e-3`) and triggers `so-infer`'s `1e-3 * SE` gate!
+        let p_err = GeneratedColumn::new_two_part(
+            rows4.clone(),
+            vec![0.0, 1.0, 2.0, 3.0],
+            None,
+            1e-13,
+            "tiny_err",
+            pb4,
+        )
+        .unwrap();
+        let y_tight = [1.0, 2.0 + 1e-14, 3.0 - 1e-14, 4.0];
+        let est_tight = OlsModel::estimate_columns(
+            &rows4,
+            &[DesignColumn::Fixed(&ones4), DesignColumn::Generated(&p_err)],
+            &y_tight,
+            1,
+            "stage2_tight_err",
+        )
+        .unwrap();
+        assert!(matches!(
+            est_tight.infer(&hc0),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 6. Exact single-f64 Stage-1 predictions (`values_lo == None`) still preserve two-part
+        //    residual subtraction in `residual_mean_estimate` via error-free `two_sum(yi, -pi)`.
+        let y_neg_b53 = [-b53; 4];
+        let st_neg = OlsModel::fit_stage(&rows4, x_int.as_ref(), &y_neg_b53, "neg_b53").unwrap();
+        let pred_neg = st_neg.predict(&rows4, x_int.as_ref()).unwrap();
+        assert!(pred_neg.values_lo().is_none());
+        let res_neg = residual_mean_estimate(&pred_neg, &[0.5, 0.75, 0.5, 0.75]).unwrap();
+        let out_neg = res_neg.infer(&hc0.with_null(b53)).unwrap();
+        assert_eq!(out_neg.status, InferenceStatus::Ok);
+        assert_rel_or_abs(
+            out_neg.std_error.unwrap(),
+            0.0625,
+            1e-14,
+            1e-14,
+            "two_sum SE",
+        );
+        assert_rel_or_abs(out_neg.statistic.unwrap(), 10.0, 1e-13, 1e-13, "two_sum z");
+
+        // 7. Unshifted exact binary-fraction Stage 1 (`coeffs = [-0.25, 1.0]`) evaluated on
+        //    disparate-scale covariates `X_E` retains two-part predictions in `OlsStage::predict`.
+        let y_mixed = [-0.25, -0.25, 0.75, 0.75];
+        let st_mixed = OlsModel::fit_stage(&rows4, x_bin.as_ref(), &y_mixed, "mixed_bin").unwrap();
+        let x_eval_big = Mat::from_fn(4, 2, |i, j| {
+            if j == 0 {
+                if i % 2 == 0 { 1.0 } else { 2.0 }
+            } else {
+                b53
+            }
+        });
+        let pred_big = st_mixed.predict(&rows4, x_eval_big.as_ref()).unwrap();
+        assert_eq!(pred_big.values_lo(), Some(&[-0.25, -0.5, -0.25, -0.5][..]));
+        let mg_big = mean_generated(&pred_big)
+            .unwrap()
+            .infer(&hc0.with_null(b53))
+            .unwrap();
+        assert_eq!(mg_big.status, InferenceStatus::Ok);
+        assert_rel_or_abs(
+            mg_big.std_error.unwrap(),
+            0.0625,
+            1e-14,
+            1e-14,
+            "mixed mg SE",
+        );
+        assert_rel_or_abs(mg_big.statistic.unwrap(), -6.0, 1e-13, 1e-13, "mixed mg z");
+        let rm_big = residual_mean_estimate(&pred_big, &[b53; 4])
+            .unwrap()
+            .infer(&hc0)
+            .unwrap();
+        assert_eq!(rm_big.status, InferenceStatus::Ok);
+        assert_rel_or_abs(rm_big.estimate, 0.375, 1e-14, 1e-14, "mixed rm pt");
+        assert_rel_or_abs(
+            rm_big.std_error.unwrap(),
+            0.0625,
+            1e-14,
+            1e-14,
+            "mixed rm SE",
+        );
+        assert_rel_or_abs(rm_big.statistic.unwrap(), 6.0, 1e-13, 1e-13, "mixed rm z");
+    }
+
+    #[test]
+    fn phase2_extreme_scale_underflow_fails_loudly_instead_of_dropping_stage1_variance() {
+        // 6-unit Stage-1 (`X1 = [1, x1, x2]`) + Stage-2 (`W = [1, p]`) with gamma_1 = 0:
+        // At S = 1.0, Stage-1 uncertainty raises HC0 SE from 0.578648 (naive) to 0.911136 (exact).
+        // At S = 1e165, `h_1` underflows to 0.0 in f64; StatOxide must fail loudly with
+        // `NumericalInstability` instead of silently dropping 100% of Stage-1 variance.
+        let s6 = Sample::new(&[1, 2, 3, 4, 5, 6], Some(&[0, 0, 1, 1, 2, 2])).unwrap();
+        let rows6 = s6.rows();
+        let x1 = [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0];
+        let x2 = [1.0, -1.0, 0.0, 1.0, 0.0, -1.0];
+        let x_stage1 = Mat::from_fn(6, 3, |i, j| match j {
+            0 => 1.0,
+            1 => x1[i],
+            _ => x2[i],
+        });
+        // Exact residuals via orthogonal projections onto X1 and [1, p_unit]:
+        let p_unit: [f64; 6] = std::array::from_fn(|i| 1.0 + 1.5 * x1[i] - 0.8 * x2[i]);
+        let raw_r1 = [1.0, -0.5, 0.8, -1.2, 0.7, -0.3];
+        let r1 = OlsModel::fit(x_stage1.as_ref(), &raw_r1, None)
+            .unwrap()
+            .residuals;
+        let w_unit = Mat::from_fn(6, 2, |i, j| if j == 0 { 1.0 } else { p_unit[i] });
+        let raw_e2 = [0.5, -1.1, 0.9, -0.4, -0.6, 0.8];
+        let e2 = OlsModel::fit(w_unit.as_ref(), &raw_e2, None)
+            .unwrap()
+            .residuals;
+        let d_unit: Vec<f64> = (0..6).map(|i| p_unit[i] + 15.0 * r1[i]).collect();
+        let y_unit: Vec<f64> = (0..6).map(|i| 3.0 + 5.0 * e2[i]).collect();
+        let ones6 = [1.0; 6];
+
+        // Unit scale S = 1.0 matches exact multi-stage HC0 SE (~0.911136, vs naive 0.578648).
+        let st_unit = OlsModel::fit_stage(&rows6, x_stage1.as_ref(), &d_unit, "s1_unit").unwrap();
+        let p_u = st_unit.predict(&rows6, x_stage1.as_ref()).unwrap();
+        let est_unit = OlsModel::estimate_columns(
+            &rows6,
+            &[DesignColumn::Fixed(&ones6), DesignColumn::Generated(&p_u)],
+            &y_unit,
+            1,
+            "s2_unit",
+        )
+        .unwrap();
+        let est_naive = OlsModel::estimate_columns(
+            &rows6,
+            &[
+                DesignColumn::Fixed(&ones6),
+                DesignColumn::Fixed(p_u.values()),
+            ],
+            &y_unit,
+            1,
+            "s2_naive",
+        )
+        .unwrap();
+        let se_unit = est_unit
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        let se_naive = est_naive
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        assert!(
+            (se_unit - 0.911_136).abs() < 1e-4 && (se_naive - 0.578_648).abs() < 1e-4,
+            "unit-scale HC0 SE mismatch: exact={se_unit}, naive={se_naive}"
+        );
+
+        // Extreme scale S = 1e165 with matching-scale intercept column keeps W full-rank in
+        // ColPivQrSolver while causing `h_1` to underflow to 0.0; must fail loudly with
+        // NumericalInstability instead of silently dropping Stage-1 variance.
+        let scale = 1e165_f64;
+        let d_big: Vec<f64> = d_unit.iter().map(|&v| v * scale).collect();
+        let y_big: Vec<f64> = y_unit.iter().map(|&v| v * scale).collect();
+        let scaled_ones6 = [scale; 6];
+        let st_big = OlsModel::fit_stage(&rows6, x_stage1.as_ref(), &d_big, "s1_big").unwrap();
+        let p_big = st_big.predict(&rows6, x_stage1.as_ref()).unwrap();
+        assert!(matches!(
+            OlsModel::estimate_columns(
+                &rows6,
+                &[
+                    DesignColumn::Fixed(&scaled_ones6),
+                    DesignColumn::Generated(&p_big),
+                ],
+                &y_big,
+                1,
+                "s2_big",
+            ),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Direct pullback nonzero adjoint product underflow (1e-200 * 1e-200 == 0.0) fails loudly.
+        let x_tiny = Mat::from_fn(6, 3, |_, _| 1e-200_f64);
+        let p_tiny = st_unit.predict(&rows6, x_tiny.as_ref()).unwrap();
+        assert!(matches!(
+            p_tiny.pullback(&[1e-200; 6]),
+            Err(SoError::NumericalInstability(_))
+        ));
+    }
+
+    #[test]
+    fn phase2_stage1_reparameterization_invariance_end_to_end() {
+        use statoxide::stats::residual_mean_estimate;
+
+        let ids: [i64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let clusters: [i64; 10] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+        let t: [f64; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let d0: [f64; 10] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let y: [f64; 10] = [3.1, 4.9, 1.2, 2.8, 2.0, 3.6, 5.4, 7.1, 6.2, 8.3];
+
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        let full = sample.rows();
+        let eval_rows = sample.select(&ids[2..]).unwrap();
+        let x_a = Mat::from_fn(10, 3, |i, j| match j {
+            0 => 1.0,
+            1 => t[i],
+            _ => d0[i],
+        });
+        let x_b = Mat::from_fn(10, 3, |i, j| match j {
+            0 => 1.0,
+            1 => t[i],
+            _ => 1.0 - d0[i],
+        });
+        let st_a = OlsModel::fit_stage(&full, x_a.as_ref(), &y, "reparam_a").unwrap();
+        let st_b = OlsModel::fit_stage(&full, x_b.as_ref(), &y, "reparam_b").unwrap();
+
+        let p_a = st_a
+            .predict(
+                &eval_rows,
+                Mat::from_fn(8, 3, |r, c| x_a[(r + 2, c)]).as_ref(),
+            )
+            .unwrap();
+        let p_b = st_b
+            .predict(
+                &eval_rows,
+                Mat::from_fn(8, 3, |r, c| x_b[(r + 2, c)]).as_ref(),
+            )
+            .unwrap();
+        let res_a = residual_mean_estimate(&p_a, &y[2..]).unwrap();
+        let res_b = residual_mean_estimate(&p_b, &y[2..]).unwrap();
+
+        let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+        let out_a = res_a.infer(&cr0).unwrap();
+        let out_b = res_b.infer(&cr0).unwrap();
+        assert_eq!(out_a.status, InferenceStatus::Ok);
+        assert_eq!(out_b.status, InferenceStatus::Ok);
+        assert_rel_or_abs(out_a.estimate, out_b.estimate, 1e-13, 1e-13, "reparam pt");
+        assert_rel_or_abs(
+            out_a.std_error.unwrap(),
+            out_b.std_error.unwrap(),
+            1e-13,
+            1e-13,
+            "reparam CR0 SE",
         );
     }
 }
