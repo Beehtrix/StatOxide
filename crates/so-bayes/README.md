@@ -16,7 +16,7 @@ First-principles pure-Rust probabilistic programming language (PPL), Hamiltonian
 
 ```toml
 [dependencies]
-so-bayes = "0.4.0"
+so-bayes = \"0.5.0\"
 ```
 
 ## Documentation

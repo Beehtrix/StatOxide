@@ -16,7 +16,7 @@ First-principles Wilkinson-Rogers formula compiler, categorical contrast coding,
 
 ```toml
 [dependencies]
-so-formula = "0.4.0"
+so-formula = \"0.5.0\"
 ```
 
 ## Documentation

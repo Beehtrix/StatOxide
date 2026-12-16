@@ -2,7 +2,7 @@
 
 Statistical libraries earn trust through independent numerical verification, explicit failure contracts, and reproducible counterexamples—not marketing claims. This corpus catalogues the automated verification suites, numerical tolerance standards, and ten canonical adversarial boundary proofs (**V1–V10**) enforced continuously in StatOxide's test suite.
 
-Every claim in this directory corresponds to an executable test target in this repository (`so-dev`) or the companion R repository ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)), under a deterministic 4-thread execution budget (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`).
+Every claim in this directory corresponds to an executable test target in this repository (`StatOxide`) or the companion R repository ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)), under a deterministic 4-thread execution budget (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`).
 
 ---
 
@@ -24,7 +24,7 @@ Every claim in this directory corresponds to an executable test target in this r
 | **Rust Unit, Offline Ecosystem &amp; Integration Tests** | **439** passing tests across **19** Rust crates (excl. `so-py` cdylib): **16** offline `ecosystem_*.rs` suites (incl. NIST StRD), **8** composable inference / multi-stage / resampling / HAC / external-plugin integration suites, and **26** `so-r2` compiler + live-R triangulation tests | `just test-rust` |
 | **Python Surface, Arrow PyCapsule &amp; Policy Tests** | **46** passing tests covering zero-copy Polars/PyArrow/Pandas Arrow PyCapsule interop, 3-place AST `.pyi` stub parity across all **15** submodules, Phase 4 `statoxide.infer` / `PosteriorEstimate` / `EvidenceReport` bindings, and workspace policy invariants | `just test-py` |
 | **Live Cross-Ecosystem Oracle Suites** | **607** live oracle checks (`597` Wave 1–5 + `10` AutoInference/multi-stage) running side-by-side against SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, live R, and NIST StRD (`0` xfail) | `just oracle` |
-| **Companion Native R Package (`r-statoxide`)** | **1,218** passing `testthat` assertions across all **15/15** locked domains + clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | `Rscript -e "testthat::test_local()"` |
+| **Companion Native R Package (`r-statoxide`)** | **1,580** passing `testthat` assertions across all **15/15** locked domains (**135** exports, **168** `so$` bindings, **49** user S3 methods) + clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | `Rscript -e "testthat::test_local()"` |
 | **Static Policy, Supply Chain &amp; Rustdoc Gates** | `rustfmt`, strict `clippy -D warnings`, `ruff`, `cargo-deny` (`137` external crates, **0** `rand` crates), `tools/check_policy.py` (`5/5` checks), `RUSTDOCFLAGS="-D warnings"`, and zero-Node HTML site link/hygiene verification | `just check`, `just doc-check`, `just docs-site` |
 
 ---

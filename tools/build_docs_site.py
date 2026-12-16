@@ -1204,8 +1204,8 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   </p>
   <div class="pill-row">
     <span class="pill">MIT OR Apache-2.0</span>
-    <span class="pill">0.4.0 Shipped Core</span>
-    <span class="pill pill-accent">0.5.0-Candidate Verified</span>
+    <span class="pill pill-accent">v0.5.0</span>
+    <span class="pill">20 Pure-Rust Crates</span>
     <span class="pill">#![forbid(unsafe_code)] (19/20 crates)</span>
   </div>
   <div class="cta-row">
@@ -1221,7 +1221,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   <div class="metric-card"><div class="metric-val">137</div><div class="metric-lbl">External Deps (0 <code>rand</code>)</div></div>
   <div class="metric-card"><div class="metric-val">439</div><div class="metric-lbl">Rust Tests Passing</div></div>
   <div class="metric-card"><div class="metric-val">607</div><div class="metric-lbl">Live Oracles (0 xfail)</div></div>
-  <div class="metric-card"><div class="metric-val">1,218</div><div class="metric-lbl">Native R Tests</div></div>
+  <div class="metric-card"><div class="metric-val">1,580</div><div class="metric-lbl">Native R Tests</div></div>
   <div class="metric-card"><div class="metric-val">15</div><div class="metric-lbl">Python &amp; R Submodules</div></div>
 </section>
 

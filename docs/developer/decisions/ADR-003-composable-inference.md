@@ -1,6 +1,6 @@
 # ADR-003 — Composable statistical estimates
 
-**Accepted &amp; Verified (`0.5.0`-Candidate Workspace, Pending Release) · 2026-12-14 · Updated 2026-12-16 through Phase 5**
+**Accepted &amp; Implemented (`0.5.0`) · 2026-12-14 · Updated 2026-12-16 through Phase 5 &amp; Companion R Phase 4C Parity**
 
 [First task](../architecture/autoinference-start.md) · [Implementation plan](../architecture/autoinference-plan.md) · [Proposed API](../specifications/kernel/so-infer.md) · [Derivation and reference data](../algorithms/kernel/influence-functions.md)
 
@@ -29,7 +29,7 @@ These are the relevant edges only. Each domain owns its estimators. Move shared 
 
 The simplest current solution is to export per-fit inputs and compute a sandwich in user code. That duplicates normalization, alignment and interval handling across callers. The two immediate consumers are the mean and OLS producers. A small shared kernel adds one package to maintain. The first implementation spends approximately eight bytes per root row per live numeric contribution vector, plus metadata and temporary storage. This is a storage estimate. Measure actual retained and peak memory before optimizing. Exercise the public contract with the [exact and shuffled tests](../architecture/autoinference-start.md) and keep the storage private so a streamed implementation can replace it.
 
-`so-infer` is now implemented and verified in development state as the eighth kernel crate and twentieth workspace member (while shipped `0.4.0` releases on crates.io and PyPI remain the 17 crates.io crates + PyPI `0.4.0`, without `so-infer`). This extends [ADR-001](ADR-001-first-principles-statistical-workspace.md) and [ADR-002](ADR-002-r-surface-and-so-r2-compiler.md). A future compiler may emit calls to this protocol. The runtime has no dependency on the contributor compiler or its internal IR.
+`so-infer` is implemented and verified in `0.5.0` as the eighth kernel crate and twentieth workspace member across Rust (`statoxide::infer`), Python (`statoxide.infer`, 15th submodule), and companion R (`so$infer` + `so$bayes$posterior_estimate`, `1,580` `testthat` tests). This extends [ADR-001](ADR-001-first-principles-statistical-workspace.md) and [ADR-002](ADR-002-r-surface-and-so-r2-compiler.md). `so-r2 --infer-adapter` optionally emits calls to this protocol, while `so-infer` retains zero dependency on the contributor compiler or its internal IR.
 
 ## Alternatives considered and rejected
 

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/so-infer"
 readme = "README.md"
-description = "Composable first-order joint statistical inference kernel (sample identity, signed unit contributions, scalar arithmetic, HC0/CR0) for StatOxide."
+description = "Composable three-paradigm statistical inference kernel (multi-stage HC0/CR0/HAC/Driscoll-Kraay, paired ResamplingPlan BCa, joint Bayesian PosteriorEstimate, and structured EvidenceReport) for StatOxide."
 categories = ["science", "mathematics"]
 keywords = ["statistics", "inference", "influence-function", "sandwich", "econometrics"]
 

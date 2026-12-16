@@ -16,7 +16,7 @@ Authoritative pure-Rust dense, sparse, banded, matrix-equation, and high-dimensi
 
 ```toml
 [dependencies]
-so-linalg = "0.4.0"
+so-linalg = \"0.5.0\"
 ```
 
 ## Documentation

@@ -103,16 +103,16 @@ Every commit and pull request must pass automated repository-wide checks (orches
 
 ---
 
-## 8. Verified Cross-Ecosystem Inventory (`0.4.0` Core + `0.5.0`-Candidate Workspace + `r-statoxide`)
+## 8. Verified Cross-Ecosystem Inventory (`0.5.0` Workspace + `r-statoxide`)
 
-Across the **20-crate** `StatOxide` workspace and the companion **`EthanNOV56/r-statoxide`** R repository, verification spans **439 Rust tests**, **46 Python unit/Arrow/surface tests**, **607 live Python/R ecosystem oracles (`0` failed, `0` xfailed, `0` skipped)**, and **1,218 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V10)](../../verification/README.md)**:
+Across the **20-crate** `StatOxide` workspace and the companion **`EthanNOV56/r-statoxide`** R repository, verification spans **439 Rust tests**, **46 Python unit/Arrow/surface tests**, **607 live Python/R ecosystem oracles (`0` failed, `0` xfailed, `0` skipped)**, and **1,580 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V10)](../../verification/README.md)**:
 
 | Verification Layer | Suite Count &amp; Scope | Verified Count | Location |
 | :--- | :--- | :---: | :--- |
 | **Live External Oracle Suites (Python &amp; R)** | **14** cross-ecosystem suites running side-by-side against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `DoWhy`, `DoubleML`, `EconML`, `lifelines`, `PyMC`, `ArviZ`, live `R` (`stats`, `MASS`, `sandwich`, `lmtest`, `survival`), and NIST StRD | **607** (`0 xfail`) | `py-statoxide/tests/oracles/test_*.py` |
 | **Rust Unit, Offline Ecosystem, V1–V10 &amp; `so-r2` Tests** | Core unit tests + **16** offline `ecosystem_*.rs` suites (incl. NIST StRD) + **8** `statoxide` composable-inference / multi-stage / HDFE-rolling / resampling / HAC-posterior-evidence / external-plugin suites + **26** `so-r2` compiler, live-R dogfood (`--infer-adapter`), and 10-estimator mature-R 3-way triangulation tests | **439** | `crates/*/src/**`, `crates/*/tests/*.rs` |
 | **Python Surface, Arrow &amp; Policy Tests** | Zero-copy Arrow PyCapsule interop (Polars, PyArrow, Pandas), AST-verified `.pyi` stub parity across all 15 submodules, Phase 4 `statoxide.infer` / `PosteriorEstimate` / `EvidenceReport` bindings, and workspace policy guard checks | **46** | `py-statoxide/tests/{test_surface.py, test_arrow_interop.py, test_policy_guard.py}` |
-| **Companion R Package (`r-statoxide`) Verification** | **15/15** domains verified across memory/`NA` sentinel hygiene, `{nanoarrow}` zero-copy interop, `so-formula` parity, S3/`{broom}` contracts, `so$infer`, and live R parity tests, plus clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | **1,218** (`R CMD check` `0/0/0`) | `https://github.com/EthanNOV56/r-statoxide` (`tests/testthat/`) |
+| **Companion R Package (`r-statoxide`) Verification** | **15/15** locked domains (**135** exports, **168** `so$` bindings, **49** user S3 methods) verified across memory/`NA` sentinel hygiene, `{nanoarrow}` zero-copy interop, `so-formula` parity, S3/`{broom}` contracts, `so$infer` Phases 1–4C, and live R parity tests, plus clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | **1,580** (`R CMD check` `0/0/0`) | `https://github.com/EthanNOV56/r-statoxide` (`tests/testthat/`) |
 | **`--release` Benchmark Suites** | **5** end-to-end Wave 1–5 Python benchmark scripts plus Phase 3–5 Rust kernel/memory measurements under a 4-thread budget | **5 scripts + V1–V10** | `py-statoxide/benches/bench_wave*.py`, [Reproducibility Manifest](../../verification/reproducibility-manifest.md) |
 
 ---

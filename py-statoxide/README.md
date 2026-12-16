@@ -19,7 +19,7 @@
 - **Zero mandatory runtime dependencies** — ships self-contained native `abi3` wheels for Python 3.11–3.14 on Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x64`).
 - **Zero-copy data interchange** — borrows NumPy buffers directly and ingests **Polars**, **PyArrow**, and **Pandas** tables through the **Arrow PyCapsule** (`__arrow_c_array__` / `__arrow_c_stream__`) protocol.
 - **GIL-released parallel Rust kernels** — heavy numerical routines release Python's GIL and parallelize deterministically via Rayon with bit-frozen pure-Rust ChaCha8 `SoRng` reproducibility.
-- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules (**14** shipped in `0.4.0` + `statoxide.infer` verified for `0.5.0`, **552** unique exported symbols) plus the Pythonic `statoxide.bayes_dsl` context manager.
+- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules (**552** unique exported symbols in `0.5.0`, including `statoxide.infer`) plus the Pythonic `statoxide.bayes_dsl` context manager.
 
 ## Installation
 
@@ -42,7 +42,7 @@ uv add statoxide
 | `statoxide.linalg` | Column-pivoted QR, SVD, Cholesky, eigensolvers, Lyapunov/Sylvester, HDFE projection |
 | `statoxide.formula` | Wilkinson-Rogers, `fixest` HDFE/IV &amp; `lme4` formula compiler, contrasts, B-spline &amp; natural spline bases |
 | `statoxide.optim` | LP, quantile LP, convex QP, ElasticNet coordinate descent, and numerical optimizers |
-| `statoxide.infer` *(0.5.0-candidate)* | Composable multi-stage pullbacks (`OlsStage`/`LogitStage`), `HC0`/`CR0`/`HAC`/`DriscollKraay`, paired `ResamplingPlan` BCa, `PosteriorEstimate`, and `EvidenceReport` JSON dicts |
+| `statoxide.infer` | Composable multi-stage pullbacks (`OlsStage`/`LogitStage`), `HC0`/`CR0`/`HAC`/`DriscollKraay`, paired `ResamplingPlan` BCa, `PosteriorEstimate`, and `EvidenceReport` JSON dicts |
 | `statoxide.stats` | Descriptive stats, hypothesis &amp; GoF tests, multiple testing, FFT KDE, resampling, A/B, conformal |
 | `statoxide.reg` | OLS/WLS/GLS, Rolling/Recursive LS, HC0–HC4/HAC/CR2/wild bootstrap, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
 | `statoxide.panel` | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
@@ -73,7 +73,7 @@ print(fit["coefficients"])
 print(fit["summary"])
 ```
 
-### 2. Composable Multi-Stage Inference, HAC/Driscoll-Kraay, Paired BCa &amp; `EvidenceReport` (`statoxide.infer`, `0.5.0`-Candidate)
+### 2. Composable Multi-Stage Inference, HAC/Driscoll-Kraay, Paired BCa &amp; `EvidenceReport` (`statoxide.infer`)
 
 ```python
 import numpy as np
@@ -148,7 +148,7 @@ with so.bayes_dsl.Model() as m:
     m.observe_normal("y", mu, sigma, y)
     idata = m.sample_nuts(n_draws=500, n_warmup=500, n_chains=4, seed=42)
 
-# Joint posterior pairing on the exact MCMC run + structured EvidenceReport (0.5.0-candidate)
+# Joint posterior pairing on the exact MCMC run + structured EvidenceReport
 snr = idata.posterior_estimate("mu") / idata.posterior_estimate("sigma")
 print("SNR median:", round(snr.median, 3), "R-hat:", round(snr.r_hat(), 3))
 print("PSIS-LOO ELPD:", round(idata.psis_loo()["elpd_loo"], 2))

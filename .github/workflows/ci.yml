@@ -55,6 +55,14 @@ jobs:
       - name: Run Ruff checks
         run: uvx ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ tools/
 
+      - name: Check Rustdoc warnings across workspace
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --exclude so-py --no-deps
+
+      - name: Build and verify static documentation site
+        run: python3 tools/build_docs_site.py --verify
+
   cargo-deny:
     name: Cargo Deny (Advisories, Bans, Licenses, Sources)
     runs-on: ubuntu-latest
@@ -81,8 +89,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install R (base, MASS, survival) for so-r2 live-R tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-mass r-cran-survival
+      - name: Install R (base, MASS, survival, sandwich) for so-r2 live-R tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-mass r-cran-survival r-cran-sandwich
 
       - name: Run unit & integration tests
         run: cargo test --workspace --exclude so-py

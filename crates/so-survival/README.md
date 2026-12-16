@@ -16,7 +16,7 @@ First-principles survival and reliability analysis for [StatOxide](https://githu
 
 ```toml
 [dependencies]
-so-survival = "0.4.0"
+so-survival = \"0.5.0\"
 ```
 
 ## Documentation

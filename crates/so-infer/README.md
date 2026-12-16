@@ -1,15 +1,32 @@
 # so-infer
 
-Composable first-order statistical inference kernel for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+[![Crates.io](https://img.shields.io/crates/v/so-infer.svg)](https://crates.io/crates/so-infer)
+[![docs.rs](https://docs.rs/so-infer/badge.svg)](https://docs.rs/so-infer)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/EthanNOV56/StatOxide#license)
 
-> **Development status:** Pre-release kernel implementation (AutoInference Steps 1–2: sample identity, row selections, signed scalar contributions, full scalar arithmetic, random-denominator stability checks, and HC0/CR0 pointwise normal inference and audit explanations). Not yet published to crates.io.
+Composable three-paradigm statistical inference kernel (`#![forbid(unsafe_code)]`) for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
-## Scope (Current Slice)
+## Installation
 
-- **Root sample identity (`Sample`, `Rows`):** unique integer unit keys, optional one-way cluster coding, explicit selection/reordering (`Sample::select`) and composable masking (`Rows::filter`), with private allocation identity (`Clone` preserves identity; distinct `Sample::new` calls never share identity).
-- **Signed scalar contributions (`Estimate`, `LeafInfo`, `Cr0Restriction`):** validated leaf construction (`Estimate::from_contributions`) with $O(1)$ shared immutable cloning, bounded composite labels, explicit declared support separate from numerical zeros, exact/compensated centering residuals, and deferred producer CR0 restrictions.
-- **Eager first-order scalar arithmetic:** unary negation, addition, subtraction, multiplication, division, and mixed finite-constant operations (`try_add_const`, `try_sub_const`, `try_rsub_const`, `try_mul_const`, `try_div_const`, `try_rdiv_const`) preserving shared sample identity, support unions, and object-identity-deduplicated random denominators.
-- **Pointwise normal inference & audit trail (`Estimate::infer`, `Estimate::explain`):** raw HC0 and one-way CR0 reductions with catastrophic-cancellation protection, inclusive random-denominator stability gating (`UnstableDenominator`), confirmed exact-zero degeneracy (`Degenerate`), extreme-tail `so-special` quantile/survival handling, and structured explanations without raw IDs or outcome data.
+```toml
+[dependencies]
+so-infer = "0.5.0"
+```
+
+## Capabilities
+
+- **Root sample identity &amp; time axis (`Sample`, `Rows`):** Unique integer unit keys, optional one-way cluster coding, optional regular integer `TimeAxis` (`Sample::with_time_axis`, zero-allocation `Rows::validate_regular_time_axis`), explicit selection/reordering (`Sample::select`), and composable masking (`Rows::filter`) with nominal allocation identity.
+- **First-order multi-stage protocol (`Estimate`, `StageIdentity`, `UpstreamPullback`, `GeneratedColumn`, `LeafInfo`):** Validated signed unit contributions with $O(1)$ immutable cloning, eager scalar arithmetic (`+`, `-`, `*`, `/` and reverse constants), two-part scalar center tracking, deduplicated random-denominator stability gating (`UnstableDenominator`), exact cancellation detection (`Degenerate`), reverse-mode multi-stage pullbacks, and row-tiled streaming batch contrasts (`HC0`, `CR0`, `HAC`, and panel `DriscollKraay` with Bartlett / Parzen / full-lag Bochner-PSD Quadratic Spectral kernels and Newey–West 1994 / Andrews 1991 automatic bandwidth selectors).
+- **Cross-domain paired resampling (`ResamplingPlan`, `BootstrapEstimate`, `BootstrapJointEstimate`):** Nominal-identity $O(m)$-scratch counter-keyed ChaCha8 resampling (`IidUnits`, `OneWayCluster`, `MovingBlock`, `CircularBlock`, `Stationary`) with paired arithmetic, jackknife acceleration, and pole-guarded BCa / Percentile / Basic / Normal / NormalBC intervals.
+- **Joint Bayesian posterior pairing (`PosteriorDrawPlan`, `PosteriorEstimate`):** Nominal 2D `(n_chains, n_draws)` chain-preserving posterior algebra with Vehtari et al. (2021) split rank-normalized $\hat{R}$, Bulk-/Tail-ESS, MCSE, ETI/HPD intervals, stuck-chain safety, and Cauchy zero-straddling denominator protection.
+- **Unified structured `EvidenceReport` (`EVIDENCE_SCHEMA_VERSION = 1`):** Compact `serde`-serializable audit artifact separating mechanically verified checks (`verified_checks`) from untestable scientific/sampling assumptions (`unverified_assumptions`) without leaking raw unit IDs or draw arrays.
+
+## Documentation &amp; Links
+
+- **Documentation Site:** <https://statoxide.ethannov56.dev>
+- **API Documentation:** <https://docs.rs/so-infer>
+- **ADR-003:** [Composable Inference Architecture](https://github.com/EthanNOV56/StatOxide/blob/main/docs/developer/decisions/ADR-003-composable-inference.md)
+- **Workspace Repository:** <https://github.com/EthanNOV56/StatOxide>
 
 ## License
 

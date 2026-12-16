@@ -6,7 +6,7 @@
 
 **StatOxide** is a first-principles pure-Rust statistical computing ecosystem covering foundational numerical kernels, composable multi-paradigm inference, classical and modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and Bayesian probabilistic programming.
 
-`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**807** symbols in the `0.5.0`-candidate workspace; 16 crates / 753 symbols in shipped `0.4.0`).
+`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**807** symbols in `0.5.0`).
 
 ## Quickstart
 
@@ -14,14 +14,14 @@ Add `statoxide` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-statoxide = "0.4.0"
+statoxide = "0.5.0"
 ```
 
 Or compile only the crates you need (`so-core` is always enabled):
 
 ```toml
 [dependencies]
-statoxide = { version = "0.4.0", default-features = false, features = ["reg", "stats"] }
+statoxide = { version = "0.5.0", default-features = false, features = ["reg", "stats"] }
 ```
 
 ### 1. Formula OLS on Zero-Copy `TableView`
@@ -41,7 +41,7 @@ fn main() -> SoResult<()> {
 }
 ```
 
-### 2. Composable Multi-Stage Inference, HAC, Paired Bootstrap &amp; `EvidenceReport` (`infer`, `0.5.0`-Candidate)
+### 2. Composable Multi-Stage Inference, HAC, Paired Bootstrap &amp; `EvidenceReport` (`infer`)
 
 ```rust
 use statoxide::prelude::*;
@@ -101,7 +101,7 @@ fn main() -> SoResult<()> {
 | `optim` | via `kernel` | [`so-optim`](https://docs.rs/so-optim) | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, FISTA, IPM LP/QP |
 | `dist` | via `kernel` | [`so-dist`](https://docs.rs/so-dist) | 55 continuous, discrete, and multivariate distributions, bijectors, AD log-densities |
 | `formula` | via `kernel` | [`so-formula`](https://docs.rs/so-formula) | Wilkinson-Rogers, `fixest` HDFE/IV &amp; `lme4` formula compiler, contrasts, spline bases |
-| `infer` | via `kernel` | `so-infer` *(0.5.0-candidate)* | Composable multi-stage pullbacks, HC0/CR0/HAC/Driscoll–Kraay, paired `ResamplingPlan` BCa, `PosteriorEstimate`, `EvidenceReport` |
+| `infer` | via `kernel` | [`so-infer`](https://docs.rs/so-infer) | Composable multi-stage pullbacks, HC0/CR0/HAC/Driscoll–Kraay, paired `ResamplingPlan` BCa, `PosteriorEstimate`, `EvidenceReport` |
 | `stats` | via `domain` | [`so-stats`](https://docs.rs/so-stats) | Descriptive stats, hypothesis tests, multiple testing, FFT KDE, resampling, A/B, conformal |
 | `reg` | via `domain` | [`so-reg`](https://docs.rs/so-reg) | OLS/WLS/GLS, Rolling/Recursive LS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
 | `panel` | via `domain` | [`so-panel`](https://docs.rs/so-panel) | HDFE FE (`PreparedFeOls`)/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |

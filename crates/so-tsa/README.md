@@ -16,7 +16,7 @@ First-principles time series analysis, state-space Kalman filtering/smoothing, A
 
 ```toml
 [dependencies]
-so-tsa = "0.4.0"
+so-tsa = \"0.5.0\"
 ```
 
 ## Documentation

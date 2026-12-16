@@ -16,7 +16,7 @@ First-principles regression, GLM/GEE, discrete choice, robust/quantile, mixed-ef
 
 ```toml
 [dependencies]
-so-reg = "0.4.0"
+so-reg = \"0.5.0\"
 ```
 
 ## Documentation

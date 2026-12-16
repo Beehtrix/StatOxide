@@ -16,7 +16,7 @@ First-principles multivariate statistics, dimension reduction, structural equati
 
 ```toml
 [dependencies]
-so-multivar = "0.4.0"
+so-multivar = \"0.5.0\"
 ```
 
 ## Documentation

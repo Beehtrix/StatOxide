@@ -1674,15 +1674,17 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
     b100 = np.linalg.inv(X100.T @ X100)
     e100 = y100 - X100 @ so.reg.fit_ols(X100, y100)["coefficients"]
     sc = X100 * e100[:, None]
-    for kern, bw, w_fn in [
+    for kern, bw, max_lag, w_fn in [
         (
             "parzen",
             5.0,
+            5,
             lambda z: (1.0 - 6.0 * z**2 + 6.0 * z**3) if z <= 0.5 else 2.0 * (1.0 - z) ** 3,
         ),
         (
             "quadratic_spectral",
             4.0,
+            len(X100),
             lambda z: (
                 3.0
                 / ((6.0 * np.pi * z / 5.0) ** 2)
@@ -1695,7 +1697,7 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
     ]:
         so_h = so.reg.fit_ols(X100, y100, vcov_kind="hac", hac_lags=4, hac_kernel=kern)
         m100 = sc.T @ sc
-        for lag in range(1, 5):
+        for lag in range(1, max_lag):
             g = sc[lag:].T @ sc[:-lag]
             m100 += w_fn(lag / bw) * (g + g.T)
         _assert_close(so_h["vcov"], b100 @ m100 @ b100, rtol=1e-13, atol=1e-14, label=f"HAC {kern}")

@@ -15,7 +15,7 @@ First-principles panel econometrics, instrumental variables, equation systems, a
 
 ```toml
 [dependencies]
-so-panel = "0.4.0"
+so-panel = \"0.5.0\"
 ```
 
 ## Documentation

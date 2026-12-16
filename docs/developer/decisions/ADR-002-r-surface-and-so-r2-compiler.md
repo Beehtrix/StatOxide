@@ -1,9 +1,9 @@
 # ADR-002: Native R Surface (`r-statoxide`) & Pure-Rust R-to-Rust Contributor Compiler (`so-r2`)
 
 > [!NOTE]
-> **Implemented &amp; Verified (`0.4.0` Core Shipped + `0.5.0`-Candidate Workspace &amp; `r-statoxide`):** StatOxide `0.4.0` ships **17 core crates** on crates.io, the **`statoxide`** `abi3-py311` Python package on PyPI, and `14/14` domains of **`EthanNOV56/r-statoxide`** via `https://ethannov56.r-universe.dev`. Both primary deliverables of this ADR are **implemented and verified**:
-> - **`crates/so-r2` (`0.5.0`-candidate, ready for crates.io — `cargo install so-r2`):** Tier-3 `surface` crate (`#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps), passing **26/26** tests including a **10-estimator mature-R 3-way triangulation suite** against live R (`stats`, `MASS`, `survival`) plus opt-in `--infer-adapter` live-R Poisson QMLE + `sandwich` dogfood verification.
-> - **`EthanNOV56/r-statoxide` (`14/14` shipped in `0.4.0` on R-universe + `so$infer` = `15/15` locked domains in dev tree):** Companion R package (`savvy` + `{nanoarrow}`), passing **1,218** `testthat` tests and `R CMD check` (`0/0/0`), with prebuilt static libraries via GitHub Releases.
+> **Implemented &amp; Verified (`0.5.0` Workspace &amp; Companion `r-statoxide`):** Both primary deliverables of this ADR are **implemented and verified**:
+> - **`crates/so-r2` (`0.5.0` — `cargo install so-r2`):** Tier-3 `surface` crate (`#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps), passing **26/26** tests including a **10-estimator mature-R 3-way triangulation suite** against live R (`stats`, `MASS`, `survival`) plus opt-in `--infer-adapter` live-R Poisson QMLE + `sandwich` dogfood verification.
+> - **`EthanNOV56/r-statoxide` (`15/15` locked domains, `135` exports, `168` `so$` bindings, `49` user S3 methods):** Companion R package (`savvy` + `{nanoarrow}`), passing **1,580** `testthat` tests and `R CMD check` (`0/0/0`), with prebuilt static libraries via GitHub Releases and R-universe distribution at `https://ethannov56.r-universe.dev`.
 > - **Planned Next Steps:** `R-multiverse` community staging, progressive C99 ABI crate (`so-capi` / `statoxide.h`), optional standalone `so-r2-macros` helper, and optional CRAN submission remain planned.
 
 - **Status:** Accepted &amp; Implemented *(Core deliverables verified; `R-multiverse` &amp; `so-capi` planned)*

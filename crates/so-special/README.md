@@ -16,7 +16,7 @@ Audited pure-Rust special functions, tail-accurate inverse CDFs, numerical quadr
 
 ```toml
 [dependencies]
-so-special = "0.4.0"
+so-special = \"0.5.0\"
 ```
 
 ## Documentation

@@ -1,11 +1,11 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide (`0.4.0`) User Guide**. StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
+Welcome to the **StatOxide (`0.5.0`) User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**753** curated `prelude` symbols in `0.4.0` on crates.io, plus the implemented &amp; verified unreleased `infer` kernel module).
-- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **14** submodules + `statoxide.bayes_dsl.Model` shipped on PyPI in `0.4.0`, plus the implemented &amp; verified unreleased **`so.infer`** submodule) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
-- **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **14/14** `0.4.0` domains + implemented &amp; verified unreleased **`so$infer`** = **15/15** locked domains verified via `R CMD check` `0/0/0`) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the locked `so$` namespace.
-- **Statistical contributors** running **`so-r2`** (`cargo install so-r2`, ready for crates.io) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**807** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
+- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **552** unique exported symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **15/15** locked domains including **`so$infer`**, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the locked `so$` namespace.
+- **Statistical contributors** running **`so-r2`** (`cargo install so-r2`) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), optionally emit `--infer-adapter` wrappers, and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
 
 ---
 
@@ -22,11 +22,11 @@ cargo add statoxide
 Or select granular Cargo features in your `Cargo.toml` so your application compiles only the crates it needs (`so-core` is always included):
 
 ```toml
-# Default: enables `full` (all 7 kernel crates + all 9 domain crates)
-statoxide = "0.4.0"
+# Default: enables `full` (all 8 kernel crates + all 9 domain crates)
+statoxide = "0.5.0"
 
 # Granular domains only:
-statoxide = { version = "0.4.0", default-features = false, features = ["reg", "panel", "causal"] }
+statoxide = { version = "0.5.0", default-features = false, features = ["reg", "panel", "causal"] }
 
 # Or track the main repository directly:
 statoxide = { git = "https://github.com/EthanNOV56/StatOxide.git" }
@@ -37,7 +37,7 @@ Available Cargo features in `crates/statoxide/Cargo.toml`:
 | Feature Group | Feature Flags | Re-exported Modules |
 | :--- | :--- | :--- |
 | **Umbrella** | `full` *(default)*, `kernel`, `domain` | All kernel &amp; domain crates + curated `statoxide::prelude::*` symbols |
-| **Kernel** | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` *(unreleased)* | `statoxide::{core, special, linalg, autodiff, optim, dist, formula, infer}` |
+| **Kernel** | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` | `statoxide::{core, special, linalg, autodiff, optim, dist, formula, infer}` |
 | **Domains** | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` | `statoxide::{stats, reg, panel, tsa, learners, causal, survival, multivar, bayes}` |
 
 ### Python (`statoxide`)
@@ -66,7 +66,7 @@ Optional extras in `py-statoxide/pyproject.toml` (for DataFrame interop and live
 - `--extra causal-oracles` (`doubleml`, `econml`, `dowhy`)
 - `--extra bayes-oracles` (`pymc`, `arviz`)
 
-All **14** `0.4.0` native submodules — plus the implemented &amp; verified unreleased **`infer`** submodule (15 total in the working tree) — are re-exported on `import statoxide as so`:
+All **15** native submodules are re-exported on `import statoxide as so`:
 `special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
 
 ### R ([`r-statoxide`](https://github.com/EthanNOV56/r-statoxide))
@@ -80,11 +80,11 @@ install.packages(
 )
 ```
 
-`r-statoxide` exposes all **14** domains via both idiomatic top-level `so_*()` functions returning typed S3 objects (`summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `logLik`, `nobs`, `so_tidy`, `so_glance`) and the locked 14-module `so$<module>$<fn>()` namespace (`so$special` through `so$bayes`).
+`r-statoxide` exposes all **15** domains via both idiomatic top-level `so_*()` functions (**135** exports returning typed S3 objects with **49** user S3 methods including `summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `logLik`, `nobs`, `Ops`, `so_tidy`, `so_glance`) and the locked 15-module `so$<module>$<fn>()` namespace (**168** domain bindings across `so$special` through `so$bayes`).
 
 ### `so-r2` Contributor Compiler
 
-Install the pure-Rust R-to-Rust compiler CLI (`#![forbid(unsafe_code)]`, zero C/C++ dependencies, never links `libR`; ready for crates.io):
+Install the pure-Rust R-to-Rust compiler CLI (`#![forbid(unsafe_code)]`, zero C/C++ dependencies, never links `libR`):
 
 ```bash
 cargo install so-r2
@@ -149,7 +149,7 @@ fit_pa = so.reg.fit_ols_formula("y ~ x + g", pa_tbl, vcov_kind="hc3")
 
 ## 4. Kernel Recipes (`special`, `dist`, `linalg`, `formula`, `optim`, `infer`)
 
-All six exposed numerical kernel submodules are directly accessible across Rust (`statoxide::{special, dist, linalg, formula, optim, infer}`), Python (`so.{special, dist, linalg, formula, optim, infer}`), and R (`so${special, dist, linalg, formula, optim, infer}`). (`infer` is implemented and verified in the working tree and pending the next release.)
+All six exposed numerical kernel submodules are directly accessible across Rust (`statoxide::{special, dist, linalg, formula, optim, infer}`), Python (`so.{special, dist, linalg, formula, optim, infer}`), and R (`so${special, dist, linalg, formula, optim, infer}`).
 
 ### 4.1 Special Functions, Quadrature & Bluestein FFT (`special`)
 

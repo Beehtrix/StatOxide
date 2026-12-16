@@ -1,25 +1,25 @@
 # Surface Specification: `r-statoxide` (Native R Package)
 
 > [!NOTE]
-> **Shipped `0.4.0` (`14/14` Domains on R-universe) + Verified `15/15` Domains in Dev Tree (`1,218` `testthat` Tests):** The companion R package repository [`https://github.com/EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) ships `0.4.0` (`14/14` domains) via `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static archives, and extends to **15/15** locked domains (adding `so$infer`) in the development tree, passing **1,218** `testthat` assertions and `R CMD check` (`0` errors / `0` warnings / `0` notes). `https://community.r-multiverse.org` staging and optional CRAN submission remain planned next steps.
+> **Verified `15/15` Locked Domains (`1,580` `testthat` Tests, `R CMD check` `0/0/0`):** The companion R package repository [`https://github.com/EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) exposes all **15/15** locked domains (**135** exports, **168** `so$` domain bindings including `so$infer` (37) and `so$bayes$posterior_estimate`, **49** user S3 methods), passing **1,580** `testthat` assertions and `R CMD check` (`0` errors / `0` warnings / `0` notes), with R-universe distribution at `https://ethannov56.r-universe.dev` and GitHub Releases prebuilt static archives. `https://community.r-multiverse.org` staging and optional CRAN submission remain planned next steps.
 
 - **Tier:** `surface` (External Companion R Package Repository)
-- **Status:** Shipped `0.4.0` (`14/14` domains on R-universe) + Verified `15/15` domains (`so$infer`) in dev tree; `R-multiverse` planned
+- **Status:** Verified `15/15` domains (`0.5.0`-ready parity; `0.4.0` shipped on R-universe); `R-multiverse` planned
 - **Repository:** `https://github.com/EthanNOV56/r-statoxide` (R package name: `statoxide`)
-- **Distribution:** `https://ethannov56.r-universe.dev` &amp; GitHub Releases Prebuilt Static Archives *(active for `0.4.0`)* &bull; `https://community.r-multiverse.org` *(planned)*
-- **Related Design:** [ADR-002](../../decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Architecture Overview](../../architecture/overview.md) &bull; [Verification & Oracles](../../architecture/verification-and-oracles.md)
+- **Distribution:** `https://ethannov56.r-universe.dev` &amp; GitHub Releases Prebuilt Static Archives &bull; `https://community.r-multiverse.org` *(planned)*
+- **Related Design:** [ADR-002](../../decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-003](../../decisions/ADR-003-composable-inference.md) &bull; [ADR-001](../../decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [Architecture Overview](../../architecture/overview.md) &bull; [Verification &amp; Oracles](../../architecture/verification-and-oracles.md)
 
 ---
 
 ## 1. Scope, Topology & Non-Goals
 
-`r-statoxide` delivers an ultra-thin, zero-copy native R surface over StatOxide's pure-Rust `kernel` and `domain` crates (**16** crates shipped in `0.4.0`; **17** including `so-infer` in the `0.5.0`-candidate dev tree) using `savvy` and `{nanoarrow}`.
+`r-statoxide` delivers an ultra-thin, zero-copy native R surface over all **17** pure-Rust StatOxide `kernel` and `domain` crates (including `so-infer`) using `savvy` and `{nanoarrow}`.
 
 ### In Scope
 1. **Zero-Copy R Memory & Arrow Ingestion:** Direct borrowing of R `numeric` vectors, natively column-major R `matrix` objects (`faer::MatRef`), `data.frame`/`tibble`/`data.table` columns, and `{nanoarrow}` Arrow C Data Interface tables/streams into `so_core::TableView` and `so_linalg::MatRef`.
 2. **Strict Missing-Sentinel Hygiene:** Explicit detection and translation of R's `NA_real_`, `NA_integer_`, `NA_logical_`, `NA_character_`, `NaN`, and `±Inf` into `so_core::MissingPolicy`.
 3. **Single Formula Truth:** Routing R `formula` objects directly into `so-formula` (Wilkinson–Rogers, splines, contrasts, `fixest`-style HDFE/IV, `lme4` random effects, and stateful `FormulaEncoding`), paired with direct matrix escape hatches (`*_fit(X, y)`).
-4. **Dual-Layer R API:** Idiomatic top-level `so_*()` functions returning typed S3 objects (`summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `{broom}` `tidy`/`glance`) alongside the locked **15-module** `so$<module>$<fn>()` namespace (`14` shipped in `0.4.0` + `so$infer` in dev tree) mirroring `so-py` and `statoxide`.
+4. **Dual-Layer R API:** Idiomatic top-level `so_*()` functions (**135** exports, **49** user S3 methods including `summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `Ops`, `{broom}` `tidy`/`glance`) alongside the locked **15-module** `so$<module>$<fn>()` namespace (**168** domain bindings + `3` core helpers = `171` callable entries) mirroring `so-py` and `statoxide`.
 5. **Polars-Style Prebuilt Distribution:** Cross-compiled static Rust archives verified by SHA-256 (`tools/lib-sums.tsv`), distributed through R-universe and R-multiverse with automatic local Cargo fallback.
 
 ### Explicit Non-Goals
@@ -180,7 +180,7 @@ Every high-level estimator returns an S3 object wrapping its `ExternalPtr` handl
 
 ### 4.3 Layer 2: Complete 15-Module Namespace (`so$<module>$<fn>()`)
 
-Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment `so` whose **15** child environments (**14** shipped in `0.4.0` + `so$infer` in dev tree) mirror the **15** native submodules of `so-py` (`crates/so-py/src/lib.rs`):
+Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment `so` whose **15** child environments (**168** domain bindings + 3 core helpers = `171` callable entries) mirror the **15** native submodules of `so-py` (`crates/so-py/src/lib.rs`):
 
 | Namespace Path | Backing Rust Crate | Representative Functions | Representative Top-Level Aliases |
 | :--- | :--- | :--- | :--- |
@@ -189,7 +189,7 @@ Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment
 | `so$linalg` | `so-linalg` | `col_piv_qr_ls`, `svd`, `cholesky_solve`, `sym_eig`, `solve_discrete_lyapunov`, `hdfe_demean` | — *(namespace-primary)* |
 | `so$formula` | `so-formula` | `materialize_formula`, `fit_formula`, `bspline_basis`, `natural_spline_basis`, `contrast_matrix` | — *(namespace-primary)* |
 | `so$optim` | `so-optim` | `brent_root`, `brent_min`, `minimize_bfgs`, `minimize_lbfgs_b`, `solve_elastic_net_cd`, `solve_lp`, `solve_qp` | `so_optim()` |
-| `so$infer` *(dev / `0.5.0`)* | `so-infer` | `sample`, `ols`, `mean`, `fit_ols`, `fit_logit`, `predict_table`, `mean_generated`, `ols_columns`, `infer`, `explain` | `so_infer_sample()`, `so_infer_infer()`, `Ops` |
+| `so$infer` *(37 bindings)* | `so-infer` | `sample(..., time = ...)`, `ols`, `mean`, `fit_ols`, `fit_logit`, `stage_coef`, `stage_term`, `stage_contrast`, `infer_contrasts`, `infer_coefs`, `predict_table`, `mean_generated`, `ols_columns`, `infer` (`hc0`/`cr0`/`hac`/`driscoll_kraay`), `explain`, `resampling_plan`, `bootstrap_*`, `posterior*`, `evidence` | `so_infer_sample()`, `so_infer_infer()`, `so_infer_evidence()`, `Ops` |
 | `so$stats` | `so-stats` | `t_test`, `mann_whitney_u`, `anova_oneway`, `cuped`, `msprt`, `p_adjust`, `kde_fft`, `conformal_split` | `so_t_test()`, `so_cuped()` |
 | `so$reg` | `so-reg` | `ols`, `wls`, `glm`, `gee`, `quantreg`, `rlm`, `mixedlm`, `gam`, `elastic_net`, `debiased_lasso` | `so_ols()`, `so_glm()`, `so_quantreg()`, `so_mixedlm()` |
 | `so$panel` | `so-panel` | `feols`, `iv_2sls`, `iv_gmm`, `panel_re`, `did_cs`, `did_sa`, `sdid`, `rdd_sharp`, `event_study` | `so_feols()`, `so_iv()`, `so_did()`, `so_rdd()` |
@@ -198,7 +198,7 @@ Alongside top-level `so_*()` helpers, `r-statoxide` exports a locked environment
 | `so$causal` | `so-causal` | `causal_graph`, `identify_effect`, `dml_plr`, `dml_irm`, `dr_learner`, `tmle`, `policy_tree`, `e_value` | `so_dml()`, `so_tmle()`, `so_cate()` |
 | `so$survival` | `so-survival` | `kaplan_meier`, `log_rank`, `cox_ph`, `aft`, `fine_gray`, `c_index`, `cox_zph` | `so_km()`, `so_cox()`, `so_aft()` |
 | `so$multivar` | `so-multivar` | `pca`, `efa`, `sem`, `manova`, `gmm_em`, `ledoit_wolf`, `copula_fit`, `gev_fit`, `gpd_fit` | `so_pca()`, `so_sem()`, `so_copula()` |
-| `so$bayes` | `so-bayes` | `model_builder`, `sample_nuts`, `advi`, `pathfinder`, `laplace`, `rhat`, `ess`, `psis_loo`, `waic` | `so_bayes_sample()`, `so_psis_loo()` |
+| `so$bayes` *(17 bindings)* | `so-bayes` | `model`, `sample_nuts`, `fit_advi`, `fit_pathfinder`, `fit_laplace`, `rhat`, `ess_bulk`, `ess_tail`, `psis_loo`, `waic`, `posterior_estimate` | `so_sample_nuts()`, `so_psis_loo()`, `so_infer_posterior()` |
 
 ---
 
@@ -252,9 +252,9 @@ version	target	filename	sha256	url
 
 ---
 
-## 6. Verification &amp; Live R Oracle Gates (`1,218` `testthat`, `R CMD check` `0/0/0`)
+## 6. Verification &amp; Live R Oracle Gates (`1,580` `testthat`, `R CMD check` `0/0/0`)
 
-`EthanNOV56/r-statoxide` ships **14/14** domains in `0.4.0` (`545` baseline tests) and extends to **15/15** locked domains (including `so$infer`) in the dev tree, passing **1,218** `testthat` assertions plus clean `R CMD check` (`0` errors, `0` warnings, `0` notes) across five verification gates:
+`EthanNOV56/r-statoxide` spans all **15/15** locked domains (**135** exports, **168** `so$` domain bindings, **49** user S3 methods), passing **1,580** `testthat` assertions plus clean `R CMD check` (`0` errors, `0` warnings, `0` notes) across five verification gates:
 
 | Gate | Command / Mechanism | Acceptance Criteria |
 | :--- | :--- | :--- |

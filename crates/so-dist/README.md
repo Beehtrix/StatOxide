@@ -15,7 +15,7 @@ First-principles continuous, discrete, and multivariate probability distribution
 
 ```toml
 [dependencies]
-so-dist = "0.4.0"
+so-dist = \"0.5.0\"
 ```
 
 ## Documentation

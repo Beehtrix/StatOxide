@@ -17,7 +17,7 @@ Root kernel crate for the [StatOxide](https://github.com/EthanNOV56/StatOxide) s
 
 ```toml
 [dependencies]
-so-core = "0.4.0"
+so-core = \"0.5.0\"
 ```
 
 Most users should depend on the umbrella crate [`statoxide`](https://crates.io/crates/statoxide).

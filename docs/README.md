@@ -1,6 +1,6 @@
 # StatOxide Documentation
 
-Welcome to the documentation hub for **StatOxide** (`0.4.0` shipped core + `0.5.0`-candidate workspace): a **20-crate** (`137` external Cargo dependencies, **0** `rand` crates) first-principles statistical computing ecosystem built natively in Rust (**807** curated `prelude` symbols in `0.5.0`-candidate; 753 in shipped `0.4.0`), paired with an ultra-thin zero-copy Python (`abi3-py311`) facade (**552** unique exported symbols across **15** submodules + `statoxide.bayes_dsl.Model`), the pure-Rust **`so-r2`** R-to-Rust compiler (**26/26** tests incl. **10** mature-R 3-way triangulations + `--infer-adapter`), and the companion native R package repository **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (**15/15** domains, **1,218** `testthat` tests, `R CMD check` `0/0/0`).
+Welcome to the documentation hub for **StatOxide (`0.5.0`)** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)): a **20-crate** (`137` external Cargo dependencies, **0** `rand` crates) first-principles statistical computing ecosystem built natively in Rust (**807** curated `prelude` symbols), paired with an ultra-thin zero-copy Python (`abi3-py311`) facade (**552** unique exported symbols across **15** submodules + `statoxide.bayes_dsl.Model`), the pure-Rust **`so-r2`** R-to-Rust compiler (**26/26** tests incl. **10** mature-R 3-way triangulations + `--infer-adapter`), and the companion native R package repository **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (**15/15** locked domains, **135** exports, **168** `so$` domain bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`).
 
 ---
 
@@ -14,14 +14,14 @@ Welcome to the documentation hub for **StatOxide** (`0.4.0` shipped core + `0.5.
 ### For Contributors &amp; Maintainers
 - **[Developer Documentation](developer/README.md)** — Central entry point for architecture, oracle verification, ADRs, crate specifications, and algorithm design notes.
   - [Architecture Overview](developer/architecture/overview.md) — 3-tier **20-crate** workspace DAG (`kernel` &rarr; `domain` &rarr; `surface`) + companion `r-statoxide` repository, zero-copy memory model, numerical &amp; autodiff engine, and multi-surface synchronization contract.
-  - [Verification &amp; Oracle Parity Framework](developer/architecture/verification-and-oracles.md) — Live cross-ecosystem oracle verification (**439** Rust tests, **46** Python surface tests, **607** live Python/R ecosystem oracles with `0` xfail, and **1,218** R `testthat` tests), numerical tolerances, benchmarks, and automated policy gates.
+  - [Verification &amp; Oracle Parity Framework](developer/architecture/verification-and-oracles.md) — Live cross-ecosystem oracle verification (**439** Rust tests, **46** Python surface tests, **607** live Python/R ecosystem oracles with `0` xfail, and **1,580** R `testthat` tests), numerical tolerances, benchmarks, and automated policy gates.
   - [ADR Index](developer/decisions/README.md) &bull; [ADR-001](developer/decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [ADR-002](developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-003](developer/decisions/ADR-003-composable-inference.md) — Clean-slate workspace architecture, native R surface &amp; `so-r2` compiler, and composable 3-paradigm inference (`so-infer`).
   - [Crate Specifications](developer/specifications/README.md) — Caller-first API contracts for all 17 `kernel` &amp; `domain` crates (including [so-infer](developer/specifications/kernel/so-infer.md)) plus surface specs for [so-r2](developer/specifications/surface/so-r2.md) and [r-statoxide](developer/specifications/surface/r-statoxide.md).
   - [Algorithm Design Notes](developer/algorithms/README.md) — Mathematical derivations, numerical stability analyses, and complexity bounds across all kernel and domain topic notes.
 
 ### Project Root
 - [Project README](../README.md) — Capability matrix across all 20 workspace crates + companion `r-statoxide`, Verification Corpus highlights, and Rust/Python/R/`so-r2` quickstarts
-- [Changelog](../CHANGELOG.md) — Release notes for `0.4.0` and `0.5.0`-candidate milestones
+- [Changelog](../CHANGELOG.md) — Release notes through `0.5.0`
 - [Task Runner (`justfile`)](../justfile) — Cross-platform build, test, lint, policy, rustdoc, and static docs site commands
 - [Engineering Guidelines](../AGENTS.md) — Repository invariants, resource budgets, and verification commands
 - **Licenses:** Dual-licensed under [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE) (`MIT OR Apache-2.0`)

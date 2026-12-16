@@ -16,7 +16,7 @@ First-principles descriptive statistics, correlation, hypothesis testing, multip
 
 ```toml
 [dependencies]
-so-stats = "0.4.0"
+so-stats = \"0.5.0\"
 ```
 
 ## Documentation
