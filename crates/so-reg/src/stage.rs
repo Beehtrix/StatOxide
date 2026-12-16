@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use so_core::{ColumnView, MissingPolicy, SoError, SoResult, TableView};
-use so_formula::Formula;
+use so_formula::{Factor, Formula};
 use so_infer::{Estimate, GeneratedColumn, Rows, StageIdentity, UpstreamPullback};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
@@ -91,10 +91,49 @@ impl fmt::Debug for DesignColumn<'_> {
     }
 }
 
+/// Largest integer magnitude exactly representable without rounding in IEEE-754 `f64` ($2^{53}$).
+const MAX_EXACT_F64_INT: u64 = 1_u64 << 53;
+
+fn checked_i64_to_f64(caller: &str, col_name: &str, row: usize, v: i64) -> SoResult<f64> {
+    if v.unsigned_abs() > MAX_EXACT_F64_INT {
+        return Err(SoError::InvalidInput(format!(
+            "{caller}: column `{col_name}` integer value {v} at row {row} exceeds lossless f64 integer range ±2^53"
+        )));
+    }
+    Ok(v as f64)
+}
+
+fn validate_table_col_lossless_i64(
+    caller: &str,
+    table: &TableView<'_>,
+    col_name: &str,
+) -> SoResult<()> {
+    if let Ok(ColumnView::I64(slice)) = table.column(col_name) {
+        for (i, &v) in slice.iter().enumerate() {
+            checked_i64_to_f64(caller, col_name, i, v)?;
+        }
+    }
+    Ok(())
+}
+
 /// Column specification retained when a Stage-1 model is fitted via a formula constructor.
 enum StageColumnSpec {
     Intercept,
     Column(String),
+}
+
+/// Extract ordered deduplicated raw predictor column names from an optional formula spec.
+fn extract_predictor_columns(specs: Option<&[StageColumnSpec]>) -> Option<Vec<&str>> {
+    let specs = specs?;
+    let mut cols = Vec::new();
+    for spec in specs {
+        if let StageColumnSpec::Column(name) = spec
+            && !cols.contains(&name.as_str())
+        {
+            cols.push(name.as_str());
+        }
+    }
+    Some(cols)
 }
 
 /// Shared predictor extraction for formula-fitted Stage-1 models (`OlsStage` & `LogitStage`).
@@ -142,7 +181,7 @@ fn extract_stage_table_design(
                 }
                 ColumnView::I64(slice) => {
                     for (i, &v) in slice.iter().enumerate() {
-                        x_eval[(i, j)] = v as f64;
+                        x_eval[(i, j)] = checked_i64_to_f64(caller, name, i, v)?;
                     }
                 }
                 ColumnView::Bool(slice) => {
@@ -184,6 +223,14 @@ fn materialize_stage_formula(
     }
     let parsed = Formula::parse(formula)?;
     validate_raw_numeric_ols_formula(caller, &parsed, table)?;
+    if let Some(Factor::Var(lhs_name)) = &parsed.lhs {
+        validate_table_col_lossless_i64(caller, table, lhs_name)?;
+    }
+    for term in &parsed.terms {
+        if let Some(Factor::Var(col_name)) = term.factors.first() {
+            validate_table_col_lossless_i64(caller, table, col_name)?;
+        }
+    }
 
     let dm = parsed.materialize(table, MissingPolicy::Raise)?;
     let y_col = dm.y.as_ref().ok_or_else(|| {
@@ -749,6 +796,21 @@ impl OlsStage {
     #[must_use]
     pub fn label(&self) -> &str {
         &self.inner.label
+    }
+
+    /// Return `true` if `self` and `other` refer to the exact same fitted upstream stage.
+    #[inline]
+    #[must_use]
+    pub fn same_stage(&self, other: &Self) -> bool {
+        self.inner.stage_id.same_stage(&other.inner.stage_id)
+    }
+
+    /// Return the ordered raw predictor column names required by [`Self::predict_table`] when
+    /// fitted via [`OlsModel::fit_stage_formula`], or `None` when fitted from raw arrays via
+    /// [`OlsModel::fit_stage`].
+    #[must_use]
+    pub fn predictor_columns(&self) -> Option<Vec<&str>> {
+        extract_predictor_columns(self.inner.formula_spec.as_deref())
     }
 
     /// Generate linear predictions $p_i = x_i^\top \hat{\beta}$ on `eval_rows` (allowing
@@ -1684,6 +1746,21 @@ impl LogitStage {
     #[must_use]
     pub fn label(&self) -> &str {
         &self.inner.label
+    }
+
+    /// Return `true` if `self` and `other` refer to the exact same fitted upstream stage.
+    #[inline]
+    #[must_use]
+    pub fn same_stage(&self, other: &Self) -> bool {
+        self.inner.stage_id.same_stage(&other.inner.stage_id)
+    }
+
+    /// Return the ordered raw predictor column names required by [`Self::predict_table`] when
+    /// fitted via [`LogitModel::fit_stage_formula`], or `None` when fitted from raw arrays via
+    /// [`LogitModel::fit_stage`].
+    #[must_use]
+    pub fn predictor_columns(&self) -> Option<Vec<&str>> {
+        extract_predictor_columns(self.inner.formula_spec.as_deref())
     }
 
     /// Generate predicted probabilities $p_j = \sigma((x_{E,j}^*)^\top \hat{\beta})$ on

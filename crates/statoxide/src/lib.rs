@@ -26,7 +26,7 @@
 //! | `optim` | `kernel` | `so-optim` | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, IPM LP/QP |
 //! | `dist` | `kernel` | `so-dist` | Continuous, discrete, multivariate distributions, bijectors, AD log-pdfs |
 //! | `formula` | `kernel` | `so-formula` | Wilkinson-Rogers formula compiler, contrasts, B-spline & natural splines |
-//! | `infer` | `kernel` | `so-infer` | Composable first-order joint inference (HC0/CR0), root identity, signed contributions |
+//! | `infer` | `kernel` | `so-infer` | Composable first-order joint & multi-stage inference (HC0/CR0), pullbacks |
 //! | `stats` | `domain` | `so-stats` | Descriptive stats, hypothesis/GoF tests, multiple testing, FFT KDE, conformal |
 //! | `reg` | `domain` | `so-reg` | OLS/WLS/GLS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
 //! | `panel` | `domain` | `so-panel` | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
@@ -185,8 +185,9 @@ pub mod prelude {
 
     #[cfg(feature = "infer")]
     pub use so_infer::{
-        Cr0Restriction, Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation, Inference,
-        InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo, Rows, RowsClusterCodes, Sample,
+        Cr0Restriction, Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation,
+        GeneratedColumn, Inference, InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo,
+        Rows, RowsClusterCodes, Sample, StageIdentity, UpstreamPullback,
     };
 
     #[cfg(feature = "stats")]
@@ -202,27 +203,28 @@ pub mod prelude {
         cohens_kappa, cqr_intervals, cupac_lin_ab_test, cuped_ab_test, describe,
         differential_entropy, dunnett_test, epps_singleton_2samp, fleiss_kappa,
         group_sequential_bounds, kendall_tau, kruskal_wallis, lilliefors_test, mann_whitney_u,
-        mean_estimate, meta_analysis, mood_scale_test, msprt_normal, odds_ratio_2x2, pearson_r,
-        permutation_test, proportion_confint, proportions_ztest, relative_risk_2x2,
-        shannon_entropy, shapiro_wilk, somers_d, spearman_r, split_conformal_regression,
-        t_test_1samp, t_test_ind, t_test_rel, tost_ind, tukey_hsd, wilcoxon_signed_rank,
-        yeojohnson_llf, yeojohnson_transform,
+        mean_estimate, mean_generated, meta_analysis, mood_scale_test, msprt_normal,
+        odds_ratio_2x2, pearson_r, permutation_test, proportion_confint, proportions_ztest,
+        relative_risk_2x2, residual_mean_estimate, residual_mean_table, shannon_entropy,
+        shapiro_wilk, somers_d, spearman_r, split_conformal_regression, t_test_1samp, t_test_ind,
+        t_test_rel, tost_ind, tukey_hsd, wilcoxon_signed_rank, yeojohnson_llf,
+        yeojohnson_transform,
     };
 
     #[cfg(feature = "reg")]
     pub use so_reg::{
         AnovaLmResult, AnovaLmRow, BetaLink, BetaRegConfig, BetaRegFit, BetaRegModel, ClusterSpec,
-        DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DiscreteConfig, ElasticNetCvFit,
-        ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig, GeeFit, GeeModel, GlmConfig,
-        GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, GlsModel,
-        GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit, LinearPrediction, LmmConfig, LmmFit,
-        LmmModel, LogitModel, MmEstimator, MultinomialLogit, NegBinModel, OlsModel, OrderedLink,
-        OrderedModel, ProbitModel, QuantRegConfig, QuantRegFit, QuantRegModel, RidgeCvCriterion,
-        RidgeModel, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, SmoothingSpline,
-        TobitModel, VcovRequest, WildBootstrapConfig, WlsModel, WorkingCorrelation,
-        ZeroInflatedKind, ZeroInflatedModel, anova_lm_nested, compute_cr2_vcov,
-        compute_sandwich_vcov, covratio, dfbetas, internally_studentized_residuals, lowess,
-        theil_sen_1d, wild_cluster_bootstrap,
+        DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DesignColumn, DiscreteConfig,
+        ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig, GeeFit, GeeModel,
+        GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmFit,
+        GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit, LinearPrediction,
+        LmmConfig, LmmFit, LmmModel, LogitModel, LogitStage, MmEstimator, MultinomialLogit,
+        NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel, ProbitModel, QuantRegConfig,
+        QuantRegFit, QuantRegModel, RidgeCvCriterion, RidgeModel, RlmConfig, RlmCovType, RlmFit,
+        RlmModel, RobustNorm, SmoothingSpline, TobitModel, VcovRequest, WildBootstrapConfig,
+        WlsModel, WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel, anova_lm_nested,
+        compute_cr2_vcov, compute_sandwich_vcov, covratio, dfbetas,
+        internally_studentized_residuals, lowess, theil_sen_1d, wild_cluster_bootstrap,
     };
 
     #[cfg(feature = "panel")]

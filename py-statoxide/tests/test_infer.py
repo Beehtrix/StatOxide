@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -652,3 +653,708 @@ def test_table_read_reuse_and_stress_workloads() -> None:
     assert hc0_50.std_error is not None and hc0_50.std_error > 0.0
     assert cr0_50.std_error is not None and cr0_50.std_error > 0.0
     assert exp_50.n_root == n and exp_50.union_support_len == n and len(exp_50.leaves) == 3
+
+
+def _dyadic48_data() -> dict[str, Any]:
+    """Closed-form 48-unit / 8-cluster exact-dyadic Logit fixture (zero RNG / zero CSV)."""
+    n = 48
+    ids = np.array([100 + 7 * i for i in range(n)], dtype=np.int64)
+    cluster = np.array([i // 6 for i in range(n)], dtype=np.int64)
+    t = np.array([float((5 * i + (i // 6)) % 2) for i in range(n)], dtype=np.float64)
+    x1 = np.array([(((7 * i + 3) % 11) - 5) / 4.0 for i in range(n)], dtype=np.float64)
+    z = np.array([(((13 * i + 1) % 9) - 4) / 4.0 for i in range(n)], dtype=np.float64)
+    innov = np.array([(((19 * i + 7) % 13) - 6) / 4.0 for i in range(n)], dtype=np.float64)
+    eta_true = -0.35 + 1.10 * t + 0.85 * x1 - 0.55 * z + innov
+    y_bin = (eta_true > 0.0).astype(np.float64)
+    noise2 = np.array([(((11 * i + 2) % 7) - 3) / 8.0 for i in range(n)], dtype=np.float64)
+    y2 = 1.25 + 1.75 * y_bin - 0.50 * z + 0.25 * x1 + noise2
+
+    fit_idx = [i for i in range(n) if i % 7 != 2]
+    b_sub = [i for i in range(n) if i % 3 != 1]
+    sub_idx = b_sub[0::2] + list(reversed(b_sub[1::2]))
+    c_cf = [i for i in range(n) if i % 4 != 3]
+    cf_idx = c_cf[1::2] + list(reversed(c_cf[0::2]))
+    ols_idx = list(reversed([i for i in range(n) if i % 5 != 0]))
+    return {
+        "table": {
+            "id": ids,
+            "cluster": cluster,
+            "t": t,
+            "x1": x1,
+            "z": z,
+            "y_bin": y_bin,
+            "y2": y2,
+        },
+        "fit_idx": fit_idx,
+        "sub_idx": sub_idx,
+        "cf_idx": cf_idx,
+        "ols_idx": ols_idx,
+    }
+
+
+def test_phase2_m1_eight_row_residual_mean_and_two_part_offset() -> None:
+    """M1: 8-row exact rational residual-mean table, permutation invariance, and 2^53 offset."""
+    df = _eight_row_dict()
+    s = so.infer.sample(df, unit="id", cluster="site")
+
+    # Row 1: full-sample formula & array stages -> exact Degenerate (0.0) under HC0 & CR0.
+    st_f = s.fit_ols("y7 ~ t")
+    st_f_refit = s.fit_ols("y7 ~ t")
+    assert st_f.same_stage(st_f) is True
+    assert st_f.same_stage(st_f_refit) is False
+    assert st_f.predictor_columns == ["t"]
+    assert st_f.n_root == 8 and st_f.n_selected == 8 and st_f.n_features == 2
+    assert np.allclose(st_f.coefficients, [7.0, 2.0], atol=1e-13)
+
+    x_full = np.column_stack([np.ones(8), df["t"]])
+    st_xy = s.fit_ols_xy(x_full, df["y7"], label="ols_xy")
+    assert st_xy.predictor_columns is None
+    assert np.allclose(st_xy.coefficients, st_f.coefficients, atol=1e-13)
+
+    p_full_tbl = st_f.predict_table(s)
+    p_full_arr = st_xy.predict(s, x_full)
+    assert len(p_full_tbl) == 8 and p_full_tbl.n_selected == 8 and p_full_tbl.n_root == 8
+    assert np.allclose(p_full_tbl.values, p_full_arr.values, atol=1e-14)
+
+    q_full = s.residual_mean(p_full_tbl, "y7")
+    q_full_arr = so.infer.residual_mean_values(p_full_arr, df["y7"])
+    for q_est in (q_full, q_full_arr):
+        for vcov in ("hc0", "cr0"):
+            inf = q_est.infer(vcov)
+            assert inf.status == "degenerate"
+            assert inf.estimate == 0.0
+            assert inf.std_error == 0.0
+            assert inf.conf_int is None and inf.statistic is None and inf.p_value is None
+    audit_full = q_full.explain("cr0")
+    assert len(audit_full.leaves) == 2
+    assert audit_full.n_root == 8
+    assert audit_full.union_support_len == 8
+    assert audit_full.union_active_clusters == 4
+
+    # No-threshold guard: tiny 1e-13 perturbation breaks exact cancellation -> status == "ok".
+    y_pert = df["y7"].copy()
+    y_pert[0] += 1e-13
+    inf_pert = p_full_arr.residual_mean_values(y_pert).infer("hc0")
+    assert inf_pert.status == "ok"
+    assert inf_pert.std_error is not None and inf_pert.std_error > 0.0
+
+    # Row 2: shuffled subset [18, 9, 70, 41] -> exact rational variances & 8 root contributions.
+    sub_ids = [18, 9, 70, 41]
+    s_sub = s.select(sub_ids)
+    p_sub = st_f.predict_table(s_sub)
+    q_sub = s_sub.residual_mean(p_sub, "y7")
+    assert abs(q_sub.value - (-1.5)) < 1e-12
+    assert abs(_var(q_sub, "hc0") - 23.0 / 32.0) < 1e-12
+    assert abs(_var(q_sub, "cr0") - 43.0 / 32.0) < 1e-12
+
+    # Recover all 8 signed root contributions via polarization against unit basis vectors.
+    expected_8c = [0.0, -1.0, 4.0, 3.0, 1.0, -1.0, -3.0, -3.0]
+    for r in range(8):
+        basis = np.zeros(8, dtype=np.float64)
+        basis[r] = 1.0
+        probe = s.from_contributions(0.0, basis, label=f"e_{r}")
+        c_r = _cov_polar(q_sub, probe, "hc0")
+        assert abs(8.0 * c_r - expected_8c[r]) < 1e-12
+
+    audit_sub = q_sub.explain("cr0")
+    assert len(audit_sub.leaves) == 2
+    sel_counts = sorted((leaf.selected_count, leaf.active_clusters) for leaf in audit_sub.leaves)
+    assert sel_counts == [(4, 2), (8, 4)]
+
+    # Evaluation row-permutation invariance across 3 distinct orderings.
+    for perm_ids in ([41, 9, 70, 18], [70, 41, 18, 9], [9, 18, 41, 70]):
+        s_p = s.select(perm_ids)
+        q_p = s_p.residual_mean(st_f.predict_table(s_p), "y7")
+        assert abs(q_p.value - q_sub.value) < 1e-13
+        assert abs(_var(q_p, "hc0") - 23.0 / 32.0) < 1e-12
+        assert abs(_var(q_p, "cr0") - 43.0 / 32.0) < 1e-12
+
+    # Row 3: frozen Stage-1 negative control gives identical point (-1.5) but wrong variances.
+    id_to_pos = {int(v): idx for idx, v in enumerate(df["id"])}
+    y_sub = np.array([df["y7"][id_to_pos[uid]] for uid in sub_ids], dtype=np.float64)
+    q_frozen = s_sub.mean_values(y_sub - p_sub.values)
+    assert abs(q_frozen.value - (-1.5)) < 1e-12
+    assert abs(_var(q_frozen, "hc0") - 17.0 / 16.0) < 1e-12
+    assert abs(_var(q_frozen, "cr0") - 2.0) < 1e-12
+
+    # Two-part 2^53 offset precision preservation.
+    b53 = float(1 << 53)
+    y4 = np.array([b53, b53 + 2.0, b53, b53 + 2.0], dtype=np.float64)
+    s4 = so.infer.sample_from_ids([1, 2, 3, 4], [0, 0, 1, 1])
+    x4 = np.ones((4, 1), dtype=np.float64)
+    st4 = s4.fit_ols_xy(x4, y4, label="offset_stage")
+    pred4 = st4.predict(s4, x4)
+    assert pred4.has_two_part is True
+    assert pred4.err_bound >= 0.0
+
+    deg4 = pred4.residual_mean_values(y4).infer("hc0")
+    assert deg4.status == "degenerate" and deg4.estimate == 0.0 and deg4.std_error == 0.0
+
+    s4_sub = s4.select([1, 3])
+    pred4_sub = st4.predict(s4_sub, np.ones((2, 1), dtype=np.float64))
+    res4_sub = pred4_sub.residual_mean_values(np.array([b53, b53])).infer("hc0")
+    assert res4_sub.status == "ok"
+    assert abs(res4_sub.estimate - (-1.0)) < 1e-13
+    assert res4_sub.std_error is not None and abs(res4_sub.std_error - 0.5) < 1e-13
+    assert res4_sub.statistic is not None and abs(res4_sub.statistic - (-2.0)) < 1e-13
+
+    mg4 = so.infer.mean_generated(pred4).infer("hc0", null=b53)
+    assert any("two-part center" in d for d in mg4.diagnostics)
+
+
+def test_phase2_m2_96_unit_three_branch_lift_and_unstable_denominator() -> None:
+    """M2: 96-unit / 12-cluster 3-branch generated-regressor lift & UnstableDenominator."""
+    import csv
+    from pathlib import Path
+
+    csv_path = (
+        Path(__file__).resolve().parents[2]
+        / "crates"
+        / "statoxide"
+        / "tests"
+        / "fixtures"
+        / "phase2b_units.csv"
+    )
+    rows_raw: list[dict[str, str]] = []
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows_raw = list(csv.DictReader(fh))
+    assert len(rows_raw) == 96
+
+    units = np.array([int(r["unit"]) for r in rows_raw], dtype=np.int64)
+    clusters = np.array([int(r["cluster"]) for r in rows_raw], dtype=np.int64)
+    x1 = np.array([float(r["x1"]) for r in rows_raw], dtype=np.float64)
+    x2 = np.array([float(r["x2"]) for r in rows_raw], dtype=np.float64)
+    d = np.array([float(r["d"]) for r in rows_raw], dtype=np.float64)
+    z = np.array([float(r["z"]) for r in rows_raw], dtype=np.float64)
+    y = np.array([float(r["y"]) for r in rows_raw], dtype=np.float64)
+
+    def _order_idx(col: str) -> list[int]:
+        pairs = [(int(r[col]), idx) for idx, r in enumerate(rows_raw) if int(r[col]) >= 0]
+        pairs.sort(key=lambda pair: pair[0])
+        return [idx for _, idx in pairs]
+
+    fit_idx = _order_idx("fit_order")
+    a_idx = _order_idx("a_order")
+    b_idx = _order_idx("b_order")
+    m_idx = _order_idx("m_order")
+
+    # Never pass reference `c_*` columns into StatOxide.
+    tbl = {"unit": units, "cluster": clusters, "x1": x1, "x2": x2, "d": d, "z": z, "y": y}
+    s = so.infer.sample(tbl, unit="unit", cluster="cluster")
+    s_fit = s.select(units[fit_idx])
+    s_a = s.select(units[a_idx])
+    s_b = s.select(units[b_idx])
+    s_m = s.select(units[m_idx])
+
+    stage1 = s_fit.fit_ols("d ~ x1 + x2")
+    p_a = stage1.predict_table(s_a)
+    p_b = stage1.predict_table(s_b)
+    p_m = stage1.predict_table(s_m)
+
+    a = s_a.ols_columns([np.ones(len(a_idx)), p_a, z[a_idx]], y[a_idx], 1, label="branch_a")
+    b = s_b.ols_columns([np.ones(len(b_idx)), p_b, z[b_idx]], y[b_idx], 1, label="branch_b")
+    m = p_m.mean()
+    delta = b - a
+    lift = delta / m
+
+    expected = {
+        "a": (a, 0.5384047274645756, 0.07695707164761938, 0.07715647627164537),
+        "b": (b, 0.5805020491969887, 0.07676141135806307, 0.05585667140425119),
+        "m": (m, 3.063945397421258, 0.2957323631007807, 0.1730974558510573),
+        "delta": (delta, 0.042097321732413095, 0.06485606513248722, 0.05656976815158547),
+        "lift": (lift, 0.013739579617784287, 0.02123910346148244, 0.018668869127869154),
+    }
+    for name, (est, pt_ref, hc0_ref, cr0_ref) in expected.items():
+        h = est.infer("hc0")
+        c = est.infer("cr0")
+        assert h.status == "ok" and c.status == "ok", name
+        assert h.std_error is not None and c.std_error is not None
+        assert math.isclose(h.estimate, pt_ref, rel_tol=1e-12, abs_tol=1e-13), name
+        assert math.isclose(h.std_error, hc0_ref, rel_tol=1e-12, abs_tol=1e-13), name
+        assert math.isclose(c.std_error, cr0_ref, rel_tol=1e-12, abs_tol=1e-13), name
+
+    audit = lift.explain("cr0")
+    assert len(audit.leaves) == 4
+    assert audit.n_root == 96
+    assert len(audit.denominator_checks) == 1
+    assert audit.denominator_checks[0].stable is True
+
+    # UnstableDenominator takes precedence over exact cancellation (Degenerate) on r - r & 0 * r.
+    m_small = m - m.value + 0.01
+    r = delta / m_small
+    for expr in (r - r, 0.0 * r):
+        out = expr.infer("cr0")
+        assert out.status == "unstable_denominator"
+        assert out.std_error is None
+        assert out.conf_int is None and out.statistic is None and out.p_value is None
+
+
+def test_phase2_m3_dyadic48_logit_counterfactual_stage2_ols_and_containers() -> None:
+    """M3: Dyadic48 Logit score identity, counterfactual ATE/RR, Stage-2 OLS, 4 containers, GC."""
+    import pandas as pd
+    import polars as pl
+    import pyarrow as pa
+
+    data = _dyadic48_data()
+    raw = data["table"]
+    fit_idx = data["fit_idx"]
+    cf_idx = data["cf_idx"]
+    ols_idx = data["ols_idx"]
+
+    ids = raw["id"]
+    x_all = np.column_stack([np.ones(48), raw["t"], raw["x1"], raw["z"]])
+
+    # 1. Build via array path first as reference, verifying post-GC lifetime independence.
+    def _build_array_targets() -> tuple[
+        so.infer.Estimate,
+        so.infer.Estimate,
+        so.infer.Estimate,
+        so.infer.Estimate,
+        so.infer.Estimate,
+        so.infer.Estimate,
+        so.infer.Estimate,
+        so.infer.Estimate,
+    ]:
+        s = so.infer.sample(raw, unit="id", cluster="cluster")
+        s_fit = s.select(ids[fit_idx])
+        s_cf = s.select(ids[cf_idx])
+        s_ols = s.select(ids[ols_idx])
+
+        st = s_fit.fit_logit_xy(x_all[fit_idx], raw["y_bin"][fit_idx], label="logit_xy")
+        assert st.predictor_columns is None
+        assert st.n_features == 4 and st.n_selected == len(fit_idx) and st.n_root == 48
+
+        p_fit = st.predict(s_fit, x_all[fit_idx])
+        train_mean_p = so.infer.mean_generated(p_fit)
+        train_mean_y = s_fit.mean("y_bin")
+        train_res = p_fit.residual_mean_values(raw["y_bin"][fit_idx])
+
+        x_cf1 = x_all[cf_idx].copy()
+        x_cf1[:, 1] = 1.0
+        x_cf0 = x_all[cf_idx].copy()
+        x_cf0[:, 1] = 0.0
+        mu1 = st.predict(s_cf, x_cf1).mean()
+        mu0 = st.predict(s_cf, x_cf0).mean()
+        ate = mu1 - mu0
+        rr = mu1 / mu0
+
+        p_ols = st.predict(s_ols, x_all[ols_idx])
+        gamma_p = s_ols.ols_columns(
+            [np.ones(len(ols_idx)), p_ols, raw["z"][ols_idx]],
+            raw["y2"][ols_idx],
+            1,
+            label="gamma_p",
+        )
+        gamma_z = s_ols.ols_columns(
+            [np.ones(len(ols_idx)), p_ols, raw["z"][ols_idx]],
+            raw["y2"][ols_idx],
+            2,
+            label="gamma_z",
+        )
+        return train_mean_p, train_mean_y, train_res, ate, rr, gamma_p, gamma_z, mu1
+
+    train_mean_p, train_mean_y, train_res, ate_arr, rr_arr, gp_arr, gz_arr, mu1_arr = (
+        _build_array_targets()
+    )
+    gc.collect()  # Source dict, Sample, LogitStage, and GeneratedColumn handles are all dropped.
+
+    # Training-sample canonical score identity (general iterative Logit: <= 1e-12 residual).
+    for vcov in ("hc0", "cr0"):
+        ip = train_mean_p.infer(vcov)
+        iy = train_mean_y.infer(vcov)
+        assert ip.status == "ok" and iy.status == "ok"
+        assert ip.std_error is not None and iy.std_error is not None
+        assert abs(ip.estimate - iy.estimate) <= 1e-12
+        assert abs(ip.std_error - iy.std_error) <= 1e-12
+        ir = train_res.infer(vcov)
+        assert abs(ir.estimate) <= 1e-12
+        assert ir.std_error is not None and ir.std_error <= 1e-12
+
+    # Exact Phase 2C reference values (stacked 10x10 LU).
+    refs = {
+        "cf_mu1": (mu1_arr, 0.79185920647115, 0.08930405404373, 0.11813610907843),
+        "cf_ate": (ate_arr, 0.49747768095305, 0.11971096917509, 0.17770376875622),
+        "cf_rr": (rr_arr, 2.68990795219745, 0.85009772010962, 1.06357088891579),
+        "ols_gamma_p": (gp_arr, 2.44010114121828, 0.22311958429709, 0.27283042016049),
+        "ols_gamma_z": (gz_arr, -0.62112616692507, 0.13505690042100, 0.15423694223449),
+    }
+    for name, (est, pt_ref, hc0_ref, cr0_ref) in refs.items():
+        ih = est.infer("hc0")
+        ic = est.infer("cr0")
+        assert ih.status == "ok" and ic.status == "ok", name
+        assert ih.std_error is not None and ic.std_error is not None
+        assert math.isclose(ih.estimate, pt_ref, rel_tol=1e-10, abs_tol=1e-12), name
+        assert math.isclose(ih.std_error, hc0_ref, rel_tol=1e-10, abs_tol=1e-12), name
+        assert math.isclose(ic.std_error, cr0_ref, rel_tol=1e-10, abs_tol=1e-12), name
+
+    # Shared-stage deduplication: 1 shared LogitStage + 2 downstream mean_generated leaves = 3.
+    exp_ate = ate_arr.explain("cr0")
+    exp_rr = rr_arr.explain("cr0")
+    assert len(exp_ate.leaves) == 3 and len(exp_rr.leaves) == 3
+    assert len(exp_rr.denominator_checks) == 1 and exp_rr.denominator_checks[0].stable is True
+
+    # 2. Formula + counterfactual predict_table (with `y_bin` omitted!) across all 4 containers.
+    cf1_raw = {
+        "id": ids[cf_idx],
+        "t": np.ones(len(cf_idx), dtype=np.float64),
+        "x1": raw["x1"][cf_idx],
+        "z": raw["z"][cf_idx],
+    }
+    cf0_raw = {
+        "id": ids[cf_idx],
+        "t": np.zeros(len(cf_idx), dtype=np.float64),
+        "x1": raw["x1"][cf_idx],
+        "z": raw["z"][cf_idx],
+    }
+    containers = [
+        (raw, cf1_raw, cf0_raw),
+        (pd.DataFrame(raw), pd.DataFrame(cf1_raw), pd.DataFrame(cf0_raw)),
+        (pa.table(raw), pa.table(cf1_raw), pa.table(cf0_raw)),
+        (pl.DataFrame(raw), pl.DataFrame(cf1_raw), pl.DataFrame(cf0_raw)),
+    ]
+    for tbl_c, cf1_c, cf0_c in containers:
+        s_c = so.infer.sample(tbl_c, unit="id", cluster="cluster")
+        s_fit_c = s_c.select(ids[fit_idx])
+        s_cf_c = s_c.select(ids[cf_idx])
+        s_ols_c = s_c.select(ids[ols_idx])
+        st_f = s_fit_c.fit_logit("y_bin ~ t + x1 + z")
+        assert st_f.predictor_columns == ["t", "x1", "z"]
+        assert st_f.same_stage(st_f) is True
+
+        mu1_t = so.infer.mean_generated(st_f.predict_table(s_cf_c, data=cf1_c))
+        mu0_t = so.infer.mean_generated(st_f.predict_table(s_cf_c, data=cf0_c))
+        ate_t = mu1_t - mu0_t
+        rr_t = mu1_t / mu0_t
+        p_ols_t = st_f.predict_table(s_ols_c)
+        gp_t = s_ols_c.ols_columns(
+            [np.ones(len(ols_idx)), p_ols_t, raw["z"][ols_idx]], raw["y2"][ols_idx], 1
+        )
+        for vcov in ("hc0", "cr0"):
+            assert abs(ate_t.infer(vcov).estimate - ate_arr.infer(vcov).estimate) < 1e-13
+            assert (
+                abs((ate_t.infer(vcov).std_error or 0.0) - (ate_arr.infer(vcov).std_error or 0.0))
+                < 1e-13
+            )
+            assert abs(rr_t.infer(vcov).estimate - rr_arr.infer(vcov).estimate) < 1e-13
+            assert (
+                abs((rr_t.infer(vcov).std_error or 0.0) - (rr_arr.infer(vcov).std_error or 0.0))
+                < 1e-13
+            )
+            assert (
+                abs((gp_t.infer(vcov).std_error or 0.0) - (gp_arr.infer(vcov).std_error or 0.0))
+                < 1e-13
+            )
+
+        # Frozen-p negative control diverges materially from true Stage-2 HC0 SE.
+        frozen_gp = s_ols_c.ols_xy(
+            np.column_stack([np.ones(len(ols_idx)), p_ols_t.values, raw["z"][ols_idx]]),
+            raw["y2"][ols_idx],
+            1,
+        )
+        assert abs((frozen_gp.infer("hc0").std_error or 0.0) - 0.310108966981) < 1e-9
+
+    # 3. Covariate rescaling invariance ([1.0, 1e4, 1e-4, 250.0]).
+    scale = np.array([1.0, 1e4, 1e-4, 250.0], dtype=np.float64)
+    x_scaled = x_all * scale
+    s_sc = so.infer.sample(raw, unit="id", cluster="cluster")
+    s_fit_sc = s_sc.select(ids[fit_idx])
+    s_cf_sc = s_sc.select(ids[cf_idx])
+    s_ols_sc = s_sc.select(ids[ols_idx])
+    st_sc = s_fit_sc.fit_logit_xy(x_scaled[fit_idx], raw["y_bin"][fit_idx])
+    xcf1_sc = x_all[cf_idx].copy()
+    xcf1_sc[:, 1] = 1.0
+    xcf0_sc = x_all[cf_idx].copy()
+    xcf0_sc[:, 1] = 0.0
+    ate_sc = st_sc.predict(s_cf_sc, xcf1_sc * scale).mean() - st_sc.predict(
+        s_cf_sc, xcf0_sc * scale
+    ).mean()
+    gp_sc = s_ols_sc.ols_columns(
+        [np.ones(len(ols_idx)), st_sc.predict(s_ols_sc, x_scaled[ols_idx]), raw["z"][ols_idx]],
+        raw["y2"][ols_idx],
+        1,
+    )
+    for vcov in ("hc0", "cr0"):
+        assert math.isclose(ate_sc.infer(vcov).estimate, ate_arr.infer(vcov).estimate, rel_tol=1e-11)
+        assert math.isclose(
+            ate_sc.infer(vcov).std_error or 0.0,
+            ate_arr.infer(vcov).std_error or 0.0,
+            rel_tol=1e-11,
+        )
+        assert math.isclose(
+            gp_sc.infer(vcov).std_error or 0.0,
+            gp_arr.infer(vcov).std_error or 0.0,
+            rel_tol=1e-11,
+        )
+
+    # 4. SpyTable 0-read proof after stage fit and predict_table.
+    class SpyTable:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+            self.reads = 0
+
+        def __arrow_c_stream__(self, requested_schema=None):
+            self.reads += 1
+            return self._inner.__arrow_c_stream__(requested_schema)
+
+    spy = SpyTable(pa.table(raw))
+    s_spy = so.infer.sample(spy, unit="id", cluster="cluster")
+    assert spy.reads == 1
+    st_spy = s_spy.fit_logit("y_bin ~ t + x1 + z")
+    assert spy.reads == 2
+    p_spy = st_spy.predict_table(s_spy)
+    assert spy.reads == 3
+    m_spy = so.infer.mean_generated(p_spy)
+    _ = (m_spy + m_spy).infer("hc0")
+    _ = m_spy.infer("cr0")
+    _ = m_spy.explain("cr0")
+    assert spy.reads == 3
+
+
+def test_phase2_m4_negative_alignment_cr0_and_ffi_boundary_traps() -> None:
+    """M4: Root/selection isolation, use-site columns, where, CR0, separation, and FFI traps."""
+    df = _eight_row_dict()
+    s1 = so.infer.sample(df, unit="id", cluster="site")
+    s2 = so.infer.sample(df, unit="id", cluster="site")  # Distinct root with identical IDs!
+    st_ols = s1.fit_ols("y7 ~ t")
+    x8 = np.column_stack([np.ones(8), df["t"]])
+    st_ols_xy = s1.fit_ols_xy(x8, df["y7"])
+    p_all = st_ols.predict_table(s1)
+
+    # 1. Cross-root predict / predict_table and same_selection mismatch guards.
+    with pytest.raises(so.StatOxideError):
+        st_ols.predict(s2, x8)
+    with pytest.raises(so.StatOxideError):
+        st_ols.predict_table(s2)
+    with pytest.raises(so.StatOxideError):
+        st_ols_xy.predict_table(s1)  # Array-fitted stage has no formula spec.
+
+    s_sub = s1.select([41, 9, 70, 18])
+    s_sub_rev = s1.select([18, 70, 9, 41])
+    p_sub = st_ols.predict_table(s_sub)
+    with pytest.raises(so.StatOxideError):
+        s_sub_rev.residual_mean(p_sub, "y7")
+    with pytest.raises(so.StatOxideError):
+        s1.residual_mean(p_sub, "y7")
+    with pytest.raises(so.StatOxideError):
+        s_sub_rev.ols_columns([np.ones(4), p_sub], df["y30"][:4], 1)
+
+    # 2. Use-site column & selection-first `where` guards.
+    with pytest.raises(so.StatOxideError):
+        st_ols.predict_table(s1, data={"id": df["id"], "y7": df["y7"]})  # Missing predictor `t`
+    df_nan_y = {"id": df["id"], "t": df["t"], "y7": np.full(8, float("nan"))}
+    p_ok = st_ols.predict_table(s1, data=df_nan_y)  # Response column ignored during predict_table!
+    assert len(p_ok) == 8
+    with pytest.raises(so.StatOxideError):
+        s1.residual_mean(p_ok, "y7", data=df_nan_y)  # Fails at residual_mean use site!
+    with pytest.raises(so.StatOxideError):
+        s1.residual_mean(p_ok, "control")  # Bool column rejected in numeric outcome slot!
+
+    # Selection-first `where`: NaN in excluded rows succeeds across fit_ols, fit_logit, predict_table, residual_mean.
+    ids10 = np.arange(1, 11, dtype=np.int64)
+    g10 = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int64)
+    keep10 = np.array([False, True, True, True, True, True, True, True, True, False])
+    t10 = np.array([float("nan"), 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    x10 = np.array([0.0, -1.0, -1.0, 0.5, 0.5, -0.5, -0.5, 1.0, 1.0, float("nan")])
+    y10 = np.array([float("nan"), 1.0, 3.0, 2.0, 4.0, 1.5, 5.0, 2.5, 3.5, float("nan")])
+    yb10 = np.array([float("nan"), 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, float("nan")])
+    df10 = {"id": ids10, "g": g10, "t": t10, "x": x10, "y": y10, "yb": yb10, "keep": keep10}
+    s10 = so.infer.sample(df10, unit="id", cluster="g")
+    st10_o = s10.fit_ols("y ~ t + x", where="keep")
+    st10_l = s10.fit_logit("yb ~ t + x", where="keep")
+    p10_o = st10_o.predict_table(s10, where="keep")
+    p10_l = st10_l.predict_table(s10, where="keep")
+    r10_o = s10.residual_mean(p10_o, "y", where="keep")
+    r10_l = s10.residual_mean(p10_l, "yb", where="keep")
+    assert abs(r10_o.value) < 1e-12 and abs(r10_l.value) < 1e-12
+
+    # 3. `ols_columns` sequence, 2D-ndarray, and 0-based `term_index` guards.
+    with pytest.raises(TypeError):
+        s1.ols_columns(x8, df["y30"], 1)  # 2D ndarray directly as `columns`
+    with pytest.raises(TypeError):
+        s1.ols_columns(df["t"], df["y30"], 0)  # 1D ndarray directly as `columns`
+    with pytest.raises(TypeError):
+        s1.ols_columns("t", df["y30"], 0)
+    with pytest.raises(TypeError):
+        s1.ols_columns(b"t", df["y30"], 0)
+    with pytest.raises(TypeError):
+        s1.ols_columns({"t": df["t"]}, df["y30"], 0)
+    with pytest.raises(TypeError):
+        s1.ols_columns(p_all, df["y30"], 0)
+    with pytest.raises(TypeError):
+        s1.ols_columns([np.ones(8), x8], df["y30"], 1)  # 2D ndarray inside `columns`
+    for bad_idx in (-1, 2, True, False, np.bool_(True), 1.0, None):
+        with pytest.raises((TypeError, so.StatOxideError)):
+            s1.ols_columns([np.ones(8), p_all], df["y30"], bad_idx)  # type: ignore[arg-type]
+
+    # 4. MaskedArray / MaskedConstant / bool array rejection across numeric slots.
+    ma1 = np.ma.array(df["y7"], mask=[False] * 8)
+    ma2 = np.ma.array(x8, mask=np.zeros_like(x8, dtype=bool))
+    bool1 = np.array([True, False] * 4, dtype=bool)
+    bool2 = np.column_stack([np.ones(8, dtype=bool), bool1])
+    for bad_x in (ma2, bool2):
+        with pytest.raises(so.StatOxideError):
+            s1.fit_ols_xy(bad_x, df["y7"])
+        with pytest.raises(so.StatOxideError):
+            s1.fit_logit_xy(bad_x, np.array([0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]))
+        with pytest.raises(so.StatOxideError):
+            st_ols_xy.predict(s1, bad_x)
+    for bad_y in (ma1, bool1):
+        with pytest.raises(so.StatOxideError):
+            s1.fit_ols_xy(x8, bad_y)
+        with pytest.raises(so.StatOxideError):
+            p_all.residual_mean_values(bad_y)
+        with pytest.raises(so.StatOxideError):
+            s1.ols_columns([np.ones(8), bad_y], df["y30"], 1)
+        with pytest.raises(so.StatOxideError):
+            s1.ols_columns([np.ones(8), p_all], bad_y, 1)
+
+    # 5. C-contiguous, F-contiguous, strided, and read-only NumPy view parity.
+    x_c = np.ascontiguousarray(x8)
+    x_f = np.asfortranarray(x8)
+    x_pad = np.zeros((16, 4), dtype=np.float64)
+    x_pad[::2, ::-2] = x8
+    x_strided = x_pad[::2, ::-2]
+    x_ro = x_c.copy()
+    x_ro.flags.writeable = False
+    y_ro = df["y7"].copy()
+    y_ro.flags.writeable = False
+    y_pad = np.zeros(16, dtype=np.float64)
+    y_pad[::2] = df["y7"]
+    y_strided = y_pad[::2]
+
+    ref_est = s1.ols_columns([x_c[:, 0], st_ols_xy.predict(s1, x_c)], df["y30"], 1).infer("cr0")
+    for x_v, y_v in ((x_f, y_ro), (x_strided, y_strided), (x_ro, y_ro)):
+        st_v = s1.fit_ols_xy(x_v, y_v)
+        pv = st_v.predict(s1, x_v)
+        est_v = s1.ols_columns([x_v[:, 0], pv], df["y30"], 1).infer("cr0")
+        assert abs(est_v.estimate - ref_est.estimate) < 1e-14
+        assert abs((est_v.std_error or 0.0) - (ref_est.std_error or 0.0)) < 1e-14
+
+    # 6. Single-cluster arm & direction-wise Stage-1 cluster dummy CR0 guards (OLS & Logit).
+    s_1c = s1.select([41, 9])  # Only cluster 8
+    st_1c = s_1c.fit_ols("y7 ~ 1")
+    e_1c = st_1c.predict_table(s_1c).mean()
+    assert e_1c.infer("hc0").status == "ok"
+    with pytest.raises(so.StatOxideError):
+        e_1c.infer("cr0")
+
+    cl_ids = np.arange(1, 11, dtype=np.int64)
+    cl_g = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int64)
+    t_cl = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    d0_cl = np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    y_cl = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+    x_cl = np.column_stack([np.ones(10), t_cl, d0_cl])
+    s_cl = so.infer.sample_from_ids(cl_ids, cl_g)
+    s_cl_out = s_cl.select(cl_ids[2:])
+    s_cl_c0 = s_cl.select(cl_ids[:2])
+    for st_dir in (s_cl.fit_ols_xy(x_cl, y_cl), s_cl.fit_logit_xy(x_cl, y_cl)):
+        assert st_dir.predict(s_cl_out, x_cl[2:]).mean().infer("cr0").status == "ok"
+        c0_est = st_dir.predict(s_cl_c0, x_cl[:2]).mean()
+        assert c0_est.infer("hc0").status == "ok"
+        with pytest.raises(so.StatOxideError):
+            c0_est.infer("cr0")
+
+    # 7. Model failure contracts: collinearity, non-binary/constant y, complete separation.
+    with pytest.raises(so.StatOxideError):
+        s1.ols_columns([np.ones(8), p_all, p_all], df["y30"], 1)  # Collinear Stage-2
+    with pytest.raises(so.StatOxideError):
+        s1.fit_logit_xy(x8, np.array([0.0, 0.5, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]))  # Non-binary
+    with pytest.raises(so.StatOxideError):
+        s1.fit_logit_xy(x8, np.ones(8))  # Constant y
+    x_sep = np.column_stack([np.ones(8), np.array([-4.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0])])
+    y_sep = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    with pytest.raises(so.StatOxideError):
+        s1.fit_logit_xy(x_sep, y_sep)  # Complete binary separation
+
+    # 8. ndarray subclasses (np.memmap & custom subclass) and unordered set/frozenset as `columns`,
+    #    plus bool ndarray subclasses in numeric slots.
+    import tempfile
+
+    class _SubArr(np.ndarray):
+        pass
+
+    sub_2d = np.ascontiguousarray(x8.T).view(_SubArr)  # shape (2, 8)
+    with pytest.raises(TypeError):
+        s1.ols_columns(sub_2d, df["y30"], 1)
+    with tempfile.TemporaryFile() as tf:
+        mm = np.memmap(tf, dtype=np.float64, mode="w+", shape=(2, 8))
+        mm[:] = x8.T
+        mm.flush()
+        with pytest.raises(TypeError):
+            s1.ols_columns(mm, df["y30"], 1)
+    with pytest.raises(TypeError):
+        s1.ols_columns({tuple(np.ones(8)), tuple(df["t"])}, df["y30"], 1)
+    with pytest.raises(TypeError):
+        s1.ols_columns(frozenset({tuple(np.ones(8)), tuple(df["t"])}), df["y30"], 1)
+    bool_sub = bool2.view(_SubArr)
+    with pytest.raises(so.StatOxideError):
+        s1.fit_ols_xy(bool_sub, df["y7"])
+    with pytest.raises(so.StatOxideError):
+        s1.ols_columns([np.ones(8), bool1.view(_SubArr)], df["y30"], 1)
+
+    # 9. Lossy 64-bit integers exceeding ±2^53 must fail loudly across array, sequence, and
+    #    formula/table entry points instead of silently rounding (2^53 + 1 -> 2^53).
+    lim = 1 << 53
+    y_i64_lossy = np.array([lim, lim + 1, lim, lim + 1], dtype=np.int64)
+    y_u64_lossy = np.array([lim, lim + 1, lim, lim + 1], dtype=np.uint64)
+    y_py_lossy = [lim, lim + 1, lim, lim + 1]
+    y_py_huge = [0, 1 << 130, 0, 1]
+    s4_i64 = so.infer.sample_from_ids([1, 2, 3, 4], [0, 0, 1, 1])
+    x4_ones = np.ones((4, 1), dtype=np.float64)
+    st4_const = s4_i64.fit_ols_xy(x4_ones, np.full(4, float(lim), dtype=np.float64))
+    p4_const = st4_const.predict(s4_i64, x4_ones)
+
+    for bad_vec in (y_i64_lossy, y_u64_lossy, y_py_lossy, y_py_huge):
+        with pytest.raises(so.StatOxideError):
+            p4_const.residual_mean_values(bad_vec)
+        with pytest.raises(so.StatOxideError):
+            so.infer.residual_mean_values(p4_const, bad_vec)
+        with pytest.raises(so.StatOxideError):
+            s4_i64.mean_values(bad_vec)
+        with pytest.raises(so.StatOxideError):
+            s4_i64.ols_xy(x4_ones, bad_vec, 0)
+        with pytest.raises(so.StatOxideError):
+            s4_i64.fit_ols_xy(x4_ones, bad_vec)
+        with pytest.raises(so.StatOxideError):
+            s4_i64.ols_columns([x4_ones[:, 0], bad_vec], np.array([1.0, 2.0, 3.0, 4.0]), 1)
+        with pytest.raises(so.StatOxideError):
+            s4_i64.ols_columns([x4_ones[:, 0], np.array([0.0, 1.0, 0.0, 1.0])], bad_vec, 1)
+
+    x4_i64_lossy = np.column_stack([np.ones(4, dtype=np.int64), y_i64_lossy])
+    x4_py_lossy = [[1, lim], [1, lim + 1], [1, -lim - 1], [1, 0]]
+    for bad_mat in (x4_i64_lossy, x4_py_lossy):
+        with pytest.raises(so.StatOxideError):
+            s4_i64.fit_ols_xy(bad_mat, np.array([1.0, 2.0, 3.0, 4.0]))
+        with pytest.raises(so.StatOxideError):
+            s4_i64.fit_logit_xy(bad_mat, np.array([0.0, 1.0, 0.0, 1.0]))
+        with pytest.raises(so.StatOxideError):
+            st4_const.predict(s4_i64, np.array([[lim], [lim + 1], [lim], [lim]], dtype=np.int64))
+
+    # Formula & table paths reject lossy i64 (> ±2^53) in response & predictors.
+    df_lossy = {
+        "id": np.array([1, 2, 3, 4], dtype=np.int64),
+        "g": np.array([0, 0, 1, 1], dtype=np.int64),
+        "x": np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64),
+        "x_lossy": y_i64_lossy,
+        "y_lossy": y_i64_lossy,
+        "yb": np.array([0.0, 1.0, 1.0, 0.0], dtype=np.float64),
+    }
+    s4_tbl = so.infer.sample(df_lossy, unit="id", cluster="g")
+    st4_tbl = s4_tbl.fit_ols("yb ~ x")
+    with pytest.raises(so.StatOxideError):
+        s4_tbl.ols("y_lossy ~ x", term="x")
+    with pytest.raises(so.StatOxideError):
+        s4_tbl.ols("yb ~ x_lossy", term="x_lossy")
+    with pytest.raises(so.StatOxideError):
+        s4_tbl.fit_ols("y_lossy ~ x")
+    with pytest.raises(so.StatOxideError):
+        s4_tbl.fit_ols("yb ~ x_lossy")
+    with pytest.raises(so.StatOxideError):
+        s4_tbl.fit_logit("yb ~ x_lossy")
+    with pytest.raises(so.StatOxideError):
+        st4_tbl.predict_table(s4_tbl, data={"id": df_lossy["id"], "x": y_i64_lossy})
+
+    # Exact ±2^53 integers remain lossless and accepted.
+    y_i64_exact = np.array([lim, lim, lim, lim], dtype=np.int64)
+    assert p4_const.residual_mean_values(y_i64_exact).infer("hc0").status == "degenerate"
+    assert s4_i64.mean_values([lim, lim, lim, lim]).value == float(lim)

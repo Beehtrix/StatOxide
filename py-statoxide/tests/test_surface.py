@@ -195,6 +195,55 @@ def test_three_place_surface_sync() -> None:
         assert stub_all == rust_exports, f"submodule `{sub_name}` stub __all__ vs Rust mismatch"
 
 
+def test_infer_class_member_and_text_signature_parity() -> None:
+    """Verify every `statoxide.infer` class matches `infer.pyi` members and exposes signatures."""
+    import inspect
+
+    pyi_path = PY_ROOT / "statoxide" / "infer.pyi"
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    stub_classes: dict[str, set[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            members = {
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and not item.name.startswith("_")
+            }
+            stub_classes[node.name] = members
+
+    assert stub_classes, "expected class definitions in infer.pyi"
+    for cls_name, expected_members in stub_classes.items():
+        cls = getattr(so.infer, cls_name)
+        runtime_members = {name for name in dir(cls) if not name.startswith("_")}
+        assert runtime_members == expected_members, (
+            f"statoxide.infer.{cls_name} runtime vs infer.pyi member mismatch: "
+            f"extra={runtime_members - expected_members}, "
+            f"missing={expected_members - runtime_members}"
+        )
+
+    # Every callable method on the primary handle classes and every module function must expose
+    # an inspectable `__text_signature__`.
+    for cls_name in ("Sample", "OlsStage", "LogitStage", "GeneratedColumn", "Estimate"):
+        cls = getattr(so.infer, cls_name)
+        for member_name in stub_classes[cls_name]:
+            attr = getattr(cls, member_name)
+            if callable(attr):
+                sig_text = getattr(attr, "__text_signature__", None)
+                assert sig_text is not None, (
+                    f"statoxide.infer.{cls_name}.{member_name} is missing __text_signature__"
+                )
+                sig = inspect.signature(attr)
+                assert sig is not None
+
+    for fn_name in ("sample", "sample_from_ids", "mean_generated", "residual_mean_values"):
+        fn = getattr(so.infer, fn_name)
+        assert getattr(fn, "__text_signature__", None) is not None, (
+            f"statoxide.infer.{fn_name} is missing __text_signature__"
+        )
+        assert inspect.signature(fn) is not None
+
+
 def test_version_and_exception_runtime_contract() -> None:
     import statoxide._core as core_module
 

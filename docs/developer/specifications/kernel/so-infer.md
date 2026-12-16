@@ -123,12 +123,20 @@ so_stats
 so_reg
   OlsModel::fit_stage(rows, x, y, label)                             -> SoResult<OlsStage>
   OlsModel::fit_stage_formula(rows, table, formula)                  -> SoResult<OlsStage>
-  OlsStage::{rows, coefficients, n_features, label, predict, predict_table}
+  OlsStage::{rows, coefficients, n_features, label, same_stage, predictor_columns, predict, predict_table}
   LogitModel::fit_stage(rows, x, y, label)                           -> SoResult<LogitStage>
   LogitModel::fit_stage_formula(rows, table, formula)                -> SoResult<LogitStage>
-  LogitStage::{rows, coefficients, n_features, label, predict, predict_table}
+  LogitStage::{rows, coefficients, n_features, label, same_stage, predictor_columns, predict, predict_table}
   enum DesignColumn<'a> { Fixed(&'a [f64]), Generated(&'a GeneratedColumn) }
   OlsModel::estimate_columns(rows, columns, y, column_index, label)  -> SoResult<Estimate>
+
+statoxide::prelude (feature-gated on `infer` / `stats` / `reg`)
+  GeneratedColumn, StageIdentity, UpstreamPullback, mean_generated,
+  residual_mean_estimate, residual_mean_table, DesignColumn, OlsStage, LogitStage
+
+statoxide.infer (Python zero-math PyO3 surface)
+  OlsStage, LogitStage, GeneratedColumn, mean_generated, residual_mean_values,
+  Sample.{fit_ols, fit_ols_xy, fit_logit, fit_logit_xy, residual_mean, ols_columns}
 ```
 
 - **Audit & deduplication:** Each upstream pullback attaches the Stage-1 fit's shared `StageIdentity` so multi-branch expressions (`delta = b - a`, `lift = delta / m`, counterfactual `mu1 - mu0` and `mu1 / mu0`) sum all numerical upstream paths while deduplicating Stage-1 provenance in `Explanation::leaves`. Shared-stage merges are strictly commutative: `Cr0Restriction` merges via the restriction lattice, `active_clusters` and `selected_count` take the conservative minimum, and equal-magnitude `centering_residual` ties break deterministically.

@@ -1,26 +1,34 @@
-//! Python bindings (`statoxide.infer`) for `so-infer`, `so-stats::mean_estimate`,
-//! and `so-reg::OlsModel::{estimate, estimate_formula}`.
+//! Python bindings (`statoxide.infer`) for `so-infer`, `so-stats` (`mean_estimate`,
+//! `mean_generated`, `residual_mean_estimate`, `residual_mean_table`), and `so-reg`
+//! (`OlsModel`, `OlsStage`, `LogitModel`, `LogitStage`).
 //!
 //! Thin zero-math surface: Rust owns all sample identity, contribution state, scalar
-//! arithmetic, and HC0/CR0 variance reduction. Table wrappers retain their Python owner
-//! only while constructing leaves, reborrowing and validating unit IDs via
-//! `Rows::verify_table_ids` before every table-backed fit; extracted `Estimate` handles
-//! hold purely Rust-owned state so dropping source DataFrames and `Sample` wrappers
-//! leaves existing estimates valid. All native compute executes with the GIL released.
+//! arithmetic, upstream pullbacks, and HC0/CR0 variance reduction. Table wrappers retain
+//! their Python owner only while constructing leaves or fitting stages, reborrowing and
+//! validating unit IDs via `Rows::verify_table_ids` before every table-backed operation;
+//! extracted `OlsStage`, `LogitStage`, `GeneratedColumn`, and `Estimate` handles hold purely
+//! Rust-owned state so dropping source DataFrames and `Sample` wrappers leaves downstream
+//! stages, predictions, and estimates valid. All native compute executes with the GIL released.
 
 use std::collections::HashMap;
 
-use numpy::PyReadonlyArray1;
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArrayDyn};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyNotImplemented, PyString};
-use so_core::{ColumnView, ConfInt, OwnedColumn, SoError, SoResult, Table};
-use so_infer::{
-    Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation, Inference, InferenceRequest,
-    InferenceStatus, InferenceVcov, LeafInfo, Rows, Sample,
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyNotImplemented, PySet, PyString,
 };
-use so_reg::OlsModel;
-use so_stats::mean_estimate;
+use so_core::{ColumnView, ConfInt, OwnedColumn, SoError, SoResult, Table};
+use so_formula::{Factor, Formula};
+use so_infer::{
+    Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation, GeneratedColumn, Inference,
+    InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo, Rows, Sample,
+};
+use so_reg::{DesignColumn, LogitModel, LogitStage, OlsModel, OlsStage};
+use so_stats::{
+    mean_estimate, mean_generated as stats_mean_generated, residual_mean_estimate,
+    residual_mean_table,
+};
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{Array1F64, Array2F64, reject_numpy_masked};
@@ -356,13 +364,79 @@ fn is_py_or_np_bool(obj: &Bound<'_, PyAny>) -> bool {
             .is_ok_and(|n| n == "bool" || n == "bool_")
 }
 
-/// Reject masked arrays and boolean 1D/2D inputs before delegating to `Array1F64` / `Array2F64`.
+/// Return `true` if `obj` is a `numpy.ndarray` or any Python subclass thereof (e.g. `np.memmap`).
+fn is_numpy_ndarray(obj: &Bound<'_, PyAny>) -> bool {
+    let ty = obj.get_type();
+    if let Ok(name) = ty.name() {
+        if name == "ndarray" {
+            return true;
+        }
+        if name == "list"
+            || name == "tuple"
+            || name == "int"
+            || name == "float"
+            || name == "bool"
+            || name == "str"
+            || name == "bytes"
+            || name == "dict"
+            || name == "set"
+            || name == "frozenset"
+            || name == "NoneType"
+        {
+            return false;
+        }
+    }
+    if let Ok(mro) = ty.getattr("__mro__")
+        && let Ok(iter) = mro.try_iter()
+    {
+        for base in iter.flatten() {
+            if let Ok(bname) = base.getattr("__name__").and_then(|n| n.extract::<String>())
+                && bname == "ndarray"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate a single Python/NumPy scalar inside a numeric sequence, rejecting masked scalars,
+/// booleans, and integers whose magnitude exceeds lossless IEEE-754 `f64` integer range ±2^53.
+fn validate_py_numeric_scalar(elem: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    reject_numpy_masked(elem, name)?;
+    if is_py_or_np_bool(elem) {
+        return Err(so_err_to_py(SoError::InvalidInput(format!(
+            "{name} must contain numeric values, not booleans"
+        ))));
+    }
+    let check_int = elem.is_instance_of::<PyInt>()
+        || elem
+            .get_type()
+            .name()
+            .is_ok_and(|n| n == "int64" || n == "uint64");
+    if check_int {
+        let v = elem.extract::<i128>().map_err(|_| {
+            so_err_to_py(SoError::InvalidInput(format!(
+                "{name} integer value exceeds lossless f64 integer range ±2^53"
+            )))
+        })?;
+        if v.unsigned_abs() > (MAX_EXACT_F64_INT as u128) {
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "{name} integer value {v} exceeds lossless f64 integer range ±2^53"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// Reject masked arrays, boolean 1D/2D inputs, and lossy 64-bit integers exceeding ±2^53
+/// before delegating to `Array1F64` / `Array2F64`.
 ///
-/// Ordinary dense numeric `numpy.ndarray` objects (`dtype.kind` in `f`, `i`, `u`) exit in O(1)
+/// Ordinary dense floating-point or sub-64-bit integer `numpy.ndarray` objects exit in O(1)
 /// without iterating elements in Python.
 fn validate_numeric_py_input(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
     reject_numpy_masked(obj, name)?;
-    if obj.get_type().name().is_ok_and(|n| n == "ndarray")
+    if is_numpy_ndarray(obj)
         && let Ok(dtype) = obj.getattr("dtype")
         && let Ok(kind) = dtype.getattr("kind")
         && let Ok(s) = kind.extract::<String>()
@@ -372,8 +446,41 @@ fn validate_numeric_py_input(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()>
                 "{name} must be a numeric array, not boolean"
             ))));
         }
-        if s == "f" || s == "i" || s == "u" {
+        if s == "f" {
             return Ok(());
+        }
+        if s == "i" || s == "u" {
+            let itemsize = dtype
+                .getattr("itemsize")
+                .and_then(|v| v.extract::<usize>())
+                .unwrap_or(8);
+            if itemsize < 8 {
+                return Ok(());
+            }
+            if s == "i"
+                && let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'_, i64>>()
+            {
+                for (idx, &v) in arr.as_array().iter().enumerate() {
+                    if v.unsigned_abs() > (MAX_EXACT_F64_INT as u64) {
+                        return Err(so_err_to_py(SoError::InvalidInput(format!(
+                            "{name}[{idx}] integer value {v} exceeds lossless f64 integer range ±2^53"
+                        ))));
+                    }
+                }
+                return Ok(());
+            }
+            if s == "u"
+                && let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'_, u64>>()
+            {
+                for (idx, &v) in arr.as_array().iter().enumerate() {
+                    if v > (MAX_EXACT_F64_INT as u64) {
+                        return Err(so_err_to_py(SoError::InvalidInput(format!(
+                            "{name}[{idx}] unsigned integer value {v} exceeds lossless f64 integer range ±2^53"
+                        ))));
+                    }
+                }
+                return Ok(());
+            }
         }
     }
     if obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok() {
@@ -384,23 +491,14 @@ fn validate_numeric_py_input(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()>
     if let Ok(iter) = obj.try_iter() {
         for item in iter {
             let elem = item?;
-            reject_numpy_masked(&elem, name)?;
-            if is_py_or_np_bool(&elem) {
-                return Err(so_err_to_py(SoError::InvalidInput(format!(
-                    "{name} must contain numeric values, not booleans"
-                ))));
-            }
+            validate_py_numeric_scalar(&elem, name)?;
             if !elem.is_instance_of::<PyString>()
+                && !elem.is_instance_of::<PyBytes>()
                 && let Ok(inner_iter) = elem.try_iter()
             {
                 for sub in inner_iter {
                     let sub_elem = sub?;
-                    reject_numpy_masked(&sub_elem, name)?;
-                    if is_py_or_np_bool(&sub_elem) {
-                        return Err(so_err_to_py(SoError::InvalidInput(format!(
-                            "{name} must contain numeric values, not booleans"
-                        ))));
-                    }
+                    validate_py_numeric_scalar(&sub_elem, name)?;
                 }
             }
         }
@@ -453,6 +551,56 @@ fn require_bool_column<'a>(table: &'a Table, col_name: &str) -> SoResult<&'a [bo
         ColumnView::Bool(mask) => Ok(mask),
         other => Err(SoError::InvalidInput(format!(
             "where column `{col_name}` must be a non-missing boolean column, got {}",
+            other.dtype_name()
+        ))),
+    }
+}
+
+fn validate_formula_table_lossless_i64(formula: &str, table: &Table) -> SoResult<()> {
+    let Ok(parsed) = Formula::parse(formula) else {
+        return Ok(());
+    };
+    let view = table.as_view();
+    let check_col = |col_name: &str| -> SoResult<()> {
+        if let Ok(ColumnView::I64(vals)) = view.column(col_name) {
+            for (idx, &v) in vals.iter().enumerate() {
+                if v.unsigned_abs() > (MAX_EXACT_F64_INT as u64) {
+                    return Err(SoError::InvalidInput(format!(
+                        "column `{col_name}` integer value {v} at row {idx} exceeds lossless f64 integer range ±2^53"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(Factor::Var(lhs_name)) = &parsed.lhs {
+        check_col(lhs_name)?;
+    }
+    for term in &parsed.terms {
+        if let Some(Factor::Var(col_name)) = term.factors.first() {
+            check_col(col_name)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_numeric_table_column(table: &Table, col_name: &str) -> SoResult<()> {
+    let view = table.as_view();
+    let col = view.column(col_name)?;
+    match col {
+        ColumnView::F64(_) => Ok(()),
+        ColumnView::I64(vals) => {
+            for (idx, &v) in vals.iter().enumerate() {
+                if v.unsigned_abs() > (MAX_EXACT_F64_INT as u64) {
+                    return Err(SoError::InvalidInput(format!(
+                        "column `{col_name}` integer value {v} at row {idx} exceeds lossless f64 integer range ±2^53"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        other => Err(SoError::InvalidInput(format!(
+            "column `{col_name}` must be numeric (f64 or lossless i64), got {}",
             other.dtype_name()
         ))),
     }
@@ -1260,6 +1408,7 @@ impl PySample {
                     &ucol,
                     &where_spec,
                 )?;
+                validate_formula_table_lossless_i64(formula, &active_table)?;
                 OlsModel::estimate_formula(&active_rows, &active_table.as_view(), formula, term)
             })
             .map_err(so_err_to_py)?;
@@ -1326,6 +1475,226 @@ impl PySample {
         let y_slice = y_arr.as_slice()?;
         let est = py
             .detach(|| mean_estimate(&self.rows, y_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit an immutable first-stage full-rank OLS model via Wilkinson-Rogers formula for
+    /// downstream multi-stage residual means, predicted means, and generated-regressor OLS.
+    #[pyo3(signature = (formula, *, data = None, r#where = None, unit = None))]
+    fn fit_ols(
+        &self,
+        py: Python<'_>,
+        formula: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyOlsStage> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let stage = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &self.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                OlsModel::fit_stage_formula(&active_rows, &active_table.as_view(), formula)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyOlsStage { inner: stage })
+    }
+
+    /// Fit an immutable first-stage full-rank OLS model directly on design matrix `x` and
+    /// response vector `y` aligned with this `Sample`'s selected rows.
+    #[pyo3(signature = (x, y, label = "ols_stage"))]
+    fn fit_ols_xy(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        label: &str,
+    ) -> PyResult<PyOlsStage> {
+        validate_numeric_py_input(x, "x")?;
+        validate_numeric_py_input(y, "y")?;
+        let x_arr = Array2F64::extract(x)?;
+        let y_arr = Array1F64::extract(y)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let y_slice = y_arr.as_slice()?;
+        let stage = py
+            .detach(|| OlsModel::fit_stage(&self.rows, x_ref, y_slice, label))
+            .map_err(so_err_to_py)?;
+        Ok(PyOlsStage { inner: stage })
+    }
+
+    /// Fit an immutable first-stage unpenalized canonical Bernoulli logistic regression model
+    /// via formula for downstream counterfactual standardization and generated-regressor OLS.
+    #[pyo3(signature = (formula, *, data = None, r#where = None, unit = None))]
+    fn fit_logit(
+        &self,
+        py: Python<'_>,
+        formula: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyLogitStage> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let stage = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &self.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                LogitModel::fit_stage_formula(&active_rows, &active_table.as_view(), formula)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyLogitStage { inner: stage })
+    }
+
+    /// Fit an immutable first-stage unpenalized canonical Bernoulli logistic regression model
+    /// directly on design matrix `x` and binary response vector `y` aligned with this `Sample`.
+    #[pyo3(signature = (x, y, label = "logit_stage"))]
+    fn fit_logit_xy(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        label: &str,
+    ) -> PyResult<PyLogitStage> {
+        validate_numeric_py_input(x, "x")?;
+        validate_numeric_py_input(y, "y")?;
+        let x_arr = Array2F64::extract(x)?;
+        let y_arr = Array1F64::extract(y)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let y_slice = y_arr.as_slice()?;
+        let stage = py
+            .detach(|| LogitModel::fit_stage(&self.rows, x_ref, y_slice, label))
+            .map_err(so_err_to_py)?;
+        Ok(PyLogitStage { inner: stage })
+    }
+
+    /// Compute the composable mean residual `mean(table[column] - predicted)` propagating
+    /// upstream Stage-1 uncertainty, verifying ID alignment and exact selection match.
+    #[pyo3(signature = (predicted, column, r#where = None, *, data = None, unit = None))]
+    fn residual_mean(
+        &self,
+        py: Python<'_>,
+        predicted: &PyGeneratedColumn,
+        column: &str,
+        r#where: Option<&Bound<'_, PyAny>>,
+        data: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let pred = predicted.inner.clone();
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &self.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                if !pred.rows().same_selection(&active_rows) {
+                    return Err(SoError::InvalidInput(
+                        "Sample.residual_mean: predicted GeneratedColumn row selection or order does not match Sample selection"
+                            .to_owned(),
+                    ));
+                }
+                validate_numeric_table_column(&active_table, column)?;
+                residual_mean_table(&pred, &active_table.as_view(), column)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit full-rank Stage-2 OLS over a sequence of fixed 1D numeric arrays and/or
+    /// `GeneratedColumn` predictors aligned with this `Sample`, propagating upstream
+    /// uncertainty for the 0-based `term_index` coefficient.
+    #[pyo3(signature = (columns, y, term_index, label = None))]
+    fn ols_columns(
+        &self,
+        py: Python<'_>,
+        columns: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        term_index: &Bound<'_, PyAny>,
+        label: Option<&str>,
+    ) -> PyResult<PyEstimate> {
+        enum ExtractedDesignCol<'py> {
+            Fixed(Array1F64<'py>),
+            Generated(GeneratedColumn),
+        }
+
+        let col_idx = extract_strict_nonneg_usize(term_index, "term_index")?;
+        reject_numpy_masked(columns, "columns")?;
+        if columns.is_instance_of::<PyString>()
+            || columns.is_instance_of::<PyBytes>()
+            || columns.is_instance_of::<PyDict>()
+            || columns.is_instance_of::<PySet>()
+            || columns.is_instance_of::<PyFrozenSet>()
+            || columns.is_instance_of::<PyGeneratedColumn>()
+        {
+            return Err(PyTypeError::new_err(
+                "columns must be an ordered sequence of 1D numeric arrays and/or GeneratedColumn objects",
+            ));
+        }
+        if is_numpy_ndarray(columns) {
+            return Err(PyTypeError::new_err(
+                "columns must be an ordered sequence of 1D arrays and/or GeneratedColumn objects, not a numpy.ndarray or subclass",
+            ));
+        }
+
+        let iter = columns.try_iter().map_err(|_| {
+            PyTypeError::new_err(
+                "columns must be a sequence of 1D numeric arrays and/or GeneratedColumn objects",
+            )
+        })?;
+        let mut extracted = Vec::new();
+        for (j, item_res) in iter.enumerate() {
+            let item = item_res?;
+            if let Ok(gen_col) = item.extract::<PyRef<'_, PyGeneratedColumn>>() {
+                extracted.push(ExtractedDesignCol::Generated(gen_col.inner.clone()));
+                continue;
+            }
+            if item.is_instance_of::<PyString>() || item.is_instance_of::<PyBytes>() {
+                return Err(PyTypeError::new_err(format!(
+                    "columns[{j}] must be a 1D numeric array or GeneratedColumn, not str/bytes"
+                )));
+            }
+            let col_name = format!("columns[{j}]");
+            validate_numeric_py_input(&item, &col_name)?;
+            let arr = Array1F64::extract(&item)?;
+            extracted.push(ExtractedDesignCol::Fixed(arr));
+        }
+
+        validate_numeric_py_input(y, "y")?;
+        let y_arr = Array1F64::extract(y)?;
+        let y_slice = y_arr.as_slice()?;
+
+        let mut design_cols = Vec::with_capacity(extracted.len());
+        for col in &extracted {
+            match col {
+                ExtractedDesignCol::Fixed(arr) => {
+                    design_cols.push(DesignColumn::Fixed(arr.as_slice()?));
+                }
+                ExtractedDesignCol::Generated(gen_col) => {
+                    design_cols.push(DesignColumn::Generated(gen_col));
+                }
+            }
+        }
+        let owned_label = label.map_or_else(|| format!("ols_columns[{col_idx}]"), str::to_owned);
+        let est = py
+            .detach(|| {
+                OlsModel::estimate_columns(&self.rows, &design_cols, y_slice, col_idx, &owned_label)
+            })
             .map_err(so_err_to_py)?;
         Ok(PyEstimate { inner: est })
     }
@@ -1617,6 +1986,310 @@ impl PyEstimate {
 }
 
 // ============================================================================
+// Multi-stage handles: OlsStage, LogitStage, GeneratedColumn
+// ============================================================================
+
+/// Immutable first-stage full-rank OLS provider backed exclusively by Rust state.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "OlsStage",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyOlsStage {
+    inner: OlsStage,
+}
+
+#[pymethods]
+impl PyOlsStage {
+    #[getter]
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    #[getter]
+    fn n_selected(&self) -> usize {
+        self.inner.rows().len()
+    }
+
+    #[getter]
+    fn n_root(&self) -> usize {
+        self.inner.rows().n_root()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.coefficients())
+    }
+
+    #[getter]
+    fn predictor_columns(&self) -> Option<Vec<String>> {
+        self.inner
+            .predictor_columns()
+            .map(|cols| cols.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Return `True` if `self` and `other` refer to the exact same fitted OLS stage.
+    fn same_stage(&self, other: &Self) -> bool {
+        self.inner.same_stage(&other.inner)
+    }
+
+    /// Generate linear predictions on `sample` for design matrix `x`, preserving upstream
+    /// first-order uncertainty without refitting.
+    #[pyo3(signature = (sample, x))]
+    fn predict(
+        &self,
+        py: Python<'_>,
+        sample: &PySample,
+        x: &Bound<'_, PyAny>,
+    ) -> PyResult<PyGeneratedColumn> {
+        validate_numeric_py_input(x, "x")?;
+        let x_arr = Array2F64::extract(x)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let col = py
+            .detach(|| self.inner.predict(&sample.rows, x_ref))
+            .map_err(so_err_to_py)?;
+        Ok(PyGeneratedColumn { inner: col })
+    }
+
+    /// Generate linear predictions on `sample` from a formula-fitted stage, verifying ID
+    /// alignment and validating only the required predictor columns (supporting counterfactual
+    /// tables that omit the Stage-1 response column).
+    #[pyo3(signature = (sample, *, data = None, r#where = None, unit = None))]
+    fn predict_table(
+        &self,
+        py: Python<'_>,
+        sample: &PySample,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyGeneratedColumn> {
+        let (raw_table, subset, ucol) = sample.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let col = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &sample.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                self.inner
+                    .predict_table(&active_rows, &active_table.as_view())
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyGeneratedColumn { inner: col })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "OlsStage(label={:?}, n_selected={}, n_features={})",
+            self.inner.label(),
+            self.inner.rows().len(),
+            self.inner.n_features()
+        )
+    }
+}
+
+/// Immutable first-stage canonical Bernoulli logistic regression provider backed exclusively
+/// by Rust state.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "LogitStage",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyLogitStage {
+    inner: LogitStage,
+}
+
+#[pymethods]
+impl PyLogitStage {
+    #[getter]
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    #[getter]
+    fn n_selected(&self) -> usize {
+        self.inner.rows().len()
+    }
+
+    #[getter]
+    fn n_root(&self) -> usize {
+        self.inner.rows().n_root()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.coefficients())
+    }
+
+    #[getter]
+    fn predictor_columns(&self) -> Option<Vec<String>> {
+        self.inner
+            .predictor_columns()
+            .map(|cols| cols.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Return `True` if `self` and `other` refer to the exact same fitted Logit stage.
+    fn same_stage(&self, other: &Self) -> bool {
+        self.inner.same_stage(&other.inner)
+    }
+
+    /// Generate predicted probabilities on `sample` for observed or counterfactual design
+    /// matrix `x`, preserving upstream first-order uncertainty without refitting.
+    #[pyo3(signature = (sample, x))]
+    fn predict(
+        &self,
+        py: Python<'_>,
+        sample: &PySample,
+        x: &Bound<'_, PyAny>,
+    ) -> PyResult<PyGeneratedColumn> {
+        validate_numeric_py_input(x, "x")?;
+        let x_arr = Array2F64::extract(x)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let col = py
+            .detach(|| self.inner.predict(&sample.rows, x_ref))
+            .map_err(so_err_to_py)?;
+        Ok(PyGeneratedColumn { inner: col })
+    }
+
+    /// Generate predicted probabilities on `sample` from a formula-fitted stage, verifying ID
+    /// alignment and validating only the required predictor columns (supporting counterfactual
+    /// tables that omit the Stage-1 binary response column).
+    #[pyo3(signature = (sample, *, data = None, r#where = None, unit = None))]
+    fn predict_table(
+        &self,
+        py: Python<'_>,
+        sample: &PySample,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyGeneratedColumn> {
+        let (raw_table, subset, ucol) = sample.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let col = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    &sample.rows,
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                self.inner
+                    .predict_table(&active_rows, &active_table.as_view())
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyGeneratedColumn { inner: col })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LogitStage(label={:?}, n_selected={}, n_features={})",
+            self.inner.label(),
+            self.inner.rows().len(),
+            self.inner.n_features()
+        )
+    }
+}
+
+/// Immutable generated prediction column carrying values aligned to its evaluation `Rows`
+/// together with its upstream reverse-mode first-order pullback handle.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "GeneratedColumn",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyGeneratedColumn {
+    inner: GeneratedColumn,
+}
+
+#[pymethods]
+impl PyGeneratedColumn {
+    #[getter]
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    #[getter]
+    fn n_selected(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[getter]
+    fn n_root(&self) -> usize {
+        self.inner.rows().n_root()
+    }
+
+    #[getter]
+    fn values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.values())
+    }
+
+    #[getter]
+    fn has_two_part(&self) -> bool {
+        self.inner.values_lo().is_some()
+    }
+
+    #[getter]
+    fn err_bound(&self) -> f64 {
+        self.inner.err_bound()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Compute the composable sample mean of this generated prediction column, propagating
+    /// both evaluation-sample variation and Stage-1 parameter uncertainty.
+    fn mean(&self, py: Python<'_>) -> PyResult<PyEstimate> {
+        let est = py
+            .detach(|| stats_mean_generated(&self.inner))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Compute the composable mean residual `mean(y - self)` against aligned 1D array `y`,
+    /// propagating upstream Stage-1 parameter uncertainty.
+    #[pyo3(signature = (y))]
+    fn residual_mean_values(&self, py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        let y_arr = Array1F64::extract(y)?;
+        let y_slice = y_arr.as_slice()?;
+        let est = py
+            .detach(|| residual_mean_estimate(&self.inner, y_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GeneratedColumn(label={:?}, n_selected={}, n_root={})",
+            self.inner.label(),
+            self.inner.len(),
+            self.inner.rows().n_root()
+        )
+    }
+}
+
+// ============================================================================
 // Module-level constructors & registration
 // ============================================================================
 
@@ -1678,9 +2351,32 @@ fn sample_from_ids(
     })
 }
 
+/// Compute the composable sample mean of a [`GeneratedColumn`], propagating upstream
+/// first-order Stage-1 uncertainty alongside evaluation-sample variation.
+#[pyfunction]
+#[pyo3(signature = (predicted))]
+fn mean_generated(py: Python<'_>, predicted: &PyGeneratedColumn) -> PyResult<PyEstimate> {
+    predicted.mean(py)
+}
+
+/// Compute the composable mean residual `mean(y - predicted)` against aligned 1D array `y`,
+/// propagating upstream first-order Stage-1 uncertainty.
+#[pyfunction]
+#[pyo3(signature = (predicted, y))]
+fn residual_mean_values(
+    py: Python<'_>,
+    predicted: &PyGeneratedColumn,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyEstimate> {
+    predicted.residual_mean_values(py, y)
+}
+
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "infer")?;
     sub.add_class::<PySample>()?;
+    sub.add_class::<PyOlsStage>()?;
+    sub.add_class::<PyLogitStage>()?;
+    sub.add_class::<PyGeneratedColumn>()?;
     sub.add_class::<PyEstimate>()?;
     sub.add_class::<PyConfInt>()?;
     sub.add_class::<PyDenominatorCheck>()?;
@@ -1689,6 +2385,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyExplanation>()?;
     sub.add_function(wrap_pyfunction!(sample, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_from_ids, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mean_generated, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(residual_mean_values, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }

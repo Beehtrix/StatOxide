@@ -2,6 +2,9 @@
 
 from typing import Any
 
+import numpy as np
+from numpy.typing import NDArray
+
 class ConfInt:
     """Pointwise two-sided normal confidence interval."""
 
@@ -159,6 +162,77 @@ class Estimate:
     def __truediv__(self, rhs: Estimate | float) -> Estimate: ...
     def __rtruediv__(self, lhs: float) -> Estimate: ...
 
+class GeneratedColumn:
+    """Immutable generated prediction column bound to an upstream first-order pullback."""
+
+    @property
+    def label(self) -> str: ...
+    @property
+    def n_selected(self) -> int: ...
+    @property
+    def n_root(self) -> int: ...
+    @property
+    def values(self) -> NDArray[np.float64]: ...
+    @property
+    def has_two_part(self) -> bool: ...
+    @property
+    def err_bound(self) -> float: ...
+    def __len__(self) -> int: ...
+    def mean(self) -> Estimate: ...
+    def residual_mean_values(self, y: Any) -> Estimate: ...
+
+class OlsStage:
+    """Immutable first-stage full-rank OLS provider backed by Rust state."""
+
+    @property
+    def label(self) -> str: ...
+    @property
+    def n_selected(self) -> int: ...
+    @property
+    def n_root(self) -> int: ...
+    @property
+    def n_features(self) -> int: ...
+    @property
+    def coefficients(self) -> NDArray[np.float64]: ...
+    @property
+    def predictor_columns(self) -> list[str] | None: ...
+    def same_stage(self, other: OlsStage) -> bool: ...
+    def predict(self, sample: Sample, x: Any) -> GeneratedColumn: ...
+    def predict_table(
+        self,
+        sample: Sample,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+    ) -> GeneratedColumn: ...
+
+class LogitStage:
+    """Immutable first-stage canonical Bernoulli logistic regression provider."""
+
+    @property
+    def label(self) -> str: ...
+    @property
+    def n_selected(self) -> int: ...
+    @property
+    def n_root(self) -> int: ...
+    @property
+    def n_features(self) -> int: ...
+    @property
+    def coefficients(self) -> NDArray[np.float64]: ...
+    @property
+    def predictor_columns(self) -> list[str] | None: ...
+    def same_stage(self, other: LogitStage) -> bool: ...
+    def predict(self, sample: Sample, x: Any) -> GeneratedColumn: ...
+    def predict_table(
+        self,
+        sample: Sample,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+    ) -> GeneratedColumn: ...
+
 class Sample:
     """Root sample or row selection handle carrying private root identity."""
 
@@ -202,6 +276,40 @@ class Sample:
         unit: str | None = None,
     ) -> Estimate: ...
     def mean_values(self, y: Any) -> Estimate: ...
+    def fit_ols(
+        self,
+        formula: str,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+    ) -> OlsStage: ...
+    def fit_ols_xy(self, x: Any, y: Any, label: str = "ols_stage") -> OlsStage: ...
+    def fit_logit(
+        self,
+        formula: str,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+    ) -> LogitStage: ...
+    def fit_logit_xy(self, x: Any, y: Any, label: str = "logit_stage") -> LogitStage: ...
+    def residual_mean(
+        self,
+        predicted: GeneratedColumn,
+        column: str,
+        where: Any | None = None,
+        *,
+        data: Any | None = None,
+        unit: str | None = None,
+    ) -> Estimate: ...
+    def ols_columns(
+        self,
+        columns: Any,
+        y: Any,
+        term_index: int,
+        label: str | None = None,
+    ) -> Estimate: ...
     def from_contributions(
         self,
         value: float,
@@ -211,15 +319,22 @@ class Sample:
 
 def sample(data: Any, unit: str, cluster: str | None = None) -> Sample: ...
 def sample_from_ids(unit_ids: Any, cluster_ids: Any | None = None) -> Sample: ...
+def mean_generated(predicted: GeneratedColumn) -> Estimate: ...
+def residual_mean_values(predicted: GeneratedColumn, y: Any) -> Estimate: ...
 
 __all__ = [
     "ConfInt",
     "DenominatorCheck",
     "Estimate",
     "Explanation",
+    "GeneratedColumn",
     "Inference",
     "LeafInfo",
+    "LogitStage",
+    "OlsStage",
     "Sample",
+    "mean_generated",
+    "residual_mean_values",
     "sample",
     "sample_from_ids",
 ]

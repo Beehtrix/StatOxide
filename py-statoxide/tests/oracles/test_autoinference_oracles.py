@@ -802,3 +802,531 @@ result <- list(
         assert abs(est.value - r_ref["slope"]) < 1e-12
         assert abs(_infer_var(est, "hc0") - r_ref["var_hc0"]) < 1e-12
         assert abs(_infer_var(est, "cr0") - r_ref["var_cr0"]) < 1e-12
+
+
+def _extract_signed_contributions_via_polarization(
+    s_root: so.infer.Sample,
+    est: so.infer.Estimate,
+) -> np.ndarray:
+    """Recover root-aligned unit signed contributions via HC0 polarization (black-box oracle)."""
+    n_root = s_root.n_root
+    out = np.empty(n_root, dtype=np.float64)
+    v_est = _infer_var(est, "hc0")
+    for u in range(n_root):
+        basis = np.zeros(n_root, dtype=np.float64)
+        basis[u] = 1.0
+        probe = s_root.from_contributions(0.0, basis, label=f"e_{u}")
+        out[u] = 0.5 * (_infer_var(est + probe, "hc0") - v_est - 1.0)
+    return out
+
+
+def _dyadic48_oracle_data() -> dict[str, Any]:
+    """Closed-form 48-unit / 8-cluster exact-dyadic Logit fixture."""
+    n = 48
+    ids = np.array([100 + 7 * i for i in range(n)], dtype=np.int64)
+    cluster = np.array([i // 6 for i in range(n)], dtype=np.int64)
+    t = np.array([float((5 * i + (i // 6)) % 2) for i in range(n)], dtype=np.float64)
+    x1 = np.array([(((7 * i + 3) % 11) - 5) / 4.0 for i in range(n)], dtype=np.float64)
+    z = np.array([(((13 * i + 1) % 9) - 4) / 4.0 for i in range(n)], dtype=np.float64)
+    innov = np.array([(((19 * i + 7) % 13) - 6) / 4.0 for i in range(n)], dtype=np.float64)
+    y_bin = (-0.35 + 1.10 * t + 0.85 * x1 - 0.55 * z + innov > 0.0).astype(np.float64)
+    noise2 = np.array([(((11 * i + 2) % 7) - 3) / 8.0 for i in range(n)], dtype=np.float64)
+    y2 = 1.25 + 1.75 * y_bin - 0.50 * z + 0.25 * x1 + noise2
+
+    fit_idx = [i for i in range(n) if i % 7 != 2]
+    c_cf = [i for i in range(n) if i % 4 != 3]
+    cf_idx = c_cf[1::2] + list(reversed(c_cf[0::2]))
+    ols_idx = list(reversed([i for i in range(n) if i % 5 != 0]))
+    return {
+        "table": {
+            "id": ids,
+            "cluster": cluster,
+            "t": t,
+            "x1": x1,
+            "z": z,
+            "y_bin": y_bin,
+            "y2": y2,
+        },
+        "fit_idx": fit_idx,
+        "cf_idx": cf_idx,
+        "ols_idx": ols_idx,
+    }
+
+
+@requires_r_sandwich
+def test_oracle_phase2_multistage_ols_pipeline_vs_r_sandwich_and_statsmodels() -> None:
+    """Multi-stage OLS (residual_mean + 3-branch lift) vs live R stacked bread & statsmodels WLS FD."""
+    rng = np.random.default_rng(20261216)
+    n_clusters = 30
+    # Unbalanced cluster sizes summing to N = 240 (sizes 5..11)
+    sizes = [5 + (c % 7) for c in range(n_clusters)]
+    while sum(sizes) < 240:
+        sizes[sum(sizes) % n_clusters] += 1
+    while sum(sizes) > 240:
+        sizes[sum(sizes) % n_clusters] -= 1
+    n = sum(sizes)
+    assert n == 240
+
+    cluster = np.concatenate([np.full(sz, c, dtype=np.int64) for c, sz in enumerate(sizes)])
+    ids = np.arange(1000, 1000 + 3 * n, 3, dtype=np.int64)
+    u_x = rng.normal(size=n_clusters)[cluster]
+    u_d = rng.normal(size=n_clusters)[cluster]
+    u_y = rng.normal(size=n_clusters)[cluster]
+    t = (rng.uniform(size=n) < 0.5).astype(np.float64)
+    x1 = 0.6 * u_x + rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    z = 0.5 * u_x + rng.normal(size=n)
+    d = 2.4 + 0.9 * t + 1.1 * x1 - 0.7 * x2 + 0.8 * u_d + rng.normal(scale=0.9, size=n)
+    y = 1.2 + 0.55 * d + 0.35 * z + 0.6 * u_y + rng.normal(scale=0.7, size=n)
+
+    fit_idx = [i for i in range(n) if i % 5 != 4]  # 80% = 192
+    res_idx = rng.permutation([i for i in range(n) if i % 3 != 0]).tolist()
+    a_idx = rng.permutation([i for i in range(n) if i % 4 != 0]).tolist()
+    b_idx = rng.permutation([i for i in range(n) if i % 4 != 1]).tolist()
+    m_idx = [i for i in range(n) if i % 2 == 0]
+
+    raw = {"id": ids, "g": cluster, "t": t, "x1": x1, "x2": x2, "z": z, "d": d, "y": y}
+    s = so.infer.sample(raw, unit="id", cluster="g")
+    s_fit = s.select(ids[fit_idx])
+    s_res = s.select(ids[res_idx])
+    s_a = s.select(ids[a_idx])
+    s_b = s.select(ids[b_idx])
+    s_m = s.select(ids[m_idx])
+
+    stage1 = s_fit.fit_ols("d ~ t + x1 + x2")
+    q_res = s_res.residual_mean(stage1.predict_table(s_res), "d")
+    p_a = stage1.predict_table(s_a)
+    p_b = stage1.predict_table(s_b)
+    p_m = stage1.predict_table(s_m)
+
+    est_a = s_a.ols_columns([np.ones(len(a_idx)), p_a, z[a_idx]], y[a_idx], 1, label="a")
+    est_b = s_b.ols_columns([np.ones(len(b_idx)), p_b, z[b_idx]], y[b_idx], 1, label="b")
+    est_m = so.infer.mean_generated(p_m)
+    est_lift = (est_b - est_a) / est_m
+
+    # Oracle 1: Live R `stats::lm` + exact 12x12 stacked asymmetric M-estimation bread solve.
+    with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as tf:
+        csv_path = tf.name
+        pd.DataFrame(raw).to_csv(tf, index=False)
+    try:
+        r_fit = ",".join(str(i + 1) for i in fit_idx)
+        r_res = ",".join(str(i + 1) for i in res_idx)
+        r_a = ",".join(str(i + 1) for i in a_idx)
+        r_b = ",".join(str(i + 1) for i in b_idx)
+        r_m = ",".join(str(i + 1) for i in m_idx)
+        r_ref = _run_r_json(
+            f"""
+library(sandwich)
+df <- read.csv("{csv_path}")
+N <- nrow(df)
+fit_idx <- c({r_fit})
+res_idx <- c({r_res})
+a_idx <- c({r_a})
+b_idx <- c({r_b})
+m_idx <- c({r_m})
+
+fit1 <- lm(d ~ t + x1 + x2, data = df[fit_idx, ])
+beta1 <- unname(coef(fit1))
+X_all <- cbind(1, df$t, df$x1, df$x2)
+p_all <- as.numeric(X_all %*% beta1)
+
+q_hat <- mean(df$d[res_idx] - p_all[res_idx])
+fit_a <- lm(y ~ p + z, data = data.frame(y = df$y[a_idx], p = p_all[a_idx], z = df$z[a_idx]))
+fit_b <- lm(y ~ p + z, data = data.frame(y = df$y[b_idx], p = p_all[b_idx], z = df$z[b_idx]))
+ga <- unname(coef(fit_a))
+gb <- unname(coef(fit_b))
+m_hat <- mean(p_all[m_idx])
+lift_hat <- (gb[2] - ga[2]) / m_hat
+
+# Assemble 12xN score matrix Psi and 12x12 block lower-triangular asymmetric bread B = -dPsi/dtheta
+Psi <- matrix(0, nrow = 12L, ncol = N)
+XF <- X_all[fit_idx, , drop = FALSE]
+r1 <- df$d[fit_idx] - p_all[fit_idx]
+Psi[1:4, fit_idx] <- t(XF * r1)
+Psi[5, res_idx] <- df$d[res_idx] - p_all[res_idx] - q_hat
+
+Wa <- cbind(1, p_all[a_idx], df$z[a_idx])
+ea <- df$y[a_idx] - as.numeric(Wa %*% ga)
+Psi[6:8, a_idx] <- t(Wa * ea)
+
+Wb <- cbind(1, p_all[b_idx], df$z[b_idx])
+eb <- df$y[b_idx] - as.numeric(Wb %*% gb)
+Psi[9:11, b_idx] <- t(Wb * eb)
+
+Psi[12, m_idx] <- p_all[m_idx] - m_hat
+
+B <- matrix(0, nrow = 12L, ncol = 12L)
+B[1:4, 1:4] <- crossprod(XF)
+B[5, 1:4] <- colSums(X_all[res_idx, , drop = FALSE])
+B[5, 5] <- length(res_idx)
+
+e2 <- c(0, 1, 0)
+Xa <- X_all[a_idx, , drop = FALSE]
+B[6:8, 1:4] <- ga[2] * crossprod(Wa, Xa) - outer(e2, as.numeric(crossprod(ea, Xa)))
+B[6:8, 6:8] <- crossprod(Wa)
+
+Xb <- X_all[b_idx, , drop = FALSE]
+B[9:11, 1:4] <- gb[2] * crossprod(Wb, Xb) - outer(e2, as.numeric(crossprod(eb, Xb)))
+B[9:11, 9:11] <- crossprod(Wb)
+
+B[12, 1:4] <- -colSums(X_all[m_idx, , drop = FALSE])
+B[12, 12] <- length(m_idx)
+
+C <- solve(B, Psi)
+c_q <- C[5, ]
+c_a <- C[7, ]
+c_b <- C[10, ]
+c_m <- C[12, ]
+c_lift <- (c_b - c_a) / m_hat - ((gb[2] - ga[2]) / (m_hat^2)) * c_m
+
+pack <- function(val, cc) {{
+  se_hc0 <- sqrt(sum(cc^2))
+  se_cr0 <- sqrt(sum(rowsum(cc, df$g, reorder = FALSE)^2))
+  z_cr0 <- val / se_cr0
+  log_p_cr0 <- log(2) + pnorm(abs(z_cr0), lower.tail = FALSE, log.p = TRUE)
+  p_cr0 <- 2 * pnorm(abs(z_cr0), lower.tail = FALSE)
+  z99 <- qnorm(0.995)
+  list(
+    point = val, se_hc0 = se_hc0, se_cr0 = se_cr0,
+    z_cr0 = z_cr0, p_cr0 = p_cr0, log_p_cr0 = log_p_cr0,
+    ci99_lo = val - z99 * se_cr0, ci99_hi = val + z99 * se_cr0
+  )
+}}
+
+result <- list(
+  q_res = pack(q_hat, c_q),
+  a = pack(ga[2], c_a),
+  b = pack(gb[2], c_b),
+  m = pack(m_hat, c_m),
+  lift = pack(lift_hat, c_lift)
+)
+"""
+        )
+    finally:
+        os.unlink(csv_path)
+
+    for key, est in (
+        ("q_res", q_res),
+        ("a", est_a),
+        ("b", est_b),
+        ("m", est_m),
+        ("lift", est_lift),
+    ):
+        ref = r_ref[key]
+        h = est.infer("hc0")
+        c99 = est.infer("cr0", alpha=0.01)
+        assert h.status == "ok" and c99.status == "ok", key
+        assert h.std_error is not None and c99.std_error is not None
+        assert c99.statistic is not None and c99.p_value is not None
+        assert c99.log_p_value is not None and c99.conf_int is not None
+        assert math.isclose(h.estimate, ref["point"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(h.std_error, ref["se_hc0"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(c99.std_error, ref["se_cr0"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(c99.statistic, ref["z_cr0"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(c99.p_value, ref["p_cr0"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(c99.log_p_value, ref["log_p_cr0"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(c99.conf_int.lower, ref["ci99_lo"], rel_tol=1e-10, abs_tol=1e-12), key
+        assert math.isclose(c99.conf_int.upper, ref["ci99_hi"], rel_tol=1e-10, abs_tol=1e-12), key
+
+    # Oracle 2: Independent `statsmodels.WLS` central finite-difference case-weight refits (2N=480).
+    X_all = np.column_stack([np.ones(n), t, x1, x2])
+    eps = 3e-5
+
+    def _eval_pipeline_sm(weights: np.ndarray) -> tuple[float, float]:
+        beta1 = sm.WLS(d[fit_idx], X_all[fit_idx], weights=weights[fit_idx]).fit().params
+        p_all = X_all @ beta1
+        q_val = float(np.average(d[res_idx] - p_all[res_idx], weights=weights[res_idx]))
+        Wa = np.column_stack([np.ones(len(a_idx)), p_all[a_idx], z[a_idx]])
+        Wb = np.column_stack([np.ones(len(b_idx)), p_all[b_idx], z[b_idx]])
+        a_val = float(sm.WLS(y[a_idx], Wa, weights=weights[a_idx]).fit().params[1])
+        b_val = float(sm.WLS(y[b_idx], Wb, weights=weights[b_idx]).fit().params[1])
+        m_val = float(np.average(p_all[m_idx], weights=weights[m_idx]))
+        return q_val, (b_val - a_val) / m_val
+
+    c_fd_q = np.empty(n, dtype=np.float64)
+    c_fd_lift = np.empty(n, dtype=np.float64)
+    w_base = np.ones(n, dtype=np.float64)
+    for u in range(n):
+        w_base[u] = 1.0 + eps
+        qp, lp = _eval_pipeline_sm(w_base)
+        w_base[u] = 1.0 - eps
+        qm, lm = _eval_pipeline_sm(w_base)
+        w_base[u] = 1.0
+        c_fd_q[u] = (qp - qm) / (2.0 * eps)
+        c_fd_lift[u] = (lp - lm) / (2.0 * eps)
+
+    c_so_q = _extract_signed_contributions_via_polarization(s, q_res)
+    c_so_lift = _extract_signed_contributions_via_polarization(s, est_lift)
+    assert float(np.max(np.abs(c_so_q - c_fd_q))) <= 1e-9
+    assert float(np.max(np.abs(c_so_lift - c_fd_lift))) <= 1e-9
+
+    for est, c_fd in ((q_res, c_fd_q), (est_lift, c_fd_lift)):
+        fd_hc0 = float(np.sqrt(np.sum(c_fd**2)))
+        fd_cr0 = float(np.sqrt(np.sum(np.bincount(cluster, weights=c_fd) ** 2)))
+        assert math.isclose(est.infer("hc0").std_error or 0.0, fd_hc0, rel_tol=1e-9)
+        assert math.isclose(est.infer("cr0").std_error or 0.0, fd_cr0, rel_tol=1e-9)
+
+
+@requires_r_sandwich
+def test_oracle_phase2_logit_counterfactual_and_stage2_ols_vs_r_glm_and_statsmodels() -> None:
+    """Logit counterfactual ATE/RR & Stage-2 OLS vs live R glm/lm/sandwich & statsmodels GLM FD."""
+    # Workload A: Deterministic Dyadic48 across all 4 tabular containers + statsmodels GLM FD.
+    d48 = _dyadic48_oracle_data()
+
+    # Workload B: Seeded N=200, G=25 unbalanced-cluster dataset.
+    rng = np.random.default_rng(20260228)
+    g25 = 25
+    sizes = [6 + (c % 5) for c in range(g25)]
+    while sum(sizes) < 200:
+        sizes[sum(sizes) % g25] += 1
+    while sum(sizes) > 200:
+        sizes[sum(sizes) % g25] -= 1
+    n200 = sum(sizes)
+    assert n200 == 200
+    cl200 = np.concatenate([np.full(sz, c, dtype=np.int64) for c, sz in enumerate(sizes)])
+    ids200 = np.arange(500, 500 + 2 * n200, 2, dtype=np.int64)
+    uc_x = rng.normal(size=g25)[cl200]
+    uc_y = rng.normal(size=g25)[cl200]
+    x1_200 = 0.6 * uc_x + rng.normal(scale=0.8, size=n200)
+    z_200 = 0.5 * uc_x + rng.normal(scale=0.8, size=n200)
+    t_200 = (0.4 * x1_200 + rng.normal(size=n200) > 0.0).astype(np.float64)
+    p_true = 1.0 / (1.0 + np.exp(-(-0.4 + 1.15 * t_200 + 0.9 * x1_200 - 0.65 * z_200)))
+    xi = math.sqrt(0.5) * uc_y + math.sqrt(0.5) * rng.normal(size=n200)
+    yb_200 = (sp_stats.norm.cdf(xi) < p_true).astype(np.float64)
+    y2_200 = 1.1 + 1.8 * yb_200 - 0.45 * z_200 + 0.5 * uc_y + rng.normal(scale=0.6, size=n200)
+    d200 = {
+        "table": {
+            "id": ids200,
+            "cluster": cl200,
+            "t": t_200,
+            "x1": x1_200,
+            "z": z_200,
+            "y_bin": yb_200,
+            "y2": y2_200,
+        },
+        "fit_idx": [i for i in range(n200) if i % 6 != 5],
+        "cf_idx": rng.permutation([i for i in range(n200) if i % 5 != 0]).tolist(),
+        "ols_idx": rng.permutation([i for i in range(n200) if i % 5 != 1]).tolist(),
+    }
+
+    for label_w, ds in (("dyadic48", d48), ("n200_g25", d200)):
+        raw = ds["table"]
+        fit_idx = ds["fit_idx"]
+        cf_idx = ds["cf_idx"]
+        ols_idx = ds["ols_idx"]
+        ids = raw["id"]
+
+        # Oracle 1: Live R `stats::glm(..., family=binomial())` + `stats::lm` + `sandwich::vcovCL`.
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as tf:
+            csv_path = tf.name
+            pd.DataFrame(raw).to_csv(tf, index=False)
+        try:
+            r_fit = ",".join(str(i + 1) for i in fit_idx)
+            r_cf = ",".join(str(i + 1) for i in cf_idx)
+            r_ols = ",".join(str(i + 1) for i in ols_idx)
+            r_ref = _run_r_json(
+                f"""
+library(sandwich)
+df <- read.csv("{csv_path}")
+N <- nrow(df)
+fit_idx <- c({r_fit})
+cf_idx <- c({r_cf})
+ols_idx <- c({r_ols})
+
+fit_g <- glm(
+  y_bin ~ t + x1 + z,
+  data = df[fit_idx, ],
+  family = binomial(link = "logit"),
+  control = glm.control(epsilon = 1e-13, maxit = 100)
+)
+beta <- unname(coef(fit_g))
+X_all <- cbind(1, df$t, df$x1, df$z)
+X_F <- X_all[fit_idx, , drop = FALSE]
+mu_F <- plogis(as.numeric(X_F %*% beta))
+w_F <- mu_F * (1 - mu_F)
+
+X_cf1 <- X_all[cf_idx, , drop = FALSE]; X_cf1[, 2] <- 1
+X_cf0 <- X_all[cf_idx, , drop = FALSE]; X_cf0[, 2] <- 0
+p1 <- plogis(as.numeric(X_cf1 %*% beta)); v1 <- p1 * (1 - p1)
+p0 <- plogis(as.numeric(X_cf0 %*% beta)); v0 <- p0 * (1 - p0)
+mu1_hat <- mean(p1); mu0_hat <- mean(p0)
+ate_hat <- mu1_hat - mu0_hat
+rr_hat <- mu1_hat / mu0_hat
+
+X_ols <- X_all[ols_idx, , drop = FALSE]
+p_ols <- plogis(as.numeric(X_ols %*% beta)); v_ols <- p_ols * (1 - p_ols)
+fit_s2 <- lm(y2 ~ p_hat + z, data = data.frame(y2 = df$y2[ols_idx], p_hat = p_ols, z = df$z[ols_idx]))
+gamma <- unname(coef(fit_s2))
+W <- cbind(1, p_ols, df$z[ols_idx])
+e_s2 <- df$y2[ols_idx] - as.numeric(W %*% gamma)
+
+# 9xN stacked score matrix & 9x9 block lower-triangular asymmetric bread B
+Psi <- matrix(0, nrow = 9L, ncol = N)
+Psi[1:4, fit_idx] <- t(X_F * (df$y_bin[fit_idx] - mu_F))
+Psi[5, cf_idx] <- p1 - mu1_hat
+Psi[6, cf_idx] <- p0 - mu0_hat
+Psi[7:9, ols_idx] <- t(W * e_s2)
+
+B <- matrix(0, nrow = 9L, ncol = 9L)
+B[1:4, 1:4] <- crossprod(X_F, X_F * w_F)
+B[5, 1:4] <- -colSums(X_cf1 * v1)
+B[5, 5] <- length(cf_idx)
+B[6, 1:4] <- -colSums(X_cf0 * v0)
+B[6, 6] <- length(cf_idx)
+G_ols <- X_ols * v_ols
+e2 <- c(0, 1, 0)
+B[7:9, 1:4] <- gamma[2] * crossprod(W, G_ols) - outer(e2, as.numeric(crossprod(e_s2, G_ols)))
+B[7:9, 7:9] <- crossprod(W)
+
+C <- solve(B, Psi)
+c_ate <- C[5, ] - C[6, ]
+c_rr <- (C[5, ] - rr_hat * C[6, ]) / mu0_hat
+c_gp <- C[8, ]
+c_gz <- C[9, ]
+
+pack <- function(val, cc) {{
+  list(
+    point = val,
+    se_hc0 = sqrt(sum(cc^2)),
+    se_cr0 = sqrt(sum(rowsum(cc, df$cluster, reorder = FALSE)^2))
+  )
+}}
+
+# Frozen-Stage-1 sandwich::vcovCL negative control
+vc_frozen_cr0 <- vcovCL(
+  fit_s2,
+  cluster = df$cluster[ols_idx],
+  type = "HC0",
+  cadjust = FALSE,
+  fix = FALSE
+)
+
+result <- list(
+  beta = beta,
+  ate = pack(ate_hat, c_ate),
+  rr = pack(rr_hat, c_rr),
+  gamma_p = pack(gamma[2], c_gp),
+  gamma_z = pack(gamma[3], c_gz),
+  frozen_gp_se_cr0 = sqrt(unname(vc_frozen_cr0["p_hat", "p_hat"]))
+)
+"""
+            )
+        finally:
+            os.unlink(csv_path)
+
+        cf1_raw = {
+            "id": ids[cf_idx],
+            "t": np.ones(len(cf_idx), dtype=np.float64),
+            "x1": raw["x1"][cf_idx],
+            "z": raw["z"][cf_idx],
+        }
+        cf0_raw = {
+            "id": ids[cf_idx],
+            "t": np.zeros(len(cf_idx), dtype=np.float64),
+            "x1": raw["x1"][cf_idx],
+            "z": raw["z"][cf_idx],
+        }
+        for tbl_c, cf1_c, cf0_c in (
+            (raw, cf1_raw, cf0_raw),
+            (pd.DataFrame(raw), pd.DataFrame(cf1_raw), pd.DataFrame(cf0_raw)),
+            (pa.table(raw), pa.table(cf1_raw), pa.table(cf0_raw)),
+            (pl.DataFrame(raw), pl.DataFrame(cf1_raw), pl.DataFrame(cf0_raw)),
+        ):
+            s = so.infer.sample(tbl_c, unit="id", cluster="cluster")
+            s_fit = s.select(ids[fit_idx])
+            s_cf = s.select(ids[cf_idx])
+            s_ols = s.select(ids[ols_idx])
+
+            st = s_fit.fit_logit("y_bin ~ t + x1 + z")
+            assert np.allclose(st.coefficients, r_ref["beta"], rtol=1e-9, atol=1e-11), label_w
+            mu1 = st.predict_table(s_cf, data=cf1_c).mean()
+            mu0 = st.predict_table(s_cf, data=cf0_c).mean()
+            ate = mu1 - mu0
+            rr = mu1 / mu0
+            p_ols = st.predict_table(s_ols)
+            gp = s_ols.ols_columns(
+                [np.ones(len(ols_idx)), p_ols, raw["z"][ols_idx]], raw["y2"][ols_idx], 1
+            )
+            gz = s_ols.ols_columns(
+                [np.ones(len(ols_idx)), p_ols, raw["z"][ols_idx]], raw["y2"][ols_idx], 2
+            )
+
+            for key, est in (("ate", ate), ("rr", rr), ("gamma_p", gp), ("gamma_z", gz)):
+                ref = r_ref[key]
+                ih = est.infer("hc0")
+                ic = est.infer("cr0")
+                assert ih.status == "ok" and ic.status == "ok", f"{label_w}:{key}"
+                assert math.isclose(ih.estimate, ref["point"], rel_tol=1e-9, abs_tol=1e-11)
+                assert math.isclose(ih.std_error or 0.0, ref["se_hc0"], rel_tol=1e-8, abs_tol=1e-11)
+                assert math.isclose(ic.std_error or 0.0, ref["se_cr0"], rel_tol=1e-8, abs_tol=1e-11)
+
+            # Negative control: frozen-Stage-1 R sandwich::vcovCL disagrees materially from true CR0.
+            assert abs((gp.infer("cr0").std_error or 0.0) - r_ref["frozen_gp_se_cr0"]) > 1e-2
+
+    # Oracle 2: Independent `statsmodels.GLM` (`freq_weights`) + `sm.WLS` central FD on Dyadic48.
+    raw48 = d48["table"]
+    fit48 = d48["fit_idx"]
+    cf48 = d48["cf_idx"]
+    ols48 = d48["ols_idx"]
+    X48 = np.column_stack([np.ones(48), raw48["t"], raw48["x1"], raw48["z"]])
+    X_cf1_48 = X48[cf48].copy()
+    X_cf1_48[:, 1] = 1.0
+    X_cf0_48 = X48[cf48].copy()
+    X_cf0_48[:, 1] = 0.0
+
+    def _eval_logit_sm(weights: np.ndarray) -> tuple[float, float, float]:
+        beta = (
+            sm.GLM(
+                raw48["y_bin"][fit48],
+                X48[fit48],
+                family=sm.families.Binomial(),
+                freq_weights=weights[fit48],
+            )
+            .fit(tol=1e-13, maxiter=100)
+            .params
+        )
+        p1 = 1.0 / (1.0 + np.exp(-(X_cf1_48 @ beta)))
+        p0 = 1.0 / (1.0 + np.exp(-(X_cf0_48 @ beta)))
+        mu1_v = float(np.average(p1, weights=weights[cf48]))
+        mu0_v = float(np.average(p0, weights=weights[cf48]))
+        p_o = 1.0 / (1.0 + np.exp(-(X48[ols48] @ beta)))
+        W_o = np.column_stack([np.ones(len(ols48)), p_o, raw48["z"][ols48]])
+        gp_v = float(sm.WLS(raw48["y2"][ols48], W_o, weights=weights[ols48]).fit().params[1])
+        return mu1_v - mu0_v, mu1_v / mu0_v, gp_v
+
+    eps = 1e-6
+    w48 = np.ones(48, dtype=np.float64)
+    fd_ate = np.empty(48, dtype=np.float64)
+    fd_rr = np.empty(48, dtype=np.float64)
+    fd_gp = np.empty(48, dtype=np.float64)
+    for u in range(48):
+        w48[u] = 1.0 + eps
+        ap, rp, gp_p = _eval_logit_sm(w48)
+        w48[u] = 1.0 - eps
+        am, rm, gp_m = _eval_logit_sm(w48)
+        w48[u] = 1.0
+        fd_ate[u] = (ap - am) / (2.0 * eps)
+        fd_rr[u] = (rp - rm) / (2.0 * eps)
+        fd_gp[u] = (gp_p - gp_m) / (2.0 * eps)
+
+    s48 = so.infer.sample(raw48, unit="id", cluster="cluster")
+    st48 = s48.select(raw48["id"][fit48]).fit_logit_xy(X48[fit48], raw48["y_bin"][fit48])
+    s_cf48 = s48.select(raw48["id"][cf48])
+    s_ols48 = s48.select(raw48["id"][ols48])
+    mu1_48 = st48.predict(s_cf48, X_cf1_48).mean()
+    mu0_48 = st48.predict(s_cf48, X_cf0_48).mean()
+    ate_48 = mu1_48 - mu0_48
+    rr_48 = mu1_48 / mu0_48
+    gp_48 = s_ols48.ols_columns(
+        [np.ones(len(ols48)), st48.predict(s_ols48, X48[ols48]), raw48["z"][ols48]],
+        raw48["y2"][ols48],
+        1,
+    )
+
+    for est, c_fd in ((ate_48, fd_ate), (rr_48, fd_rr), (gp_48, fd_gp)):
+        c_so = _extract_signed_contributions_via_polarization(s48, est)
+        assert float(np.max(np.abs(c_so - c_fd))) <= 1e-8
+        fd_hc0 = float(np.sqrt(np.sum(c_fd**2)))
+        fd_cr0 = float(np.sqrt(np.sum(np.bincount(raw48["cluster"], weights=c_fd) ** 2)))
+        assert math.isclose(est.infer("hc0").std_error or 0.0, fd_hc0, rel_tol=1e-8)
+        assert math.isclose(est.infer("cr0").std_error or 0.0, fd_cr0, rel_tol=1e-8)

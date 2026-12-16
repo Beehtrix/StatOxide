@@ -1954,3 +1954,190 @@ mod phase2b {
         );
     }
 }
+
+#[cfg(all(
+    feature = "infer",
+    feature = "stats",
+    feature = "reg",
+    feature = "linalg"
+))]
+mod phase2e_prelude {
+    use std::sync::Arc;
+
+    use statoxide::prelude::*;
+
+    struct PreludeZeroPullback {
+        rows: Rows,
+        stage_id: StageIdentity,
+    }
+
+    impl UpstreamPullback for PreludeZeroPullback {
+        fn pullback(&self, adjoint: &[f64]) -> SoResult<Estimate> {
+            let signed = vec![0.0; self.rows.len().min(adjoint.len()).max(self.rows.len())];
+            Estimate::from_upstream_pullback(&self.rows, &self.stage_id, &signed, "prelude_ext")
+        }
+    }
+
+    #[test]
+    fn phase2e_prelude_reexports_and_stage_helpers_smoke() {
+        let ids: [i64; 8] = [41, 9, 70, 18, 23, 88, 4, 55];
+        let site: [i64; 8] = [8, 8, 2, 2, 7, 7, 3, 3];
+        let t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+        let x1 = [-1.5, -0.5, 0.5, 1.5, -1.0, 0.0, 1.0, 2.0];
+        let y_lin = [4.0, 5.0, 8.0, 9.0, 6.0, 10.0, 10.0, 12.0];
+        let y_bin = [0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+
+        let sample = Sample::new(&ids, Some(&site)).unwrap();
+        let rows = sample.rows();
+        let table = Table::from_columns([
+            ("id", OwnedColumn::I64(ids.to_vec())),
+            ("site", OwnedColumn::I64(site.to_vec())),
+            ("t", OwnedColumn::F64(t.to_vec())),
+            ("x1", OwnedColumn::F64(x1.to_vec())),
+            ("y_lin", OwnedColumn::F64(y_lin.to_vec())),
+            ("y_bin", OwnedColumn::F64(y_bin.to_vec())),
+        ])
+        .unwrap();
+
+        // 1. OlsStage formula & array constructors + same_stage + predictor_columns
+        let ols_f: OlsStage =
+            OlsModel::fit_stage_formula(&rows, &table.as_view(), "y_lin ~ t + x1").unwrap();
+        let ols_f_clone = ols_f.clone();
+        let ols_f_refit =
+            OlsModel::fit_stage_formula(&rows, &table.as_view(), "y_lin ~ t + x1").unwrap();
+        assert!(ols_f.same_stage(&ols_f_clone));
+        assert!(!ols_f.same_stage(&ols_f_refit));
+        assert_eq!(ols_f.predictor_columns(), Some(vec!["t", "x1"]));
+
+        let x_mat = Mat::from_fn(8, 3, |i, j| match j {
+            0 => 1.0,
+            1 => t[i],
+            _ => x1[i],
+        });
+        let ols_xy: OlsStage =
+            OlsModel::fit_stage(&rows, x_mat.as_ref(), &y_lin, "ols_xy").unwrap();
+        assert!(ols_xy.same_stage(&ols_xy.clone()));
+        assert!(!ols_xy.same_stage(&ols_f));
+        assert_eq!(ols_xy.predictor_columns(), None);
+
+        // 2. LogitStage formula & array constructors + same_stage + predictor_columns
+        let logit_f: LogitStage =
+            LogitModel::fit_stage_formula(&rows, &table.as_view(), "y_bin ~ t + x1").unwrap();
+        let logit_f_clone = logit_f.clone();
+        let logit_f_refit =
+            LogitModel::fit_stage_formula(&rows, &table.as_view(), "y_bin ~ t + x1").unwrap();
+        assert!(logit_f.same_stage(&logit_f_clone));
+        assert!(!logit_f.same_stage(&logit_f_refit));
+        assert_eq!(logit_f.predictor_columns(), Some(vec!["t", "x1"]));
+
+        let logit_xy: LogitStage =
+            LogitModel::fit_stage(&rows, x_mat.as_ref(), &y_bin, "logit_xy").unwrap();
+        assert_eq!(logit_xy.predictor_columns(), None);
+
+        // 3. GeneratedColumn, mean_generated, residual_mean_estimate, residual_mean_table, DesignColumn
+        let pred_ols: GeneratedColumn = ols_f.predict_table(&rows, &table.as_view()).unwrap();
+        let pred_logit: GeneratedColumn = logit_f.predict_table(&rows, &table.as_view()).unwrap();
+        let m_ols = mean_generated(&pred_ols).unwrap();
+        let r_ols_vec = residual_mean_estimate(&pred_ols, &y_lin).unwrap();
+        let r_ols_tbl = residual_mean_table(&pred_ols, &table.as_view(), "y_lin").unwrap();
+        assert!((r_ols_vec.value() - r_ols_tbl.value()).abs() <= 1e-15);
+
+        let ones = [1.0; 8];
+        let s2 = OlsModel::estimate_columns(
+            &rows,
+            &[
+                DesignColumn::Fixed(&ones),
+                DesignColumn::Generated(&pred_logit),
+            ],
+            &y_lin,
+            1,
+            "s2_prelude",
+        )
+        .unwrap();
+        let hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+        assert_eq!(m_ols.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+        assert_eq!(s2.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+
+        // 4. StageIdentity & UpstreamPullback directly from prelude
+        let sid = StageIdentity::new();
+        assert!(sid.same_stage(&sid.clone()));
+        let ext_col = GeneratedColumn::new(
+            rows.clone(),
+            y_lin.to_vec(),
+            "ext_zero",
+            Arc::new(PreludeZeroPullback {
+                rows: rows.clone(),
+                stage_id: sid,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            mean_generated(&ext_col)
+                .unwrap()
+                .infer(&hc0)
+                .unwrap()
+                .status,
+            InferenceStatus::Ok
+        );
+
+        // 5. Lossy i64 (> ±2^53) columns rejected loudly in fit_stage_formula and predict_table
+        //    (while exact ±2^53 integer values remain accepted).
+        let exact_lim: i64 = 1_i64 << 53;
+        let lossy_pos: i64 = exact_lim + 1;
+        let lossy_neg: i64 = -exact_lim - 1;
+
+        let tbl_exact_i64 = Table::from_columns([
+            ("id", OwnedColumn::I64(ids.to_vec())),
+            (
+                "x_exact",
+                OwnedColumn::I64(vec![exact_lim, -exact_lim, 0, 1, 2, -2, 3, -3]),
+            ),
+            ("y_bin", OwnedColumn::F64(y_bin.to_vec())),
+            ("y_lin", OwnedColumn::F64(y_lin.to_vec())),
+        ])
+        .unwrap();
+        assert!(
+            OlsModel::fit_stage_formula(&rows, &tbl_exact_i64.as_view(), "y_lin ~ x_exact").is_ok()
+        );
+
+        let tbl_lossy_x = Table::from_columns([
+            ("id", OwnedColumn::I64(ids.to_vec())),
+            ("t", OwnedColumn::F64(t.to_vec())),
+            ("x1", OwnedColumn::I64(vec![lossy_pos, 0, 1, 2, 3, 4, 5, 6])),
+            ("y_lin", OwnedColumn::F64(y_lin.to_vec())),
+            ("y_bin", OwnedColumn::F64(y_bin.to_vec())),
+        ])
+        .unwrap();
+        assert!(matches!(
+            OlsModel::fit_stage_formula(&rows, &tbl_lossy_x.as_view(), "y_lin ~ t + x1"),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LogitModel::fit_stage_formula(&rows, &tbl_lossy_x.as_view(), "y_bin ~ t + x1"),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ols_f.predict_table(&rows, &tbl_lossy_x.as_view()),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            logit_f.predict_table(&rows, &tbl_lossy_x.as_view()),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let tbl_lossy_y = Table::from_columns([
+            ("id", OwnedColumn::I64(ids.to_vec())),
+            ("t", OwnedColumn::F64(t.to_vec())),
+            ("x1", OwnedColumn::F64(x1.to_vec())),
+            (
+                "y_lossy",
+                OwnedColumn::I64(vec![lossy_neg, 1, 2, 3, 4, 5, 6, 7]),
+            ),
+        ])
+        .unwrap();
+        assert!(matches!(
+            OlsModel::fit_stage_formula(&rows, &tbl_lossy_y.as_view(), "y_lossy ~ t + x1"),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+}
