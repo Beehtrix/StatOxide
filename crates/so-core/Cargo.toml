@@ -14,8 +14,6 @@ keywords = ["statistics", "econometrics", "rng", "data", "statoxide"]
 
 [dependencies]
 indexmap.workspace = true
-rand.workspace = true
-rand_chacha.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

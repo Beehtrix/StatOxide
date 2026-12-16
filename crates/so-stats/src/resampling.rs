@@ -165,6 +165,97 @@ where
     Ok((sse / ((M_INNER - 1) as f64)).sqrt())
 }
 
+/// Compute Efron (1987) BCa confidence interval endpoints using exact mid-rank `p0`,
+/// scale-normalized leave-one-out jackknife acceleration `a`, and explicit pole guards.
+fn bca_endpoints(
+    estimate: f64,
+    replicates: &[f64],
+    sorted: &[f64],
+    leave_one_out: &[f64],
+    half_alpha: f64,
+) -> SoResult<(f64, f64)> {
+    let mut below = 0usize;
+    let mut equal = 0usize;
+    for &v in replicates {
+        if v < estimate {
+            below += 1;
+        } else if v == estimate {
+            equal += 1;
+        }
+    }
+    let p0 = ((below as f64) + 0.5 * (equal as f64)) / (replicates.len() as f64);
+    if !p0.is_finite() || p0 <= 0.0 || p0 >= 1.0 {
+        return Err(SoError::NumericalInstability(
+            "BCa bias-correction z0 is infinite because point estimate lies outside bootstrap replicate support"
+                .to_owned(),
+        ));
+    }
+    let z0 = norm_ppf(p0);
+    if !z0.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "BCa bias-correction z0 is non-finite".to_owned(),
+        ));
+    }
+
+    let loo_mean = mean_unchecked(leave_one_out);
+    let mut max_abs = 0.0_f64;
+    for &v in leave_one_out {
+        let d = (loo_mean - v).abs();
+        if !d.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "BCa jackknife influence difference is non-finite".to_owned(),
+            ));
+        }
+        if d > max_abs {
+            max_abs = d;
+        }
+    }
+    if max_abs <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "BCa jackknife influence variance is zero".to_owned(),
+        ));
+    }
+    let mut sum2 = NeumaierSum::new();
+    let mut sum3 = NeumaierSum::new();
+    for &v in leave_one_out {
+        // Direct division avoids `1.0 / max_abs` overflow to +Inf on subnormal LOO scales.
+        let u = (loo_mean - v) / max_abs;
+        let u2 = u * u;
+        sum2.add(u2);
+        sum3.add(u2 * u);
+    }
+    let s2 = sum2.sum();
+    if !s2.is_finite() || s2 <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "BCa jackknife influence variance is zero".to_owned(),
+        ));
+    }
+    let acc = sum3.sum() / (6.0 * s2 * s2.sqrt());
+    if !acc.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "BCa jackknife acceleration is non-finite".to_owned(),
+        ));
+    }
+
+    let z_lo = norm_ppf(half_alpha);
+    let z_hi = norm_ppf(1.0 - half_alpha);
+    let num_lo = z0 + z_lo;
+    let num_hi = z0 + z_hi;
+    let den_lo = 1.0 - acc * num_lo;
+    let den_hi = 1.0 - acc * num_hi;
+    if !den_lo.is_finite() || !den_hi.is_finite() || den_lo <= 0.0 || den_hi <= 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "BCa transformation pole crossed: 1 - a*(z0 + z_alpha) <= 0 (den_lo={den_lo:.4e}, den_hi={den_hi:.4e})"
+        )));
+    }
+    let p_lo = norm_cdf(z0 + num_lo / den_lo).clamp(0.0, 1.0);
+    let p_hi = norm_cdf(z0 + num_hi / den_hi).clamp(0.0, 1.0);
+    Ok((
+        quantile_sorted(sorted, p_lo, QuantileMethod::R7),
+        quantile_sorted(sorted, p_hi, QuantileMethod::R7),
+    ))
+}
+
 /// Deterministic Rayon-parallel nonparametric bootstrap confidence interval.
 ///
 /// Replicate `b` uses `SoRng::seed(seed).split_stream(b as u64)`, guaranteeing bitwise
@@ -175,7 +266,8 @@ where
 /// Returns [`SoError::InsufficientObservations`] if `data.len() < 2`,
 /// [`SoError::InvalidInput`] if `n_boot < 10` or `confidence_level` lies outside `(0, 1)`,
 /// [`SoError::NonFiniteInput`] on non-finite input, or [`SoError::NumericalInstability`] if
-/// `statistic` yields non-finite values.
+/// `statistic` yields non-finite values or BCa encounters an outside-hull `z0`, zero
+/// jackknife influence variance, or a crossed transformation pole `1 - a * (z0 + z) <= 0`.
 pub fn bootstrap_ci<F>(
     data: &[f64],
     statistic: F,
@@ -262,7 +354,7 @@ where
     let mut sorted = replicates.clone();
     sorted.sort_unstable_by(f64::total_cmp);
 
-    let (lo, hi) = if sorted[0] == sorted[n_boot - 1] {
+    let (lo, hi) = if sorted[0] == sorted[n_boot - 1] && sorted[0] == estimate {
         (estimate, estimate)
     } else {
         match method {
@@ -273,50 +365,17 @@ where
             BootstrapMethod::Basic => {
                 let q_lo = quantile_sorted(&sorted, half_alpha, QuantileMethod::R7);
                 let q_hi = quantile_sorted(&sorted, 1.0 - half_alpha, QuantileMethod::R7);
-                (2.0 * estimate - q_hi, 2.0 * estimate - q_lo)
+                (estimate + (estimate - q_hi), estimate + (estimate - q_lo))
             }
             BootstrapMethod::Bca => {
-                let below = replicates.iter().filter(|&&v| v < estimate).count() as f64;
-                let bf = n_boot as f64;
-                let prop = (below / bf).clamp(0.5 / bf, 1.0 - 0.5 / bf);
-                let z0 = norm_ppf(prop);
-
                 let jk = jackknife(data, &statistic)?;
-                let loo_mean = mean_unchecked(&jk.leave_one_out);
-                let mut sum2 = NeumaierSum::new();
-                let mut sum3 = NeumaierSum::new();
-                for &v in &jk.leave_one_out {
-                    let d = loo_mean - v;
-                    let d2 = d * d;
-                    sum2.add(d2);
-                    sum3.add(d2 * d);
-                }
-                let s2 = sum2.sum();
-                let acc = if s2 > 0.0 {
-                    sum3.sum() / (6.0 * s2 * s2.sqrt())
-                } else {
-                    0.0
-                };
-
-                let adj_alpha = |z: f64| -> f64 {
-                    let num = z0 + z;
-                    let den = 1.0 - acc * num;
-                    if den.abs() <= 1e-12 {
-                        norm_cdf(z0 + z)
-                    } else {
-                        norm_cdf(z0 + num / den)
-                    }
-                };
-                let z_lo = norm_ppf(half_alpha);
-                let z_hi = norm_ppf(1.0 - half_alpha);
-                let a1 = adj_alpha(z_lo);
-                let a2 = adj_alpha(z_hi);
-                let p_lo = a1.min(a2).clamp(0.0, 1.0);
-                let p_hi = a1.max(a2).clamp(0.0, 1.0);
-                (
-                    quantile_sorted(&sorted, p_lo, QuantileMethod::R7),
-                    quantile_sorted(&sorted, p_hi, QuantileMethod::R7),
-                )
+                bca_endpoints(
+                    estimate,
+                    &replicates,
+                    &sorted,
+                    &jk.leave_one_out,
+                    half_alpha,
+                )?
             }
             BootstrapMethod::Studentized => {
                 let se_hat = jackknife(data, &statistic)?.std_error;
@@ -333,7 +392,7 @@ where
         }
     };
 
-    let conf_int = ConfInt::new(lo.min(hi), lo.max(hi), confidence_level)?;
+    let conf_int = ConfInt::new(lo, hi, confidence_level)?;
     Ok(BootstrapResult {
         estimate,
         bias,
@@ -567,5 +626,227 @@ mod tests {
         )
         .unwrap();
         assert!(pc.p_value < 0.01);
+    }
+
+    #[test]
+    fn bca_rejects_n60_pole_crossing_with_finite_z0() {
+        // n = 60 single-outlier fixture achieving extremal jackknife skewness a ~ 0.1624:
+        // paired with a positively median-biased quadratic functional, 0 < p0 < 1 (finite z0)
+        // yet 1 - a * (z0 + z_{0.9995}) <= 0 crosses the BCa transformation pole.
+        let mut rng = SoRng::seed(9);
+        let mut x_pole: Vec<f64> = (0..60)
+            .map(|_| 1.0 + 200.0 * rng.standard_normal())
+            .collect();
+        x_pole[59] = 1.0e6;
+        let m_full = mean_unchecked(&x_pole);
+
+        let quadratic_biased_stat = |s: &[f64]| {
+            let mb = mean_unchecked(s);
+            let diff = mb - m_full;
+            mb - 80_000.0 * (diff * diff) / m_full
+        };
+
+        // First verify via Percentile on identical draws that 0 < p0 < 1 strictly (finite z0).
+        let perc = bootstrap_ci(
+            &x_pole,
+            quadratic_biased_stat,
+            2000,
+            0.999,
+            BootstrapMethod::Percentile,
+            55,
+        )
+        .expect("percentile CI succeeds on pole fixture");
+        let below = perc
+            .replicates
+            .iter()
+            .filter(|&&v| v < perc.estimate)
+            .count();
+        let equal = perc
+            .replicates
+            .iter()
+            .filter(|&&v| v == perc.estimate)
+            .count();
+        let p0 = ((below as f64) + 0.5 * (equal as f64)) / (perc.replicates.len() as f64);
+        assert!(
+            p0 > 0.0 && p0 < 1.0,
+            "fixture must have finite z0 (0 < p0 < 1), got p0={p0}"
+        );
+
+        let err = bootstrap_ci(
+            &x_pole,
+            quadratic_biased_stat,
+            2000,
+            0.999,
+            BootstrapMethod::Bca,
+            55,
+        )
+        .expect_err("BCa must reject pole crossing instead of inverting endpoints");
+        match err {
+            SoError::NumericalInstability(msg) => {
+                assert!(
+                    msg.contains("pole crossed"),
+                    "expected pole-crossing diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected NumericalInstability for BCa pole crossing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bca_rejects_outside_hull_estimate_and_zero_jackknife_variance() {
+        let mut rng = SoRng::seed(19);
+        let x: Vec<f64> = (0..60).map(|_| rng.standard_normal()).collect();
+        let m_full = mean_unchecked(&x);
+
+        // Outside-hull below: t0 = 0 < t* for every replicate (p0 == 0 -> z0 = -inf).
+        let sq_dev = |s: &[f64]| {
+            let d = mean_unchecked(s) - m_full;
+            d * d
+        };
+        let err_lo = bootstrap_ci(&x, sq_dev, 500, 0.95, BootstrapMethod::Bca, 55)
+            .expect_err("BCa must reject p0 == 0 without silent clamping");
+        match err_lo {
+            SoError::NumericalInstability(msg) => {
+                assert!(
+                    msg.contains("z0 is infinite"),
+                    "expected infinite-z0 diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected NumericalInstability for p0 == 0, got {other:?}"),
+        }
+
+        // Outside-hull above: t0 = 0 > t* for every replicate (p0 == 1 -> z0 = +inf).
+        let neg_sq_dev = |s: &[f64]| {
+            let d = mean_unchecked(s) - m_full;
+            -(d * d)
+        };
+        let err_hi = bootstrap_ci(&x, neg_sq_dev, 500, 0.95, BootstrapMethod::Bca, 55)
+            .expect_err("BCa must reject p0 == 1 without silent clamping");
+        match err_hi {
+            SoError::NumericalInstability(msg) => {
+                assert!(
+                    msg.contains("z0 is infinite"),
+                    "expected infinite-z0 diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected NumericalInstability for p0 == 1, got {other:?}"),
+        }
+
+        // Zero jackknife influence variance: sample median on data with 3 central ties has
+        // identical LOO medians (5.0) while bootstrap replicates still vary across {1, 2, 5, 8, 9}.
+        let tied = [1.0, 2.0, 5.0, 5.0, 5.0, 8.0, 9.0];
+        let med_stat = |s: &[f64]| {
+            let mut v = s.to_vec();
+            v.sort_unstable_by(f64::total_cmp);
+            quantile_sorted(&v, 0.5, QuantileMethod::R7)
+        };
+        let err_jk = bootstrap_ci(&tied, med_stat, 200, 0.95, BootstrapMethod::Bca, 11)
+            .expect_err("BCa must reject zero jackknife influence variance");
+        match err_jk {
+            SoError::NumericalInstability(msg) => {
+                assert!(
+                    msg.contains("influence variance is zero"),
+                    "expected zero-influence-variance diagnostic, got: {msg}"
+                );
+            }
+            other => panic!("expected NumericalInstability for zero LOO variance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bca_midrank_ties_and_extreme_scale_invariance() {
+        // Symmetric binary data has exact ties `v == estimate` on ~31% of draws; mid-rank p0
+        // keeps z0 centered near 0 rather than biased negative by strict `<`.
+        let sym = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let res = bootstrap_ci(&sym, mean_unchecked, 600, 0.95, BootstrapMethod::Bca, 42)
+            .expect("BCa succeeds on symmetric binary data");
+        let below = res.replicates.iter().filter(|&&v| v < res.estimate).count();
+        let equal = res
+            .replicates
+            .iter()
+            .filter(|&&v| v == res.estimate)
+            .count();
+        assert!(equal > 50, "expected substantial exact ties, got {equal}");
+        let p0_mid = ((below as f64) + 0.5 * (equal as f64)) / (res.replicates.len() as f64);
+        let z0 = norm_ppf(p0_mid);
+        let mut sorted = res.replicates.clone();
+        sorted.sort_unstable_by(f64::total_cmp);
+        // Symmetric LOO values yield acceleration a == 0 exactly.
+        let expected_lo = quantile_sorted(
+            &sorted,
+            norm_cdf(2.0 * z0 + norm_ppf(0.025)),
+            QuantileMethod::R7,
+        );
+        let expected_hi = quantile_sorted(
+            &sorted,
+            norm_cdf(2.0 * z0 + norm_ppf(0.975)),
+            QuantileMethod::R7,
+        );
+        assert!((res.conf_int.lower - expected_lo).abs() < 1e-13);
+        assert!((res.conf_int.upper - expected_hi).abs() < 1e-13);
+
+        // Scale invariance at 1e150: unnormalized d^3 would overflow f64 (> 1e308), whereas
+        // max_abs-normalized acceleration remains finite and equivariant.
+        let base = [
+            3.0, 5.0, 7.0, 18.0, 43.0, 85.0, 91.0, 98.0, 100.0, 130.0, 230.0, 487.0,
+        ];
+        let scale = 1.0e150;
+        let scaled: Vec<f64> = base.iter().map(|&v| v * scale).collect();
+        let b_base = bootstrap_ci(&base, mean_unchecked, 500, 0.95, BootstrapMethod::Bca, 2026)
+            .expect("base BCa");
+        let b_scaled = bootstrap_ci(
+            &scaled,
+            mean_unchecked,
+            500,
+            0.95,
+            BootstrapMethod::Bca,
+            2026,
+        )
+        .expect("scaled BCa must not overflow");
+        assert!(
+            ((b_scaled.conf_int.lower / scale) - b_base.conf_int.lower).abs()
+                <= 1e-12 * b_base.conf_int.lower.abs()
+        );
+        assert!(
+            ((b_scaled.conf_int.upper / scale) - b_base.conf_int.upper).abs()
+                <= 1e-12 * b_base.conf_int.upper.abs()
+        );
+
+        // Subnormal scale invariance at 1e-311: max_abs ~ 3.4e-310 would overflow `1.0 / max_abs`
+        // to +Inf, whereas direct `(loo_mean - v) / max_abs` stays exact and finite.
+        let sub_scale = 1.0e-311;
+        let sub_scaled: Vec<f64> = base.iter().map(|&v| v * sub_scale).collect();
+        let b_sub = bootstrap_ci(
+            &sub_scaled,
+            mean_unchecked,
+            500,
+            0.95,
+            BootstrapMethod::Bca,
+            2026,
+        )
+        .expect("subnormal scaled BCa must not overflow reciprocal");
+        assert!(
+            ((b_sub.conf_int.lower / sub_scale) - b_base.conf_int.lower).abs()
+                <= 1e-10 * b_base.conf_int.lower.abs()
+        );
+        assert!(
+            ((b_sub.conf_int.upper / sub_scale) - b_base.conf_int.upper).abs()
+                <= 1e-10 * b_base.conf_int.upper.abs()
+        );
+
+        // Basic interval near f64::MAX avoids spurious `2.0 * estimate` overflow.
+        let huge = [
+            1.0e308,
+            1.0e308 * (1.0 - 1.0e-6),
+            1.0e308 * (1.0 - 2.0e-6),
+            1.0e308 * (1.0 - 3.0e-6),
+            1.0e308 * (1.0 - 4.0e-6),
+            1.0e308 * (1.0 - 5.0e-6),
+        ];
+        let b_basic_huge =
+            bootstrap_ci(&huge, mean_unchecked, 200, 0.95, BootstrapMethod::Basic, 42)
+                .expect("Basic CI near f64::MAX must not overflow 2*estimate");
+        assert!(b_basic_huge.conf_int.lower <= b_basic_huge.conf_int.upper);
+        assert!(b_basic_huge.conf_int.contains(b_basic_huge.estimate));
     }
 }

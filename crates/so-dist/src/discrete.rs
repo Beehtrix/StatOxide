@@ -22,7 +22,7 @@ use so_special::{
     logsumexp, nchisq_cdf, nchisq_sf, norm_ppf,
 };
 
-use crate::continuous::{next_open_unit, sample_standard_beta, sample_standard_gamma};
+use crate::continuous::{sample_standard_beta, sample_standard_gamma};
 use crate::traits::DiscreteDist;
 
 /// Even Bernoulli numbers $B_2, B_4, \dots, B_{12}$ for Euler-Maclaurin Hurwitz zeta.
@@ -1538,7 +1538,7 @@ impl DiscreteDist for Hypergeometric {
             }
             hits as i64
         } else {
-            self.ppf(next_open_unit(rng))
+            self.ppf(rng.next_f64_open01())
         }
     }
 }
@@ -1647,22 +1647,14 @@ impl DiscreteDist for DiscreteUniform {
 
     fn sample(&self, rng: &mut SoRng) -> i64 {
         let span = self.count();
-        if span == 1 {
-            return self.low;
+        if let Ok(m) = u64::try_from(span)
+            && let Ok(off) = rng.gen_range_u64(m)
+        {
+            return self.low.wrapping_add_unsigned(off);
         }
-        // Unbiased Lemire-style rejection sampling for u64 ranges.
-        if let Ok(m) = u64::try_from(span) {
-            let zone = u64::MAX - (u64::MAX % m);
-            loop {
-                let r = rng.next_u64();
-                if r < zone {
-                    let off = r % m;
-                    return (self.low as i128 + off as i128) as i64;
-                }
-            }
-        }
-        let off = (rng.next_f64() * (span as f64)).floor() as i128;
-        (self.low as i128 + off.min((span - 1) as i128)) as i64
+        // Only reachable when `low == i64::MIN && high == i64::MAX` (`span == 2^64`):
+        // every 64-bit word maps bijectively and uniformly onto `i64`.
+        self.low.wrapping_add_unsigned(rng.next_u64())
     }
 }
 
@@ -2031,7 +2023,7 @@ impl DiscreteDist for Zipf {
         let am1 = self.a - 1.0;
         let b = (am1 * LN_2).exp();
         loop {
-            let u = next_open_unit(rng);
+            let u = rng.next_f64_open01();
             let v = rng.next_f64();
             let x_f = (-u.ln() / am1).exp().floor();
             if !x_f.is_finite() || !(1.0..=((i64::MAX - 1) as f64)).contains(&x_f) {
@@ -2283,7 +2275,7 @@ impl DiscreteDist for ConwayMaxwellPoisson {
                 let k = sample_poisson_rate(mu, rng);
                 let ln_acc = (self.nu - 1.0)
                     * (((k - k_star) as f64) * ln_mu - (lgamma((k as f64) + 1.0) - ln_g_star));
-                if next_open_unit(rng).ln() <= ln_acc {
+                if rng.next_f64_open01().ln() <= ln_acc {
                     return k;
                 }
             }
@@ -2302,7 +2294,7 @@ impl DiscreteDist for ConwayMaxwellPoisson {
             loop {
                 let k = (-rng.standard_exponential() / ln_1mp).floor() as i64;
                 let ln_acc = log_ratio(k) - peak;
-                if next_open_unit(rng).ln() <= ln_acc {
+                if rng.next_f64_open01().ln() <= ln_acc {
                     return k;
                 }
             }

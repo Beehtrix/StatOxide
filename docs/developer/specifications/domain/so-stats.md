@@ -77,7 +77,8 @@ All public types and entry points are re-exported cleanly at the crate root `so_
 - Every hypothesis test returns `SoResult<so_core::HypothesisTest>` with consistent `statistic`, `p_value`, `df`, `alternative`, `estimate`, `null_value`, and finite two-sided `conf_int: Option<ConfInt>`.
 - For correlation tests (`pearson_r`, `spearman_r`, `kendall_tau`, `partial_correlation`), `statistic` and `estimate` both carry the correlation coefficient in `[-1, 1]` (matching SciPy).
 - **Error mapping:**
-  - `SoError::NonFiniteInput` on any `NaN`/`Inf` data, parameter, or callback output.
+  - `SoError::NonFiniteInput` on any `NaN`/`Inf` data or parameter.
+  - `SoError::NumericalInstability` on non-finite callback outputs or BCa degeneracies (outside-hull $p_0 \in \{0, 1\}$, zero jackknife influence variance, or crossed transformation pole $1 - \hat{a}(z_0 + z_\alpha) \le 0$).
   - `SoError::InsufficientObservations` when $n$ or group counts fall below mathematical minimums.
   - `SoError::DimensionMismatch` when paired slices, covariate rows, or matrices disagree in shape.
   - `SoError::InvalidInput` for zero-variance degenerate tests, out-of-range probabilities/alphas, invalid table counts, or $n > 5000$ in `shapiro_wilk`.
@@ -97,7 +98,7 @@ All public types and entry points are re-exported cleanly at the crate root `so_
    - `ks_2samp` uses a strictly convex rejection-probability lattice recursion with zero subtraction.
    - `studentized_range_sf` integrates the strictly positive factored range tail $\bar{\Phi}(z + w)\sum a^j b^{k-2-j}$ centered at $z = -w/2$.
    - `ratio_metric_ab_test` uses the non-negative linearized score variance $\sum (N_i - \hat{R}D_i)^2 / (n(n-1)\bar{D}^2)$.
-3. **Bit-Reproducible Parallelism:** `bootstrap_ci` and `permutation_test` derive independent child streams via `SoRng::seed(seed).split_stream(b as u64)`, guaranteeing identical outputs across all thread counts.
+3. **Bit-Reproducible Parallelism & Sound BCa Guards:** `bootstrap_ci` and `permutation_test` derive independent child streams via `SoRng::seed(seed).split_stream(b as u64)`, guaranteeing identical outputs across all thread counts. BCa uses tie-unbiased mid-rank $p_0$, scale-normalized leave-one-out jackknife acceleration $\hat{a}$, and rejects outside-hull $p_0$, zero influence variance, and crossed poles $1 - \hat{a}(z_0 + z_\alpha) \le 0$ loudly with `SoError::NumericalInstability`.
 4. **Finite-Sample Exact Guarantees:** Conformal calibration uses exact $\lceil (n + 1)(1 - \alpha) \rceil$ (returning unbounded intervals if $> n$), and `msprt_normal` / `msprt_stream` satisfy exact anytime-valid martingale duality (`0.0` lies outside `conf_seq` iff `rejected`).
 
 Detailed derivations and complexity analyses live in [Stats, Resampling, Experiments & Conformal Algorithm Note](../../algorithms/domain/stats-and-experiments.md).

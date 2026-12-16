@@ -6,8 +6,9 @@
 //!
 //! - [`error`] — typed [`SoError`] diagnostics and [`SoResult`] alias (zero silent corruption).
 //! - [`policy`] — [`MissingPolicy`] and finite/domain slice validators.
-//! - [`rng`] — deterministic ChaCha20 [`SoRng`] with order-independent stream splitting,
-//!   bootstrap index samplers, and stratified K-fold partitioning.
+//! - [`rng`] — deterministic pure-Rust ChaCha8 [`SoRng`] with order-independent stream
+//!   splitting, counter-keyed replicate streams, 64-bit Lemire indexing, and stratified
+//!   K-fold partitioning.
 //! - [`data`] — zero-copy columnar views ([`ColumnView`], [`TableView`]), owned [`Table`]
 //!   containers, and validated observation [`Weights`].
 //! - [`inference`] — unified [`HypothesisTest`], [`ConfInt`], [`VcovKind`], [`HacKernel`],
@@ -74,8 +75,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    use rand::RngCore;
 
     use super::*;
 
@@ -293,7 +292,7 @@ mod tests {
         let nested_21 = parent.split_stream(2).split_stream(1).seed_value();
         assert_ne!(nested_12, nested_21);
 
-        // RngCore trait works directly on SoRng.
+        // Inherent byte-filling works directly on SoRng.
         let mut buf = [0_u8; 16];
         a.fill_bytes(&mut buf);
         assert!(buf.iter().any(|&byte| byte != 0));

@@ -12,14 +12,6 @@ use so_special::{NeumaierSum, autocovariance_fft};
 
 use crate::utils::mean_slice;
 
-/// Draw a uniform index in `0..n` using [`SoRng::next_u64`] with unbiased rejection-free
-/// floating-point scaling (strictly deterministic across platforms).
-#[inline]
-fn next_index(rng: &mut SoRng, n: usize) -> usize {
-    let u = rng.next_f64();
-    ((u * (n as f64)).floor() as usize).min(n - 1)
-}
-
 /// Generate `n_boot` Rayon-parallel deterministic index samples of length `n` via the
 /// Politis–Romano (1992) Circular Block Bootstrap (CBB) with fixed block length `block_len`.
 ///
@@ -56,18 +48,18 @@ pub fn circular_block_bootstrap(
     let streams = SoRng::seed(seed).split_streams(n_boot);
     let samples = streams
         .into_par_iter()
-        .map(|mut rng| {
+        .map(|mut rng| -> SoResult<Vec<usize>> {
             let mut idx = Vec::with_capacity(n);
             while idx.len() < n {
-                let start = next_index(&mut rng, n);
+                let start = rng.gen_range_usize(n)?;
                 let take = block_len.min(n - idx.len());
                 for offset in 0..take {
                     idx.push((start + offset) % n);
                 }
             }
-            idx
+            Ok(idx)
         })
-        .collect();
+        .collect::<SoResult<Vec<_>>>()?;
     Ok(samples)
 }
 
@@ -107,18 +99,18 @@ pub fn moving_block_bootstrap(
     let streams = SoRng::seed(seed).split_streams(n_boot);
     let samples = streams
         .into_par_iter()
-        .map(|mut rng| {
+        .map(|mut rng| -> SoResult<Vec<usize>> {
             let mut idx = Vec::with_capacity(n);
             while idx.len() < n {
-                let start = next_index(&mut rng, n_blocks);
+                let start = rng.gen_range_usize(n_blocks)?;
                 let take = block_len.min(n - idx.len());
                 for offset in 0..take {
                     idx.push(start + offset);
                 }
             }
-            idx
+            Ok(idx)
         })
-        .collect();
+        .collect::<SoResult<Vec<_>>>()?;
     Ok(samples)
 }
 
@@ -160,21 +152,21 @@ pub fn stationary_bootstrap(
     let streams = SoRng::seed(seed).split_streams(n_boot);
     let samples = streams
         .into_par_iter()
-        .map(|mut rng| {
+        .map(|mut rng| -> SoResult<Vec<usize>> {
             let mut idx = Vec::with_capacity(n);
-            let mut cur = next_index(&mut rng, n);
+            let mut cur = rng.gen_range_usize(n)?;
             idx.push(cur);
             for _ in 1..n {
                 if rng.next_f64() < p_restart {
-                    cur = next_index(&mut rng, n);
+                    cur = rng.gen_range_usize(n)?;
                 } else {
                     cur = (cur + 1) % n;
                 }
                 idx.push(cur);
             }
-            idx
+            Ok(idx)
         })
-        .collect();
+        .collect::<SoResult<Vec<_>>>()?;
     Ok(samples)
 }
 

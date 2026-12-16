@@ -5,7 +5,7 @@
 )]
 
 use so_autodiff::lower_tri_index;
-use so_core::SoRng;
+use so_core::{SoResult, SoRng};
 use so_dist::{
     Beta, Bijector, ContinuousDist, Gamma, InverseGaussian, NoncentralChiSquared, NoncentralF,
     NoncentralT, Normal, Pareto, SkewNormal, TruncatedNormal,
@@ -25,7 +25,7 @@ fn assert_rel_close(got: f64, expected: f64, rel_tol: f64, ctx: &str) {
 }
 
 /// Numerical log |det J| of `extract(bijector.forward(z))` via central finite differences.
-fn fd_log_abs_det_jacobian<F>(bijector: &Bijector, z: &[f64], extract: F) -> f64
+fn fd_log_abs_det_jacobian<F>(bijector: &Bijector, z: &[f64], extract: F) -> SoResult<f64>
 where
     F: Fn(&[f64]) -> Vec<f64>,
 {
@@ -36,17 +36,17 @@ where
     for j in 0..m {
         let z0 = z[j];
         z_work[j] = z0 + h;
-        let fp = extract(&bijector.forward(&z_work).expect("forward(+h)"));
+        let fp = extract(&bijector.forward(&z_work)?);
         z_work[j] = z0 - h;
-        let fm = extract(&bijector.forward(&z_work).expect("forward(-h)"));
+        let fm = extract(&bijector.forward(&z_work)?);
         z_work[j] = z0;
         for i in 0..m {
             jac[(i, j)] = (fp[i] - fm[i]) / (2.0 * h);
         }
     }
-    let lu = LuSolver::factor(jac.as_ref()).expect("non-singular Jacobian");
+    let lu = LuSolver::factor(jac.as_ref())?;
     let (_sign, log_abs_det) = lu.log_abs_det();
-    log_abs_det
+    Ok(log_abs_det)
 }
 
 fn ks_statistic<D: ContinuousDist>(dist: &D, n: usize, seed: u64) -> f64 {
@@ -102,7 +102,7 @@ fn bijectors_roundtrip_and_match_finite_difference_jacobians() {
             );
         }
         let analytic = bij.log_det_jacobian_forward(&z).expect("analytic logdet");
-        let numeric = fd_log_abs_det_jacobian(&bij, &z, <[f64]>::to_vec);
+        let numeric = fd_log_abs_det_jacobian(&bij, &z, <[f64]>::to_vec).expect("fd logdet");
         assert!(
             (analytic - numeric).abs() < 1e-6,
             "{name} logdet mismatch: analytic={analytic}, fd={numeric}"
@@ -119,7 +119,8 @@ fn bijectors_roundtrip_and_match_finite_difference_jacobians() {
         assert!((a - b).abs() < 1e-11, "Simplex roundtrip");
     }
     let analytic_s = simplex.log_det_jacobian_forward(&z_s).expect("simplex ld");
-    let numeric_s = fd_log_abs_det_jacobian(&simplex, &z_s, |v| v[..3].to_vec());
+    let numeric_s =
+        fd_log_abs_det_jacobian(&simplex, &z_s, |v| v[..3].to_vec()).expect("simplex fd ld");
     assert!(
         (analytic_s - numeric_s).abs() < 1e-6,
         "Simplex logdet mismatch: {analytic_s} vs {numeric_s}"
@@ -140,7 +141,8 @@ fn bijectors_roundtrip_and_match_finite_difference_jacobians() {
             v[lower_tri_index(2, 0)],
             v[lower_tri_index(2, 1)],
         ]
-    });
+    })
+    .expect("corr fd ld");
     assert!(
         (analytic_c - numeric_c).abs() < 1e-6,
         "CholeskyCorr logdet mismatch: {analytic_c} vs {numeric_c}"

@@ -42,17 +42,6 @@ pub(crate) fn validate_finite_scalar(name: &str, value: f64) -> SoResult<()> {
     Ok(())
 }
 
-/// Draw a strictly positive uniform variate in $(0, 1)$.
-#[inline]
-pub(crate) fn next_open_unit(rng: &mut SoRng) -> f64 {
-    loop {
-        let u = rng.next_f64();
-        if u > 0.0 {
-            return u;
-        }
-    }
-}
-
 /// Marsaglia & Tsang (2000) exact sampler for $\text{Gamma}(\alpha, \text{rate}=1)$.
 ///
 /// Uses the Ahrens-Dieter / Marsaglia-Tsang boost $G(\alpha + 1) U^{1/\alpha}$
@@ -60,7 +49,7 @@ pub(crate) fn next_open_unit(rng: &mut SoRng) -> f64 {
 pub(crate) fn sample_standard_gamma(alpha: f64, rng: &mut SoRng) -> f64 {
     if alpha < 1.0 {
         let g = sample_standard_gamma(alpha + 1.0, rng);
-        let u = next_open_unit(rng);
+        let u = rng.next_f64_open01();
         return g * (u.ln() / alpha).exp();
     }
     let d = alpha - 1.0 / 3.0;
@@ -72,7 +61,7 @@ pub(crate) fn sample_standard_gamma(alpha: f64, rng: &mut SoRng) -> f64 {
             continue;
         }
         let v = v_root * v_root * v_root;
-        let u = next_open_unit(rng);
+        let u = rng.next_f64_open01();
         let x2 = x * x;
         if u < 1.0 - 0.0331 * x2 * x2 {
             return d * v;
@@ -87,7 +76,7 @@ pub(crate) fn sample_standard_gamma(alpha: f64, rng: &mut SoRng) -> f64 {
 pub(crate) fn sample_log_standard_gamma(alpha: f64, rng: &mut SoRng) -> f64 {
     if alpha < 1.0 {
         let g = sample_standard_gamma(alpha + 1.0, rng);
-        let u = next_open_unit(rng);
+        let u = rng.next_f64_open01();
         g.ln() + u.ln() / alpha
     } else {
         sample_standard_gamma(alpha, rng).ln()
@@ -1350,7 +1339,7 @@ impl ContinuousDist for TruncatedNormal {
                 }
             }
         }
-        self.ppf(next_open_unit(rng))
+        self.ppf(rng.next_f64_open01())
     }
 }
 
@@ -1876,7 +1865,7 @@ impl ContinuousDist for Cauchy {
     }
 
     fn sample(&self, rng: &mut SoRng) -> f64 {
-        let u = next_open_unit(rng);
+        let u = rng.next_f64_open01();
         self.loc + self.scale * (PI * (u - 0.5)).tan()
     }
 }
@@ -2152,7 +2141,7 @@ impl ContinuousDist for Logistic {
     }
 
     fn sample(&self, rng: &mut SoRng) -> f64 {
-        self.loc + self.scale * logit(next_open_unit(rng))
+        self.loc + self.scale * logit(rng.next_f64_open01())
     }
 }
 
@@ -4907,7 +4896,7 @@ impl ContinuousDist for LogLogistic {
     }
 
     fn sample(&self, rng: &mut SoRng) -> f64 {
-        self.scale * (logit(next_open_unit(rng)) / self.shape).exp()
+        self.scale * (logit(rng.next_f64_open01()) / self.shape).exp()
     }
 }
 
@@ -5786,7 +5775,7 @@ impl ContinuousDist for Gumbel {
     }
 
     fn sample(&self, rng: &mut SoRng) -> f64 {
-        let e = -next_open_unit(rng).ln();
+        let e = -rng.next_f64_open01().ln();
         self.loc - self.scale * e.ln()
     }
 }
@@ -6077,7 +6066,7 @@ impl ContinuousDist for GeneralizedExtremeValue {
     }
 
     fn sample(&self, rng: &mut SoRng) -> f64 {
-        let e = -next_open_unit(rng).ln();
+        let e = -rng.next_f64_open01().ln();
         let z = evt_expm1_over_xi(-e.ln(), self.shape);
         self.loc + self.scale * z
     }
@@ -6701,7 +6690,7 @@ impl ContinuousDist for VonMises {
         let r = (1.0 + rho * rho) / (2.0 * rho);
         loop {
             let u1 = rng.next_f64();
-            let u2 = next_open_unit(rng);
+            let u2 = rng.next_f64_open01();
             let z = (PI * u1).cos();
             let f = (1.0 + r * z) / (r + z);
             let c = self.kappa * (r - f);

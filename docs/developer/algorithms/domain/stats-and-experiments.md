@@ -62,7 +62,7 @@ This design note documents the mathematical derivations, stability formulations,
 
 ### 2.6 Deterministic Resampling, Online Experimentation & Conformal Prediction
 
-1. **Bit-Reproducible Parallel Resampling:** `bootstrap_ci` and `permutation_test` derive child stream $b$ purely from `(seed, b)` via `SoRng::split_stream(b as u64)`. BCa combines exact leave-one-out jackknife acceleration $\hat{a} = \frac{\sum d_i^3}{6(\sum d_i^2)^{3/2}}$ with clamped bias-correction $z_0 = \Phi^{-1}(\hat{p}_<)$.
+1. **Bit-Reproducible Parallel Resampling:** `bootstrap_ci` and `permutation_test` derive child stream $b$ purely from `(seed, b)` via `SoRng::split_stream(b as u64)`. BCa computes tie-unbiased mid-rank bias correction $p_0 = (\#\{\hat{\theta}^* < \hat{\theta}\} + \frac{1}{2}\#\{\hat{\theta}^* = \hat{\theta}\})/B$ with $z_0 = \Phi^{-1}(p_0)$ and scale-normalized leave-one-out jackknife acceleration $\hat{a} = \frac{\sum u_i^3}{6(\sum u_i^2)^{3/2}}$ ($u_i = d_i / \max_j |d_j|$), rejecting outside-hull $p_0 \in \{0, 1\}$, zero jackknife influence variance, and crossed monotone-transformation poles $1 - \hat{a}(z_0 + z_\alpha) \le 0$ with explicit `SoError::NumericalInstability`.
 2. **CUPED & Lin (2013) Interacted CUPAC:**
    - CUPED estimates pooled within-arm $\hat{\theta}$ (unbiased under arbitrary treatment effect $\tau$) and evaluates Welch SE and exact variance reduction $100(1 - V_{\mathrm{adj}}/V_{\mathrm{raw}})$.
    - Lin's CUPAC builds $W = [1, T, \tilde{X}, T\tilde{X}]$ with grand-mean centered $\tilde{X}$, solves via `ColPivQrSolver`, and extracts $(B M B^\top)_{1,1} = b_1^\top M b_1$ in $O(p^2)$ with HC2 weights $\omega_i = e_i^2 / (1 - h_{ii})$.

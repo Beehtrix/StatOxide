@@ -548,7 +548,8 @@ fn verify_discrete_dist<D: DiscreteDist + ?Sized>(
 
 #[test]
 fn all_14_discrete_distributions_satisfy_pmf_cdf_ppf_and_sampling_invariants() {
-    let cases: Vec<(&str, Box<dyn DiscreteDist>, i64, i64, bool, bool)> = vec![
+    type DiscreteCase<'a> = (&'a str, Box<dyn DiscreteDist>, i64, i64, bool, bool);
+    let cases: Vec<DiscreteCase<'_>> = vec![
         (
             "Bernoulli",
             Box::new(Bernoulli::new(0.35).unwrap()),
@@ -741,6 +742,30 @@ fn all_14_discrete_distributions_satisfy_pmf_cdf_ppf_and_sampling_invariants() {
             5.0 * se
         );
     }
+
+    // Verify DiscreteUniform edge spans: singleton (0 RNG words consumed) and full i64::MIN..=i64::MAX.
+    let du_single = DiscreteUniform::new(-7, -7).unwrap();
+    let mut r_du = SoRng::seed(101);
+    let mut r_ref = SoRng::seed(101);
+    assert_eq!(du_single.sample(&mut r_du), -7);
+    assert_eq!(r_du.next_u64(), r_ref.next_u64());
+
+    let du_full = DiscreteUniform::new(i64::MIN, i64::MAX).unwrap();
+    let mut saw_neg = false;
+    let mut saw_pos = false;
+    let mut saw_odd_large = false;
+    for _ in 0..100 {
+        let v = du_full.sample(&mut r_du);
+        if v < 0 {
+            saw_neg = true;
+        } else {
+            saw_pos = true;
+        }
+        if (v & 1) != 0 && v.unsigned_abs() > (1_u64 << 53) {
+            saw_odd_large = true;
+        }
+    }
+    assert!(saw_neg && saw_pos && saw_odd_large);
 }
 
 #[test]

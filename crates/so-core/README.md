@@ -9,7 +9,7 @@ Root kernel crate for the [StatOxide](https://github.com/EthanNOV56/StatOxide) s
 
 - **Typed errors (`SoError`, `SoResult`):** explicit diagnostics for non-finite inputs, rank deficiency, dimension mismatches, and convergence failures.
 - **Validation & policies (`MissingPolicy`):** strict NaN/Inf and domain validation helpers.
-- **Deterministic RNG (`SoRng`):** ChaCha20-backed reproducible streams with order-independent stream splitting and stratified K-fold/bootstrap samplers.
+- **Deterministic RNG (`SoRng`):** zero-dependency pure-Rust ChaCha8 reproducible streams with order-independent stream splitting, counter-keyed replicate streams, 64-bit Lemire indexing, and stratified K-fold/bootstrap samplers.
 - **Zero-copy tabular views (`ColumnView`, `TableView`, `Table`, `Weights`):** columnar views without forcing a monolithic DataFrame dependency.
 - **Unified inference contracts (`HypothesisTest`, `ConfInt`, `VcovKind`, `SummaryTable`, `FitDiagnostics`):** consistent reporting and Serde serialization across all domain crates.
 
