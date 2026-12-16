@@ -524,7 +524,11 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
     let union_active_clusters = evaluated.union_active_clusters;
     let denominator_checks = evaluated.inference.denominator_checks;
 
-    let leaves: Vec<LeafInfo> = inner.leaves().iter().map(|leaf| (**leaf).clone()).collect();
+    let leaves: Vec<LeafInfo> = inner
+        .leaves()
+        .iter()
+        .map(|leaf| leaf.info().clone())
+        .collect();
     let correction_policy = match req.vcov {
         InferenceVcov::Hc0 => CORRECTION_HC0,
         InferenceVcov::Cr0 => CORRECTION_CR0,

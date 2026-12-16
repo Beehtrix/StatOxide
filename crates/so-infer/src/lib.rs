@@ -34,6 +34,7 @@ mod estimate;
 mod infer;
 mod reduce;
 mod sample;
+mod stage;
 mod support;
 
 pub use estimate::{Cr0Restriction, Cr0RestrictionKind, Estimate, LeafInfo};
@@ -41,3 +42,4 @@ pub use infer::{
     DenominatorCheck, Explanation, Inference, InferenceRequest, InferenceStatus, InferenceVcov,
 };
 pub use sample::{Rows, RowsClusterCodes, Sample};
+pub use stage::{GeneratedColumn, StageIdentity, UpstreamPullback};

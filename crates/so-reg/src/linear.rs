@@ -760,6 +760,7 @@ type CholLsSolution = (Vec<f64>, Mat<f64>, Option<Vec<f64>>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct OlsSolverCounts {
     pub(crate) scalar_solves: usize,
+    pub(crate) stage_fits: usize,
     pub(crate) full_fits: usize,
     pub(crate) cholesky_attempts: usize,
     pub(crate) qr_fallbacks: usize,
@@ -770,6 +771,7 @@ std::thread_local! {
     static OLS_SOLVER_COUNTS: std::cell::Cell<OlsSolverCounts> =
         const { std::cell::Cell::new(OlsSolverCounts {
             scalar_solves: 0,
+            stage_fits: 0,
             full_fits: 0,
             cholesky_attempts: 0,
             qr_fallbacks: 0,
@@ -787,7 +789,7 @@ pub(crate) fn ols_solver_counts() -> OlsSolverCounts {
 }
 
 #[cfg(test)]
-fn bump_solver_count(f: impl FnOnce(&mut OlsSolverCounts)) {
+pub(crate) fn bump_solver_count(f: impl FnOnce(&mut OlsSolverCounts)) {
     OLS_SOLVER_COUNTS.with(|cell| {
         let mut counts = cell.get();
         f(&mut counts);
@@ -795,7 +797,7 @@ fn bump_solver_count(f: impl FnOnce(&mut OlsSolverCounts)) {
     });
 }
 
-fn try_equilibrated_cholesky_ls(
+pub(crate) fn try_equilibrated_cholesky_ls(
     a: MatRef<'_, f64>,
     b: &[f64],
     compute_hat: bool,
@@ -864,7 +866,7 @@ struct LinearFitComponents<'a> {
 
 /// Return the index of the first exact all-ones column (`x[(i, j)] == 1.0` for all rows),
 /// or `None` when no exact unit intercept column exists.
-fn exact_unit_intercept_column(x: MatRef<'_, f64>) -> Option<usize> {
+pub(crate) fn exact_unit_intercept_column(x: MatRef<'_, f64>) -> Option<usize> {
     let n = x.nrows();
     let p = x.ncols();
     if n == 0 {
@@ -879,7 +881,7 @@ fn exact_unit_intercept_column(x: MatRef<'_, f64>) -> Option<usize> {
 ///
 /// Mixed-sign or widely separated inputs where subtracting `y[0]` would round away low bits
 /// return `None` so no information is discarded.
-fn select_exact_response_shift(y: &[f64]) -> Option<(f64, Vec<f64>)> {
+pub(crate) fn select_exact_response_shift(y: &[f64]) -> Option<(f64, Vec<f64>)> {
     let &shift = y.first()?;
     if !shift.is_finite() || shift == 0.0 {
         return None;
@@ -1347,7 +1349,10 @@ impl OlsModel {
 
 /// Validate that `parsed` stays strictly within the first-slice raw-numeric OLS subset
 /// (two-sided variable LHS, optional intercept, and single raw numeric column RHS terms).
-fn validate_raw_numeric_ols_formula(parsed: &Formula, table: &TableView<'_>) -> SoResult<()> {
+pub(crate) fn validate_raw_numeric_ols_formula(
+    parsed: &Formula,
+    table: &TableView<'_>,
+) -> SoResult<()> {
     match &parsed.lhs {
         None => {
             return Err(SoError::FormulaError(
@@ -1424,7 +1429,7 @@ fn validate_raw_numeric_ols_formula(parsed: &Formula, table: &TableView<'_>) -> 
 }
 
 /// Outcome of target-specific leave-one-cluster-out estimability analysis for CR0.
-enum Cr0Estimability {
+pub(crate) enum Cr0Estimability {
     /// Target contrast remained unambiguously estimable across every candidate cluster drop.
     Estimable,
     /// Target contrast is structurally unidentifiable without at least one cluster.
@@ -1434,9 +1439,18 @@ enum Cr0Estimability {
     NumericalUncertainty(String),
 }
 
+/// Stage-2 OLS quantities retained solely when computing generated-column row adjoints
+/// $\alpha_i = h_k e_i - \hat{\gamma}_k z_{W,i}$ without refitting or extra factorization.
+pub(crate) struct Stage2AdjointContext {
+    pub(crate) coefficients: Vec<f64>,
+    pub(crate) residuals: Vec<f64>,
+    pub(crate) proj_target: Vec<f64>,
+    pub(crate) h_entries: Vec<(usize, f64)>,
+}
+
 /// Detect unweighted binary-treatment OLS (`p == 2`, one exact all-ones column and the
 /// other column `j1` strictly in `{0.0, 1.0}`), returning `Some(j1)`.
-fn detect_binary_treatment_design(
+pub(crate) fn detect_binary_treatment_design(
     x: MatRef<'_, f64>,
     intercept_col: Option<usize>,
 ) -> Option<usize> {
@@ -1468,8 +1482,10 @@ fn solve_binary_treatment_ols_estimate(
     j1: usize,
     column_index: usize,
     label: &str,
-) -> SoResult<Estimate> {
+    gen_col_indices: &[usize],
+) -> SoResult<(Estimate, Option<Stage2AdjointContext>)> {
     let m = y.len();
+    let j0 = 1 - j1;
     let exact_shift = select_exact_response_shift(y);
     let y_work = exact_shift.as_ref().map_or(y, |(_, ys)| ys.as_slice());
 
@@ -1493,6 +1509,17 @@ fn solve_binary_treatment_ols_estimate(
     let m1 = accurate_mean_and_residuals(&y1)?;
     let n0_f = y0.len() as f64;
     let n1_f = y1.len() as f64;
+    let need_ctx = !gen_col_indices.is_empty();
+    let mut residuals_all = if need_ctx {
+        Vec::with_capacity(m)
+    } else {
+        Vec::new()
+    };
+    let mut proj_target = if need_ctx {
+        Vec::with_capacity(m)
+    } else {
+        Vec::new()
+    };
 
     let (beta_hi, beta_lo, beta_err, signed) = if column_index == j1 {
         let ((b_hi, b_lo), step_err) = dd_add_with_err(m1.mean, m1.mean_lo, -m0.mean, -m0.mean_lo)?;
@@ -1506,16 +1533,16 @@ fn solve_binary_treatment_ols_estimate(
         let mut k0 = 0usize;
         let mut k1 = 0usize;
         for i in 0..m {
-            let (r, c) = if x[(i, j1)] == 0.0 {
+            let (r, z, c) = if x[(i, j1)] == 0.0 {
                 let r0 = m0.residuals[k0];
                 k0 += 1;
                 let c0 = if r0 == 0.0 { 0.0 } else { -r0 / n0_f };
-                (r0, c0)
+                (r0, -1.0 / n0_f, c0)
             } else {
                 let r1 = m1.residuals[k1];
                 k1 += 1;
                 let c1 = if r1 == 0.0 { 0.0 } else { r1 / n1_f };
-                (r1, c1)
+                (r1, 1.0 / n1_f, c1)
             };
             if !c.is_finite() || (r != 0.0 && c == 0.0) {
                 return Err(SoError::NumericalInstability(format!(
@@ -1523,6 +1550,10 @@ fn solve_binary_treatment_ols_estimate(
                 )));
             }
             signed.push(c);
+            if need_ctx {
+                residuals_all.push(r);
+                proj_target.push(z);
+            }
         }
         (b_hi, b_lo, err, signed)
     } else {
@@ -1541,6 +1572,7 @@ fn solve_binary_treatment_ols_estimate(
         };
         let mut signed = Vec::with_capacity(m);
         let mut k0 = 0usize;
+        let mut k1 = 0usize;
         for i in 0..m {
             if x[(i, j1)] == 0.0 {
                 let r0 = m0.residuals[k0];
@@ -1552,14 +1584,57 @@ fn solve_binary_treatment_ols_estimate(
                     )));
                 }
                 signed.push(c0);
+                if need_ctx {
+                    residuals_all.push(r0);
+                    proj_target.push(1.0 / n0_f);
+                }
             } else {
                 signed.push(0.0);
+                if need_ctx {
+                    let r1 = m1.residuals[k1];
+                    k1 += 1;
+                    residuals_all.push(r1);
+                    proj_target.push(0.0);
+                }
             }
         }
         (b_hi, b_lo, err, signed)
     };
 
-    let est =
+    let ctx = if need_ctx {
+        let intercept_val = if let Some((shift, _)) = exact_shift {
+            shift + m0.mean
+        } else {
+            m0.mean
+        };
+        let slope_val = m1.mean - m0.mean;
+        let mut coeffs = vec![0.0_f64; 2];
+        coeffs[j0] = intercept_val;
+        coeffs[j1] = slope_val;
+        let h_entries = gen_col_indices
+            .iter()
+            .map(|&k| {
+                let h = if k == j0 && column_index == j0 {
+                    1.0 / n0_f
+                } else if k == j1 && column_index == j1 {
+                    1.0 / n0_f + 1.0 / n1_f
+                } else {
+                    -1.0 / n0_f
+                };
+                (k, h)
+            })
+            .collect();
+        Some(Stage2AdjointContext {
+            coefficients: coeffs,
+            residuals: residuals_all,
+            proj_target,
+            h_entries,
+        })
+    } else {
+        None
+    };
+
+    let mut est =
         Estimate::from_contributions_two_part(rows, beta_hi, beta_lo, beta_err, &signed, label)?;
 
     if let (Some(root_n_clusters), Some(cluster_codes)) =
@@ -1579,15 +1654,15 @@ fn solve_binary_treatment_ols_estimate(
         )? {
             Cr0Estimability::Estimable => {}
             Cr0Estimability::StructuralDependence(reason) => {
-                return est.with_cr0_restriction(reason, 1);
+                est = est.with_cr0_restriction(reason, 1)?;
             }
             Cr0Estimability::NumericalUncertainty(reason) => {
-                return est.with_cr0_numerical_uncertainty(reason);
+                est = est.with_cr0_numerical_uncertainty(reason)?;
             }
         }
     }
 
-    Ok(est)
+    Ok((est, ctx))
 }
 
 /// Core single-fit OLS producer shared by [`OlsModel::estimate`] and [`OlsModel::estimate_formula`].
@@ -1598,6 +1673,19 @@ fn solve_ols_estimate(
     column_index: usize,
     label: &str,
 ) -> SoResult<Estimate> {
+    Ok(solve_ols_estimate_with_gen_h(rows, x, y, column_index, label, &[])?.0)
+}
+
+/// Core single-fit OLS producer optionally returning [`Stage2AdjointContext`] for generated
+/// regressor column indices `gen_col_indices` without refitting or duplicating the factorization.
+pub(crate) fn solve_ols_estimate_with_gen_h(
+    rows: &Rows,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    column_index: usize,
+    label: &str,
+    gen_col_indices: &[usize],
+) -> SoResult<(Estimate, Option<Stage2AdjointContext>)> {
     #[cfg(test)]
     bump_solver_count(|c| c.scalar_solves += 1);
     let (m, p) = validate_xy("OlsModel::estimate", x, y)?;
@@ -1621,6 +1709,7 @@ fn solve_ols_estimate(
         });
     }
 
+    let need_ctx = !gen_col_indices.is_empty();
     let intercept_col = exact_unit_intercept_column(x);
 
     // Single exact unit-intercept column (`X = [1, ..., 1]^T`): reuse the shared accurate
@@ -1628,21 +1717,46 @@ fn solve_ols_estimate(
     // and two-part scalar precision.
     if p == 1 && intercept_col == Some(0) {
         let parts = mean_estimate_parts(y)?;
-        return Estimate::from_contributions_two_part(
+        let est = Estimate::from_contributions_two_part(
             rows,
             parts.mean,
             parts.mean_lo,
             parts.err_bound,
             &parts.contributions,
             label,
-        );
+        )?;
+        let ctx = if need_ctx {
+            let residuals: Vec<f64> = parts
+                .contributions
+                .iter()
+                .map(|&c| c * (m as f64))
+                .collect();
+            let inv_m = 1.0 / (m as f64);
+            Some(Stage2AdjointContext {
+                coefficients: vec![parts.mean],
+                residuals,
+                proj_target: vec![inv_m; m],
+                h_entries: gen_col_indices.iter().map(|&k| (k, inv_m)).collect(),
+            })
+        } else {
+            None
+        };
+        return Ok((est, ctx));
     }
 
     // Exact binary-treatment design (`[1, t]` or `[t, 1]` with `t in {0, 1}`): use analytical
     // two-arm means and residuals in exact-shifted coordinates so within-cluster row swaps
     // preserve exact CR0 cancellation without QR/Cholesky residual drift.
     if let Some(j1) = detect_binary_treatment_design(x, intercept_col) {
-        return solve_binary_treatment_ols_estimate(rows, x, y, j1, column_index, label);
+        return solve_binary_treatment_ols_estimate(
+            rows,
+            x,
+            y,
+            j1,
+            column_index,
+            label,
+            gen_col_indices,
+        );
     }
 
     let has_clusters = rows.root_n_clusters().is_some();
@@ -1655,17 +1769,22 @@ fn solve_ols_estimate(
     {
         let dir: Vec<f64> = (0..p).map(|k| xtx_inv[(k, column_index)]).collect();
         let proj = mat_vec_mul(x, &dir);
+        let h_entries: Vec<(usize, f64)> = gen_col_indices
+            .iter()
+            .map(|&k| (k, xtx_inv[(k, column_index)]))
+            .collect();
         if coeffs.iter().all(|v| v.is_finite())
             && proj.iter().all(|v| v.is_finite())
+            && h_entries.iter().all(|(_, h)| h.is_finite())
             && hat_opt
                 .as_ref()
                 .is_none_or(|hat| hat.iter().all(|v| v.is_finite()))
         {
-            chol_result = Some((coeffs, proj, hat_opt));
+            chol_result = Some((coeffs, proj, hat_opt, h_entries));
         }
     }
 
-    let (coefficients, proj, hat_diag) = if let Some(res) = chol_result {
+    let (coefficients, proj, hat_diag, h_entries) = if let Some(res) = chol_result {
         res
     } else {
         #[cfg(test)]
@@ -1681,13 +1800,25 @@ fn solve_ols_estimate(
         let mut e_j = vec![0.0_f64; p];
         e_j[column_index] = 1.0;
         let proj = qr.solve_x_xtx_inv_contrast(&e_j)?;
+        let mut h_entries = Vec::with_capacity(gen_col_indices.len());
+        for &k in gen_col_indices {
+            let mut e_k = vec![0.0_f64; p];
+            e_k[k] = 1.0;
+            let h_k = qr.solve_xtx_inv_bilinear(&e_k, &e_j)?;
+            h_entries.push((k, h_k));
+        }
         let hat_diag = has_clusters.then(|| qr.hat_diag());
-        (coefficients, proj, hat_diag)
+        (coefficients, proj, hat_diag, h_entries)
     };
 
     // Compute residuals strictly in shifted coordinates when an exact intercept shift was applied.
     let fitted_work = mat_vec_mul(x, &coefficients);
     let mut signed = Vec::with_capacity(m);
+    let mut residuals = if need_ctx {
+        Vec::with_capacity(m)
+    } else {
+        Vec::new()
+    };
     for (i, (&yi, (&fi, &zi))) in y_work
         .iter()
         .zip(fitted_work.iter().zip(proj.iter()))
@@ -1706,6 +1837,9 @@ fn solve_ols_estimate(
             )));
         }
         signed.push(ci);
+        if need_ctx {
+            residuals.push(ei);
+        }
     }
 
     let (beta_j, beta_lo) = match &exact_shift {
@@ -1718,7 +1852,23 @@ fn solve_ols_estimate(
         ));
     }
 
-    let est = Estimate::from_contributions_two_part(rows, beta_j, beta_lo, 0.0, &signed, label)?;
+    let ctx = if need_ctx {
+        let mut unshifted = coefficients;
+        if let Some((j0, shift, _)) = &exact_shift {
+            unshifted[*j0] += *shift;
+        }
+        Some(Stage2AdjointContext {
+            coefficients: unshifted,
+            residuals,
+            proj_target: proj,
+            h_entries,
+        })
+    } else {
+        None
+    };
+
+    let mut est =
+        Estimate::from_contributions_two_part(rows, beta_j, beta_lo, 0.0, &signed, label)?;
 
     if let (Some(hat), Some(root_n_clusters), Some(cluster_codes)) = (
         hat_diag.as_deref(),
@@ -1728,20 +1878,21 @@ fn solve_ols_estimate(
         match check_ols_cr0_estimability(x, hat, root_n_clusters, cluster_codes, column_index)? {
             Cr0Estimability::Estimable => {}
             Cr0Estimability::StructuralDependence(reason) => {
-                return est.with_cr0_restriction(reason, 1);
+                est = est.with_cr0_restriction(reason, 1)?;
             }
             Cr0Estimability::NumericalUncertainty(reason) => {
-                return est.with_cr0_numerical_uncertainty(reason);
+                est = est.with_cr0_numerical_uncertainty(reason)?;
             }
         }
     }
 
-    Ok(est)
+    Ok((est, ctx))
 }
 
-/// Compute $\|P_{\operatorname{null}} e_j\|_2$ from thin SVD right singular vectors $V$
-/// at numerical rank `rank` without catastrophic cancellation near $1$.
-fn target_null_distance(v: MatRef<'_, f64>, rank: usize, column_index: usize) -> f64 {
+/// Compute $\|P_{\operatorname{null}} u\|_2$ from thin SVD right singular vectors $V$
+/// at numerical rank `rank` for any unit direction vector `dir_unit` without catastrophic
+/// cancellation near $1$.
+pub(crate) fn target_null_distance_dir(v: MatRef<'_, f64>, rank: usize, dir_unit: &[f64]) -> f64 {
     let p = v.nrows();
     let k = v.ncols();
     if rank == 0 {
@@ -1751,18 +1902,35 @@ fn target_null_distance(v: MatRef<'_, f64>, rank: usize, column_index: usize) ->
         if rank >= p {
             return 0.0;
         }
-        let tail: Vec<f64> = (rank..p).map(|q| v[(column_index, q)]).collect();
+        let mut tail = Vec::with_capacity(p - rank);
+        for q in rank..p {
+            let mut dot = 0.0_f64;
+            for (i, &di) in dir_unit.iter().enumerate() {
+                dot += v[(i, q)] * di;
+            }
+            tail.push(dot);
+        }
         return l2_norm(&tail);
     }
-    let mut residual = vec![0.0_f64; p];
-    residual[column_index] = 1.0;
+    let mut residual = dir_unit.to_vec();
     for q in 0..rank {
-        let coeff = v[(column_index, q)];
+        let mut coeff = 0.0_f64;
+        for (i, &di) in dir_unit.iter().enumerate() {
+            coeff += v[(i, q)] * di;
+        }
         for (i, slot) in residual.iter_mut().enumerate() {
             *slot -= v[(i, q)] * coeff;
         }
     }
     l2_norm(&residual)
+}
+
+/// Compute $\|P_{\operatorname{null}} e_j\|_2$ from thin SVD right singular vectors $V$
+/// at numerical rank `rank` without catastrophic cancellation near $1$.
+fn target_null_distance(v: MatRef<'_, f64>, rank: usize, column_index: usize) -> f64 {
+    let mut e_j = vec![0.0_f64; v.nrows()];
+    e_j[column_index] = 1.0;
+    target_null_distance_dir(v, rank, &e_j)
 }
 
 /// Complementary unit-column-norm rank-drop check on the exact nonzero columns of $X_{-g}$.
@@ -1891,7 +2059,7 @@ fn confirm_estimable_unit_scaled_complement(
 /// definite structural dependence takes priority over numerical uncertainty, which in turn
 /// takes priority over estimability. Both non-estimable outcomes are deferred strictly to
 /// CR0 inference/explanation so point estimates and HC0 remain available.
-fn check_ols_cr0_estimability(
+pub(crate) fn check_ols_cr0_estimability(
     x: MatRef<'_, f64>,
     hat_diag: &[f64],
     root_n_clusters: usize,

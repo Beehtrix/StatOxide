@@ -55,7 +55,8 @@ pub(crate) fn validate_design_inner(
         }
 
         let mut first_uncertainty: Option<(&str, &str)> = None;
-        for leaf in inner.leaves() {
+        for leaf_record in inner.leaves() {
+            let leaf = leaf_record.info();
             if let Some(ref restriction) = leaf.cr0_restriction {
                 match restriction.kind {
                     Cr0RestrictionKind::InsufficientIndependentClusters { effective_clusters } => {

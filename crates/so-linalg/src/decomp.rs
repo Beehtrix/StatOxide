@@ -19,6 +19,7 @@ use faer::linalg::triangular_solve::{
 use faer::{Accum, Col, ColRef, Conj, Mat, MatRef, Side};
 use so_core::{SoError, SoResult};
 
+use crate::group::neumaier_sum;
 use crate::view::{symmetrize_in_place, validate_finite_col, validate_finite_mat};
 
 fn validate_non_empty_mat(context: &str, a: MatRef<'_, f64>) -> SoResult<()> {
@@ -431,6 +432,100 @@ impl ColPivQrSolver {
         h
     }
 
+    /// Solve the $p \times p$ lower-triangular pivoted system $R^\top u = \Pi^\top v$
+    /// for a validated full-column-rank factorization ($r = p$).
+    fn solve_r_transpose_pivoted(
+        &self,
+        context: &str,
+        name: &str,
+        vec: &[f64],
+    ) -> SoResult<Vec<f64>> {
+        let p = self.ncols;
+        if vec.len() != p {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{context} {name}"),
+                expected: p,
+                actual: vec.len(),
+            });
+        }
+        if self.rank < p {
+            return Err(SoError::SingularMatrix(format!(
+                "{context} requires full column rank {p}, got {}",
+                self.rank
+            )));
+        }
+        for (index, &v) in vec.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: name.to_owned(),
+                    index,
+                });
+            }
+        }
+
+        let mut rhs = Mat::<f64>::zeros(p, 1);
+        match &self.inner {
+            QrFactorInner::Blocked(_) => {
+                for (j, &val) in vec.iter().enumerate() {
+                    rhs[(j, 0)] = val;
+                }
+            }
+            QrFactorInner::Pivoted(qr) => {
+                let fwd = qr.P().arrays().0;
+                for (j, &orig_idx) in fwd[..p].iter().enumerate() {
+                    rhs[(j, 0)] = vec[orig_idx];
+                }
+            }
+        }
+
+        let par = faer::get_global_parallelism();
+        let r_t = self.inner.thin_r().get(..p, ..p).transpose();
+        solve_lower_triangular_in_place(r_t, rhs.as_mut(), par);
+
+        let mut out = Vec::with_capacity(p);
+        for j in 0..p {
+            let val = rhs[(j, 0)];
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{context}: R^T triangular solve produced non-finite value"
+                )));
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    /// Compute the exact bilinear form $a^\top (X^\top X)^{-1} b = (R^{-\top}\Pi^\top a)^\top
+    /// (R^{-\top}\Pi^\top b)$ for a full-column-rank design ($r = p$) without forming
+    /// $X^\top X$ or squaring the condition number in the triangular solve.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if `self.rank() < self.ncols()`,
+    /// [`SoError::DimensionMismatch`] if `left.len() != self.ncols()` or
+    /// `right.len() != self.ncols()`, [`SoError::NonFiniteInput`] on non-finite entries,
+    /// or [`SoError::NumericalInstability`] on non-finite intermediate values.
+    pub fn solve_xtx_inv_bilinear(&self, left: &[f64], right: &[f64]) -> SoResult<f64> {
+        let u_left =
+            self.solve_r_transpose_pivoted("ColPivQrSolver::solve_xtx_inv_bilinear", "left", left)?;
+        let u_right = self.solve_r_transpose_pivoted(
+            "ColPivQrSolver::solve_xtx_inv_bilinear",
+            "right",
+            right,
+        )?;
+        let mut products = Vec::with_capacity(u_left.len());
+        for (&a, &b) in u_left.iter().zip(u_right.iter()) {
+            let prod = a * b;
+            if !prod.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "ColPivQrSolver::solve_xtx_inv_bilinear: product overflowed".to_owned(),
+                ));
+            }
+            products.push(prod);
+        }
+        neumaier_sum(&products)
+    }
+
     /// Compute the contrast score-projection vector $X (X^\top X)^{-1} v = Q (R^{-\top} \Pi^\top v)$
     /// for a full-column-rank design ($r = p$) without forming $X^\top X$ or squaring the
     /// condition number.
@@ -443,50 +538,19 @@ impl ColPivQrSolver {
     /// [`SoError::NumericalInstability`] if the triangular solve or Householder apply overflows.
     pub fn solve_x_xtx_inv_contrast(&self, contrast: &[f64]) -> SoResult<Vec<f64>> {
         let p = self.ncols;
-        if contrast.len() != p {
-            return Err(SoError::DimensionMismatch {
-                context: "ColPivQrSolver::solve_x_xtx_inv_contrast contrast".to_owned(),
-                expected: p,
-                actual: contrast.len(),
-            });
-        }
-        if self.rank < p {
-            return Err(SoError::SingularMatrix(format!(
-                "ColPivQrSolver::solve_x_xtx_inv_contrast requires full column rank {p}, got {}",
-                self.rank
-            )));
-        }
-        for (index, &v) in contrast.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(SoError::NonFiniteInput {
-                    name: "contrast".to_owned(),
-                    index,
-                });
-            }
-        }
+        let u = self.solve_r_transpose_pivoted(
+            "ColPivQrSolver::solve_x_xtx_inv_contrast",
+            "contrast",
+            contrast,
+        )?;
 
-        // Permute contrast: rhs = Pi^T v.
         let mut h = Mat::<f64>::zeros(self.nrows, 1);
-        match &self.inner {
-            QrFactorInner::Blocked(_) => {
-                for (j, &val) in contrast.iter().enumerate() {
-                    h[(j, 0)] = val;
-                }
-            }
-            QrFactorInner::Pivoted(qr) => {
-                let fwd = qr.P().arrays().0;
-                for (j, &orig_idx) in fwd[..p].iter().enumerate() {
-                    h[(j, 0)] = contrast[orig_idx];
-                }
-            }
+        for (j, &val) in u.iter().enumerate() {
+            h[(j, 0)] = val;
         }
 
-        // Solve R^T h_top = Pi^T v (R^T is lower triangular).
+        // Apply thin Q to [u; 0] in place via Householder sequence.
         let par = faer::get_global_parallelism();
-        let r_t = self.inner.thin_r().get(..p, ..p).transpose();
-        solve_lower_triangular_in_place(r_t, h.as_mut().subrows_mut(0, p), par);
-
-        // Apply thin Q to [h_top; 0] in place via Householder sequence.
         let q_basis = self.inner.q_basis().get(.., ..p);
         let q_coeff = self.inner.q_coeff().get(.., ..p);
         let block_size = q_coeff.nrows();
@@ -1582,6 +1646,46 @@ mod tests {
         ));
         assert!(matches!(
             qr_well.solve_x_xtx_inv_contrast(&[1.0, f64::NAN, 0.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        // 4. Bilinear form a^T (X^T X)^{-1} b matches xtx_pinv on blocked & forced-pivot matrices.
+        let u = [-0.25, 1.5, 0.5];
+        let bil_well = qr_well.solve_xtx_inv_bilinear(&u, &v).unwrap();
+        let mut expected_well = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                expected_well += u[i] * xtx_inv[(i, j)] * v[j];
+            }
+        }
+        assert!((bil_well - expected_well).abs() < 1e-13);
+
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut ei = [0.0; 3];
+                let mut ej = [0.0; 3];
+                ei[i] = 1.0;
+                ej[j] = 1.0;
+                let got = qr_piv.solve_xtx_inv_bilinear(&ei, &ej).unwrap();
+                let exp = xtx_inv_piv[(i, j)];
+                let scale = exp.abs().max(1.0);
+                assert!(
+                    (got - exp).abs() <= 1e-10 * scale,
+                    "bilinear ({i},{j}): {got} vs {exp}"
+                );
+            }
+        }
+
+        assert!(matches!(
+            qr_sing.solve_xtx_inv_bilinear(&[1.0, 0.0], &[0.0, 1.0]),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            qr_well.solve_xtx_inv_bilinear(&[1.0, 0.0], &[1.0, 0.0, 0.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            qr_well.solve_xtx_inv_bilinear(&[1.0, 0.0, 0.0], &[1.0, f64::INFINITY, 0.0]),
             Err(SoError::NonFiniteInput { .. })
         ));
     }

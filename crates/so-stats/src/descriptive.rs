@@ -6,10 +6,10 @@ use std::f64::consts::SQRT_2;
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, SoError, SoResult, validate_finite_slice, validate_non_empty, validate_positive,
-    validate_probability,
+    Alternative, ColumnView, SoError, SoResult, TableView, validate_finite_slice,
+    validate_non_empty, validate_positive, validate_probability,
 };
-use so_infer::{Estimate, Rows};
+use so_infer::{Estimate, GeneratedColumn, Rows};
 use so_linalg::{accurate_mean, mean_estimate_parts};
 use so_special::{NeumaierSum, norm_ppf};
 
@@ -374,6 +374,142 @@ pub fn mean_estimate(rows: &Rows, y: &[f64]) -> SoResult<Estimate> {
         &parts.contributions,
         "mean",
     )
+}
+
+/// Compute the sample mean of a [`GeneratedColumn`] with full first-order propagation of
+/// upstream estimation uncertainty.
+///
+/// Combines the direct sample-mean contributions $(p_i - \bar{p}) / |M|$ on `predicted.rows()`
+/// with the upstream pullback along uniform row-wise sensitivities $\alpha_i = +1/|M|$.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `predicted.len() < 2`,
+/// [`SoError::NumericalInstability`] if mean or contribution arithmetic fails numerically,
+/// or propagates errors from [`GeneratedColumn::pullback`] and [`Estimate::try_add_upstream`].
+pub fn mean_generated(predicted: &GeneratedColumn) -> SoResult<Estimate> {
+    let m = predicted.len();
+    if m < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "mean_generated requires at least 2 selected units".to_owned(),
+            required: 2,
+            actual: m,
+        });
+    }
+    let parts = mean_estimate_parts(predicted.values())?;
+    let label = format!("mean:{}", predicted.label());
+    let local = Estimate::from_contributions_two_part(
+        predicted.rows(),
+        parts.mean,
+        parts.mean_lo,
+        parts.err_bound,
+        &parts.contributions,
+        label,
+    )?;
+    let inv_m = 1.0 / (m as f64);
+    let adjoint = vec![inv_m; m];
+    let upstream = predicted.pullback(&adjoint)?;
+    local.try_add_upstream(&upstream)
+}
+
+/// Compute the mean residual $q = |E|^{-1} \sum_{i \in E} (y_i - p_i)$ of observed outcomes
+/// `y` against a [`GeneratedColumn`] `predicted` aligned to the same local rows, propagating
+/// upstream estimation uncertainty via row-wise sensitivities $\alpha_i = -1/|E|$.
+///
+/// Records declared support $F \cup E$ and retains both upstream and evaluation leaves in
+/// [`so_infer::Explanation`], even when contributions cancel identically to zero.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `y.len() != predicted.len()`,
+/// [`SoError::InsufficientObservations`] if `predicted.len() < 2`,
+/// [`SoError::NonFiniteInput`] if `y` contains non-finite values,
+/// [`SoError::NumericalInstability`] if any residual $y_i - p_i$ or contribution overflows,
+/// or propagates errors from [`GeneratedColumn::pullback`] and [`Estimate::try_add_upstream`].
+pub fn residual_mean_estimate(predicted: &GeneratedColumn, y: &[f64]) -> SoResult<Estimate> {
+    let m = predicted.len();
+    if y.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "residual_mean_estimate y".to_owned(),
+            expected: m,
+            actual: y.len(),
+        });
+    }
+    if m < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "residual_mean_estimate requires at least 2 selected units".to_owned(),
+            required: 2,
+            actual: m,
+        });
+    }
+    validate_finite_slice("y", y)?;
+
+    let preds = predicted.values();
+    let mut residuals = Vec::with_capacity(m);
+    for (i, (&yi, &pi)) in y.iter().zip(preds.iter()).enumerate() {
+        let ri = yi - pi;
+        if !ri.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "residual_mean_estimate: non-finite residual at local index {i}"
+            )));
+        }
+        residuals.push(ri);
+    }
+
+    let parts = mean_estimate_parts(&residuals)?;
+    let label = format!("mean:residual({})", predicted.label());
+    let local = Estimate::from_contributions_two_part(
+        predicted.rows(),
+        parts.mean,
+        parts.mean_lo,
+        parts.err_bound,
+        &parts.contributions,
+        label,
+    )?;
+    let neg_inv_m = -1.0 / (m as f64);
+    let adjoint = vec![neg_inv_m; m];
+    let upstream = predicted.pullback(&adjoint)?;
+    local.try_add_upstream(&upstream)
+}
+
+/// Extract numeric `response_col` from `table` (aligned to `predicted.rows()`) and compute
+/// the mean residual via [`residual_mean_estimate`].
+///
+/// Checks table row count, response column existence, numeric type (`F64`/`I64`/`Bool`),
+/// and finiteness strictly at residual evaluation time.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `table.nrows() != predicted.len()`,
+/// [`SoError::InvalidInput`] if `response_col` is missing,
+/// [`SoError::UnsupportedOperation`] if `response_col` is categorical, or propagates
+/// validation and numerical errors from [`residual_mean_estimate`].
+pub fn residual_mean_table(
+    predicted: &GeneratedColumn,
+    table: &TableView<'_>,
+    response_col: &str,
+) -> SoResult<Estimate> {
+    if table.nrows() != predicted.len() {
+        return Err(SoError::DimensionMismatch {
+            context: format!("residual_mean_table `{response_col}`"),
+            expected: predicted.len(),
+            actual: table.nrows(),
+        });
+    }
+    match table.column(response_col)? {
+        ColumnView::F64(slice) => residual_mean_estimate(predicted, slice),
+        ColumnView::I64(slice) => {
+            let y: Vec<f64> = slice.iter().map(|&v| v as f64).collect();
+            residual_mean_estimate(predicted, &y)
+        }
+        ColumnView::Bool(slice) => {
+            let y: Vec<f64> = slice.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
+            residual_mean_estimate(predicted, &y)
+        }
+        ColumnView::Categorical { .. } => Err(SoError::UnsupportedOperation(format!(
+            "residual_mean_table does not support categorical response column `{response_col}`"
+        ))),
+    }
 }
 
 /// Weighted arithmetic mean $\bar{x}_w = \frac{\sum w_i x_i}{\sum w_i}$.
@@ -1436,5 +1572,92 @@ mod tests {
                 .iter()
                 .any(|d| d.contains("two-part center"))
         );
+    }
+
+    #[test]
+    fn generated_mean_and_residual_mean_propagate_custom_upstream_pullback() {
+        use so_core::{ColumnView, TableView};
+        use so_infer::{
+            InferenceRequest, InferenceStatus, InferenceVcov, Sample, StageIdentity,
+            UpstreamPullback,
+        };
+        use std::sync::Arc;
+
+        // Constant-model upstream stage: p_i = theta_hat = mean(d_F) on first 4 rows.
+        struct MeanStagePullback {
+            fit_rows: Rows,
+            stage_id: StageIdentity,
+            fit_signed: Vec<f64>,
+        }
+
+        impl UpstreamPullback for MeanStagePullback {
+            fn pullback(&self, adjoint: &[f64]) -> SoResult<Estimate> {
+                let weight_sum: f64 = adjoint.iter().sum();
+                let signed: Vec<f64> = self.fit_signed.iter().map(|&c| weight_sum * c).collect();
+                Estimate::from_upstream_pullback(
+                    &self.fit_rows,
+                    &self.stage_id,
+                    &signed,
+                    "custom:mean_stage",
+                )
+            }
+        }
+
+        let ids = [10, 20, 30, 40, 50, 60];
+        let clusters = [1, 1, 2, 2, 3, 3];
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        let fit_rows = sample.select(&[10, 20, 30, 40]).unwrap();
+        let eval_rows = sample.select(&[30, 40, 50, 60]).unwrap();
+
+        let d_fit = [2.0, 4.0, 6.0, 8.0]; // mean = 5.0, signed = [-0.75, -0.25, 0.25, 0.75]
+        let fit_mean = 5.0;
+        let fit_signed: Vec<f64> = d_fit.iter().map(|&v| (v - fit_mean) / 4.0).collect();
+
+        let pb = Arc::new(MeanStagePullback {
+            fit_rows,
+            stage_id: StageIdentity::new(),
+            fit_signed: fit_signed.clone(),
+        });
+        let pred =
+            GeneratedColumn::new(eval_rows.clone(), vec![fit_mean; 4], "p_const", pb).unwrap();
+
+        // 1. mean_generated(p) equals fit_mean with full upstream uncertainty (direct terms are 0).
+        let mg = mean_generated(&pred).unwrap();
+        assert!((mg.value() - 5.0).abs() < 1e-14);
+        assert_eq!(mg.support_len(), 6); // F U E = all 6 units
+        assert_eq!(mg.leaves().len(), 2);
+        let mg_hc0 = mg
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap();
+        assert_eq!(mg_hc0.status, InferenceStatus::Ok);
+        let expected_var: f64 = fit_signed.iter().map(|c| c * c).sum();
+        assert!((mg_hc0.std_error.unwrap().powi(2) - expected_var).abs() < 1e-14);
+
+        // 2. residual_mean_estimate & residual_mean_table check missing/categorical columns.
+        let y_eval = [6.0, 8.0, 10.0, 12.0];
+        let rm = residual_mean_estimate(&pred, &y_eval).unwrap();
+        assert!((rm.value() - 4.0).abs() < 1e-14);
+        assert_eq!(rm.leaves().len(), 2);
+
+        let tbl = TableView::from_columns([("y", ColumnView::F64(&y_eval))]).unwrap();
+        let rm_tbl = residual_mean_table(&pred, &tbl, "y").unwrap();
+        assert_eq!(rm_tbl.value(), rm.value());
+        assert_eq!(
+            rm_tbl
+                .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                .to_bits(),
+            rm.infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                .to_bits()
+        );
+        assert!(matches!(
+            residual_mean_table(&pred, &tbl, "missing_y"),
+            Err(SoError::InvalidInput(_))
+        ));
     }
 }

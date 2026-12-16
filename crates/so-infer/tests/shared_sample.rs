@@ -1302,3 +1302,89 @@ fn round4_same_leaf_restriction_precedence_and_two_part_precision_boundaries() {
         Err(SoError::NumericalInstability(_))
     ));
 }
+
+#[test]
+fn phase2_same_selection_stage_identity_dedup_and_cr0_lattice_merge() {
+    use so_infer::{Cr0RestrictionKind, StageIdentity};
+
+    let sample = Sample::new(&IDS, Some(&SITE)).expect("8-unit sample");
+    let full = sample.rows();
+    let full_mapped = sample.select(&IDS).expect("mapped full");
+    let reversed = sample
+        .select(&[55, 4, 88, 23, 18, 70, 9, 41])
+        .expect("reversed");
+    let sub1 = sample.select(&[18, 9, 70, 41]).expect("sub1");
+    let sub1_dup = sample.select(&[18, 9, 70, 41]).expect("sub1 dup");
+    let sub1_reordered = sample.select(&[41, 70, 9, 18]).expect("sub1 reordered");
+    let other_sample = Sample::new(&IDS, Some(&SITE)).expect("other root");
+
+    assert!(full.same_selection(&full));
+    assert!(full.same_selection(&full_mapped));
+    assert!(full_mapped.same_selection(&full));
+    assert!(!full.same_selection(&reversed));
+    assert!(sub1.same_selection(&sub1_dup));
+    assert!(!sub1.same_selection(&sub1_reordered));
+    assert!(!full.same_selection(&other_sample.rows()));
+
+    // Shared StageIdentity deduplicates provenance across branches while preserving BOTH
+    // numerical paths AND lattice-merging any direction-specific CR0 restriction.
+    let stage = StageIdentity::new();
+    let stage_clone = stage.clone();
+    let other_stage = StageIdentity::new();
+    assert!(stage.same_stage(&stage_clone));
+    assert!(!stage.same_stage(&other_stage));
+
+    let up_a = Estimate::from_upstream_pullback(&full, &stage, &[0.1; 8], "stage1").unwrap();
+    let up_b_restricted =
+        Estimate::from_upstream_pullback(&full, &stage_clone, &[0.2; 8], "stage1")
+            .unwrap()
+            .with_cr0_restriction("direction b depends on single cluster", 1)
+            .unwrap();
+
+    let loc_a = Estimate::from_contributions(&sub1, 2.0, &[0.25, -0.25, 0.5, -0.5], "a").unwrap();
+    let loc_b = Estimate::from_contributions(&sub1, 5.0, &[-0.25, 0.25, 0.25, -0.25], "b").unwrap();
+
+    let a = loc_a.try_add_upstream(&up_a).unwrap();
+    let b = loc_b.try_add_upstream(&up_b_restricted).unwrap();
+    assert_eq!(a.label(), "a");
+    assert_eq!(b.label(), "b");
+    assert_eq!(a.leaves().len(), 2);
+    assert_eq!(b.leaves().len(), 2);
+
+    // Combine b - a: 3 leaves (stage1 deduplicated, a, b), numerical upstream path = 0.2 - 0.1 = 0.1,
+    // and CR0 restriction from branch b survives on the merged stage1 leaf!
+    let diff = b.try_sub(&a).unwrap();
+    assert_eq!(diff.leaves().len(), 3);
+    assert_eq!(diff.support_len(), 8);
+    let stage_leaf = diff
+        .leaves()
+        .find(|l| l.label == "stage1")
+        .expect("stage1 leaf present");
+    assert_eq!(
+        stage_leaf.cr0_restriction.as_ref().map(|r| r.kind),
+        Some(Cr0RestrictionKind::InsufficientIndependentClusters {
+            effective_clusters: 1
+        })
+    );
+    // HC0 succeeds, CR0 fails with InsufficientObservations.
+    assert_eq!(
+        diff.infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    assert!(matches!(
+        diff.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+        Err(SoError::InsufficientObservations {
+            required: 2,
+            actual: 1,
+            ..
+        })
+    ));
+
+    // Trying to pass a nonzero estimate to `try_add_upstream` fails explicitly.
+    assert!(matches!(
+        loc_a.try_add_upstream(&loc_b),
+        Err(SoError::InvalidInput(_))
+    ));
+}

@@ -1946,6 +1946,7 @@ fn autoinference_solver_counts_prove_zero_refits_on_infer_and_explain() {
         after_extract,
         OlsSolverCounts {
             scalar_solves: 2,
+            stage_fits: 0,
             full_fits: 0,
             cholesky_attempts: 2,
             qr_fallbacks: 0,
@@ -1993,6 +1994,7 @@ fn autoinference_solver_counts_prove_zero_refits_on_infer_and_explain() {
         ols_solver_counts(),
         OlsSolverCounts {
             scalar_solves: 3,
+            stage_fits: 0,
             full_fits: 0,
             cholesky_attempts: 3,
             qr_fallbacks: 0,
@@ -2017,4 +2019,481 @@ fn autoinference_solver_counts_prove_zero_refits_on_infer_and_explain() {
     let after_full = ols_solver_counts();
     assert_eq!(after_full.scalar_solves, 4);
     assert_eq!(after_full.full_fits, 1);
+}
+
+#[test]
+fn phase2a_eight_row_residual_mean_exact_solver_counts_and_direction_cr0() {
+    use crate::linear::{OlsSolverCounts, ols_solver_counts, reset_ols_solver_counts};
+    use so_infer::{Estimate, InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+    use so_linalg::mean_estimate_parts;
+
+    // Helper using only `GeneratedColumn::pullback` (keeps `so-reg` independent of `so-stats`).
+    fn eval_residual_mean(
+        pred: &so_infer::GeneratedColumn,
+        y_eval: &[f64],
+    ) -> so_core::SoResult<Estimate> {
+        let m = pred.len();
+        let residuals: Vec<f64> = y_eval
+            .iter()
+            .zip(pred.values().iter())
+            .map(|(&yi, &pi)| yi - pi)
+            .collect();
+        let parts = mean_estimate_parts(&residuals)?;
+        let local = Estimate::from_contributions_two_part(
+            pred.rows(),
+            parts.mean,
+            parts.mean_lo,
+            parts.err_bound,
+            &parts.contributions,
+            "eval:residual_mean",
+        )?;
+        let adjoint = vec![-1.0 / (m as f64); m];
+        let upstream = pred.pullback(&adjoint)?;
+        local.try_add_upstream(&upstream)
+    }
+
+    let ids = [41, 9, 70, 18, 23, 88, 4, 55];
+    let site = [8, 8, 2, 2, 7, 7, 3, 3];
+    let t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let y = [4.0, 5.0, 8.0, 9.0, 6.0, 10.0, 10.0, 12.0];
+
+    let sample = Sample::new(&ids, Some(&site)).unwrap();
+    let all_rows = sample.rows();
+    let x_full = Mat::from_fn(8, 2, |i, j| if j == 0 { 1.0 } else { t[i] });
+
+    reset_ols_solver_counts();
+    let stage1 = OlsModel::fit_stage(&all_rows, x_full.as_ref(), &y, "stage1:y~1+t").unwrap();
+    let after_stage1 = ols_solver_counts();
+    assert_eq!(
+        after_stage1,
+        OlsSolverCounts {
+            scalar_solves: 0,
+            stage_fits: 1,
+            full_fits: 0,
+            cholesky_attempts: 0,
+            qr_fallbacks: 0,
+        }
+    );
+
+    // 1. Full sample (same units, same weights): exact 0 & Degenerate without threshold.
+    let pred_full = stage1.predict(&all_rows, x_full.as_ref()).unwrap();
+    let q_full = eval_residual_mean(&pred_full, &y).unwrap();
+    assert_eq!(q_full.value(), 0.0);
+    assert_eq!(q_full.support_len(), 8);
+    assert_eq!(q_full.leaves().len(), 2);
+    for vcov in [InferenceVcov::Hc0, InferenceVcov::Cr0] {
+        let out = q_full.infer(&InferenceRequest::new(vcov)).unwrap();
+        assert_eq!(out.status, InferenceStatus::Degenerate);
+        assert_eq!(out.std_error, Some(0.0));
+        let exp = q_full.explain(&InferenceRequest::new(vcov)).unwrap();
+        assert_eq!(exp.leaves.len(), 2);
+        assert_eq!(exp.union_support_len, 8);
+    }
+
+    // 2. Subset `[18, 9, 70, 41]` (root indices [3, 1, 2, 0]): q = -3/2, HC0=23/32, CR0=43/32.
+    let sub_idx = [3usize, 1, 2, 0];
+    let sub_ids: Vec<i64> = sub_idx.iter().map(|&i| ids[i]).collect();
+    let sub_rows = sample.select(&sub_ids).unwrap();
+    let x_sub = Mat::from_fn(4, 2, |r, c| if c == 0 { 1.0 } else { t[sub_idx[r]] });
+    let y_sub: Vec<f64> = sub_idx.iter().map(|&i| y[i]).collect();
+
+    let pred_sub = stage1.predict(&sub_rows, x_sub.as_ref()).unwrap();
+    let q_sub = eval_residual_mean(&pred_sub, &y_sub).unwrap();
+    assert!((q_sub.value() - (-1.5)).abs() <= 1e-12);
+
+    let hc0_sub = q_sub
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    let cr0_sub = q_sub
+        .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+        .unwrap();
+    assert!((hc0_sub.std_error.unwrap().powi(2) - 23.0 / 32.0).abs() <= 1e-12);
+    assert!((cr0_sub.std_error.unwrap().powi(2) - 43.0 / 32.0).abs() <= 1e-12);
+    let _exp_sub = q_sub
+        .explain(&InferenceRequest::new(InferenceVcov::Cr0))
+        .unwrap();
+
+    // Zero additional fits across predictions, evaluations, design switches, and explain!
+    assert_eq!(ols_solver_counts(), after_stage1);
+
+    // Positive control: a second stage fit increments `stage_fits` immediately.
+    let _stage1_refit =
+        OlsModel::fit_stage(&all_rows, x_full.as_ref(), &y, "stage1:refit").unwrap();
+    assert_eq!(ols_solver_counts().stage_fits, 2);
+
+    // Cholesky vs QR fallback counting on general continuous designs (p = 3).
+    let mut rng = SoRng::seed(9001);
+    let n_gen = 24usize;
+    let gen_ids: Vec<i64> = (1..=n_gen as i64).collect();
+    let gen_clusters: Vec<i64> = (0..n_gen).map(|i| (i / 4) as i64).collect();
+    let gen_sample = Sample::new(&gen_ids, Some(&gen_clusters)).unwrap();
+    let x_well = Mat::from_fn(n_gen, 3, |i, j| match j {
+        0 => 1.0,
+        1 => (i as f64) * 0.1 - 1.2,
+        _ => rng.standard_normal(),
+    });
+    let y_gen: Vec<f64> = (0..n_gen)
+        .map(|i| 1.0 + 0.5 * x_well[(i, 1)] - 0.3 * x_well[(i, 2)] + rng.standard_normal())
+        .collect();
+    reset_ols_solver_counts();
+    let stage_chol =
+        OlsModel::fit_stage(&gen_sample.rows(), x_well.as_ref(), &y_gen, "chol_stage").unwrap();
+    assert_eq!(
+        ols_solver_counts(),
+        OlsSolverCounts {
+            scalar_solves: 0,
+            stage_fits: 1,
+            full_fits: 0,
+            cholesky_attempts: 1,
+            qr_fallbacks: 0,
+        }
+    );
+    let _p_gen = stage_chol
+        .predict(&gen_sample.rows(), x_well.as_ref())
+        .unwrap();
+    assert_eq!(ols_solver_counts().stage_fits, 1);
+
+    // Near-collinear design enters QR fallback once.
+    let x_near = Mat::from_fn(n_gen, 3, |i, j| match j {
+        0 => 1.0,
+        1 => (i as f64) - 11.5,
+        _ => ((i as f64) - 11.5) + 1e-10 * ((i % 3) as f64 - 1.0),
+    });
+    let _stage_qr =
+        OlsModel::fit_stage(&gen_sample.rows(), x_near.as_ref(), &y_gen, "qr_stage").unwrap();
+    let qr_counts = ols_solver_counts();
+    assert_eq!(qr_counts.stage_fits, 2);
+    assert_eq!(qr_counts.qr_fallbacks, 1);
+
+    // Direction-wise CR0 estimability on Stage 1: cluster-0 dummy `d0` is restricted ONLY when
+    // the queried evaluation direction touches `d0`, leaving HC0 valid in both cases.
+    let s10 = Sample::new(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        Some(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4]),
+    )
+    .unwrap();
+    let r10 = s10.rows();
+    let t10 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let d0 = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let y10 = [2.0, 4.0, 1.0, 5.0, 3.0, 5.0, 6.0, 8.0, 7.0, 11.0];
+    let x10 = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t10[i],
+        _ => d0[i],
+    });
+    let st_d0 = OlsModel::fit_stage(&r10, x10.as_ref(), &y10, "stage1:with_d0").unwrap();
+    // Eval on rows 2..10 where `d0 == 0` -> xbar_E has 0 on column 2 -> CR0 estimable!
+    let eval_no_d0 = s10.select(&[3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+    let x_eval_no_d0 = Mat::from_fn(8, 3, |i, j| x10[(i + 2, j)]);
+    let pred_ok = st_d0.predict(&eval_no_d0, x_eval_no_d0.as_ref()).unwrap();
+    let q_ok = eval_residual_mean(&pred_ok, &y10[2..]).unwrap();
+    assert_eq!(
+        q_ok.infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    // Eval on rows [1, 2, 3, 4] (clusters 0 & 1) where `d0` mean = 0.5 != 0 -> CR0 restricted!
+    let eval_has_d0 = s10.select(&[1, 2, 3, 4]).unwrap();
+    let x_eval_has_d0 = Mat::from_fn(4, 3, |i, j| x10[(i, j)]);
+    let pred_bad = st_d0.predict(&eval_has_d0, x_eval_has_d0.as_ref()).unwrap();
+    let q_bad = eval_residual_mean(&pred_bad, &y10[..4]).unwrap();
+    assert_eq!(
+        q_bad
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    assert!(matches!(
+        q_bad.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+        Err(SoError::InsufficientObservations {
+            required: 2,
+            actual: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn phase2b_three_branch_exact_three_fit_reuse_and_qr_fallback_counters() {
+    use crate::linear::{OlsSolverCounts, ols_solver_counts, reset_ols_solver_counts};
+    use crate::stage::DesignColumn;
+    use so_infer::{Estimate, InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+    use so_linalg::mean_estimate_parts;
+
+    const UNITS_CSV: &str = include_str!("../tests/fixtures/phase2b_units.csv");
+    const TARGETS_CSV: &str = include_str!("../tests/fixtures/phase2b_targets.csv");
+
+    struct UnitRow {
+        unit: i64,
+        cluster: i64,
+        x1: f64,
+        x2: f64,
+        d: f64,
+        z: f64,
+        y: f64,
+        fit_order: i32,
+        a_order: i32,
+        b_order: i32,
+        m_order: i32,
+    }
+
+    let mut rows_data = Vec::with_capacity(96);
+    for line in UNITS_CSV.lines().skip(1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), 16);
+        // Strictly ignore `c_*` columns (cols[11..16]) during model execution.
+        rows_data.push(UnitRow {
+            unit: cols[0].parse().unwrap(),
+            cluster: cols[1].parse().unwrap(),
+            x1: cols[2].parse().unwrap(),
+            x2: cols[3].parse().unwrap(),
+            d: cols[4].parse().unwrap(),
+            z: cols[5].parse().unwrap(),
+            y: cols[6].parse().unwrap(),
+            fit_order: cols[7].parse().unwrap(),
+            a_order: cols[8].parse().unwrap(),
+            b_order: cols[9].parse().unwrap(),
+            m_order: cols[10].parse().unwrap(),
+        });
+    }
+    assert_eq!(rows_data.len(), 96);
+
+    let ordered_indices = |sel: fn(&UnitRow) -> i32| -> Vec<usize> {
+        let mut pairs: Vec<(i32, usize)> = rows_data
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let ord = sel(r);
+                (ord >= 0).then_some((ord, i))
+            })
+            .collect();
+        pairs.sort_by_key(|&(ord, _)| ord);
+        pairs.into_iter().map(|(_, i)| i).collect()
+    };
+
+    let fit_idx = ordered_indices(|r| r.fit_order);
+    let a_idx = ordered_indices(|r| r.a_order);
+    let b_idx = ordered_indices(|r| r.b_order);
+    let m_idx = ordered_indices(|r| r.m_order);
+
+    let unit_ids: Vec<i64> = rows_data.iter().map(|r| r.unit).collect();
+    let clusters: Vec<i64> = rows_data.iter().map(|r| r.cluster).collect();
+    let sample = Sample::new(&unit_ids, Some(&clusters)).unwrap();
+
+    let sel_rows = |idx: &[usize]| {
+        let ids: Vec<i64> = idx.iter().map(|&i| rows_data[i].unit).collect();
+        sample.select(&ids).unwrap()
+    };
+    let build_x = |idx: &[usize]| {
+        Mat::from_fn(idx.len(), 3, |r, c| match c {
+            0 => 1.0,
+            1 => rows_data[idx[r]].x1,
+            _ => rows_data[idx[r]].x2,
+        })
+    };
+
+    let fit_rows = sel_rows(&fit_idx);
+    let a_rows = sel_rows(&a_idx);
+    let b_rows = sel_rows(&b_idx);
+    let m_rows = sel_rows(&m_idx);
+
+    let x_fit = build_x(&fit_idx);
+    let d_fit: Vec<f64> = fit_idx.iter().map(|&i| rows_data[i].d).collect();
+    let x_a = build_x(&a_idx);
+    let z_a: Vec<f64> = a_idx.iter().map(|&i| rows_data[i].z).collect();
+    let y_a: Vec<f64> = a_idx.iter().map(|&i| rows_data[i].y).collect();
+    let x_b = build_x(&b_idx);
+    let z_b: Vec<f64> = b_idx.iter().map(|&i| rows_data[i].z).collect();
+    let y_b: Vec<f64> = b_idx.iter().map(|&i| rows_data[i].y).collect();
+    let x_m = build_x(&m_idx);
+    let ones_a = vec![1.0; a_idx.len()];
+    let ones_b = vec![1.0; b_idx.len()];
+
+    // Measure solver counts across the entire 2B 3-branch pipeline.
+    reset_ols_solver_counts();
+    let stage1 = OlsModel::fit_stage(&fit_rows, x_fit.as_ref(), &d_fit, "stage1:d~X").unwrap();
+    assert_eq!(
+        ols_solver_counts(),
+        OlsSolverCounts {
+            scalar_solves: 0,
+            stage_fits: 1,
+            full_fits: 0,
+            cholesky_attempts: 1,
+            qr_fallbacks: 0,
+        }
+    );
+
+    let p_a = stage1.predict(&a_rows, x_a.as_ref()).unwrap();
+    let p_b = stage1.predict(&b_rows, x_b.as_ref()).unwrap();
+    let p_m = stage1.predict(&m_rows, x_m.as_ref()).unwrap();
+    assert_eq!(ols_solver_counts().stage_fits, 1);
+    assert_eq!(ols_solver_counts().scalar_solves, 0);
+
+    let a = OlsModel::estimate_columns(
+        &a_rows,
+        &[
+            DesignColumn::Fixed(&ones_a),
+            DesignColumn::Generated(&p_a),
+            DesignColumn::Fixed(&z_a),
+        ],
+        &y_a,
+        1,
+        "ols[p]:a",
+    )
+    .unwrap();
+    let b = OlsModel::estimate_columns(
+        &b_rows,
+        &[
+            DesignColumn::Fixed(&ones_b),
+            DesignColumn::Generated(&p_b),
+            DesignColumn::Fixed(&z_b),
+        ],
+        &y_b,
+        1,
+        "ols[p]:b",
+    )
+    .unwrap();
+
+    // Mean branch via public `GeneratedColumn::pullback` (keeps `so-reg` independent of `so-stats`).
+    let m_parts = mean_estimate_parts(p_m.values()).unwrap();
+    let m_local = Estimate::from_contributions_two_part(
+        p_m.rows(),
+        m_parts.mean,
+        m_parts.mean_lo,
+        m_parts.err_bound,
+        &m_parts.contributions,
+        "mean:p",
+    )
+    .unwrap();
+    let m_up = p_m
+        .pullback(&vec![1.0 / (p_m.len() as f64); p_m.len()])
+        .unwrap();
+    let m = m_local.try_add_upstream(&m_up).unwrap();
+
+    // Exact 3 fits total: 1 upstream stage + 2 downstream OLS (0 QR fallbacks, 0 full fits).
+    let after_three_fits = ols_solver_counts();
+    assert_eq!(
+        after_three_fits,
+        OlsSolverCounts {
+            scalar_solves: 2,
+            stage_fits: 1,
+            full_fits: 0,
+            cholesky_attempts: 3,
+            qr_fallbacks: 0,
+        }
+    );
+
+    let delta = b.try_sub(&a).unwrap();
+    let lift = delta.try_div(&m).unwrap();
+    let weak = m.try_sub_const(3.0).unwrap();
+    let fragile = delta.try_div(&weak).unwrap();
+    let cancel = fragile.try_sub(&fragile).unwrap();
+
+    // Drop Stage 1, predictions, inputs, and sample; infer, recompose, and explain add 0 fits!
+    drop((
+        stage1, p_a, p_b, p_m, fit_rows, a_rows, b_rows, m_rows, sample,
+    ));
+
+    let targets: Vec<(&str, &Estimate)> = vec![
+        ("a", &a),
+        ("b", &b),
+        ("m", &m),
+        ("delta", &delta),
+        ("lift", &lift),
+    ];
+    for (line, &(name, est)) in TARGETS_CSV.lines().skip(1).zip(targets.iter()) {
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols[0], name);
+        let exp_pt: f64 = cols[1].parse().unwrap();
+        let exp_hc0: f64 = cols[2].parse().unwrap();
+        let exp_cr0: f64 = cols[3].parse().unwrap();
+        let hc0 = est
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap();
+        let cr0 = est
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap();
+        let _exp = est
+            .explain(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap();
+        assert_eq!(hc0.status, InferenceStatus::Ok);
+        assert_eq!(cr0.status, InferenceStatus::Ok);
+        assert!((hc0.estimate - exp_pt).abs() <= 1e-10 * exp_pt.abs().max(1e-2));
+        assert!((hc0.std_error.unwrap() - exp_hc0).abs() <= 1e-10 * exp_hc0);
+        assert!((cr0.std_error.unwrap() - exp_cr0).abs() <= 1e-10 * exp_cr0);
+    }
+
+    for vcov in [InferenceVcov::Hc0, InferenceVcov::Cr0] {
+        let out = cancel.infer(&InferenceRequest::new(vcov)).unwrap();
+        assert_eq!(out.status, InferenceStatus::UnstableDenominator);
+        let exp = cancel.explain(&InferenceRequest::new(vcov)).unwrap();
+        assert_eq!(exp.leaves.len(), 4);
+    }
+
+    // Recompose `lift` and query again: ZERO additional fits.
+    let _recomp = b.try_sub(&a).unwrap().try_div(&m).unwrap();
+    assert_eq!(ols_solver_counts(), after_three_fits);
+
+    // Positive controls: active Stage-1 refit, active Stage-2 refit, and QR fallback increment counters.
+    let s_pos = Sample::new(&unit_ids, Some(&clusters)).unwrap();
+    let fit_rows_pos = {
+        let ids: Vec<i64> = fit_idx.iter().map(|&i| rows_data[i].unit).collect();
+        s_pos.select(&ids).unwrap()
+    };
+    let a_rows_pos = {
+        let ids: Vec<i64> = a_idx.iter().map(|&i| rows_data[i].unit).collect();
+        s_pos.select(&ids).unwrap()
+    };
+    let st_refit = OlsModel::fit_stage(&fit_rows_pos, x_fit.as_ref(), &d_fit, "refit").unwrap();
+    assert_eq!(ols_solver_counts().stage_fits, 2);
+    assert_eq!(ols_solver_counts().cholesky_attempts, 4);
+
+    let p_a_pos = st_refit.predict(&a_rows_pos, x_a.as_ref()).unwrap();
+    let _a_refit = OlsModel::estimate_columns(
+        &a_rows_pos,
+        &[
+            DesignColumn::Fixed(&ones_a),
+            DesignColumn::Generated(&p_a_pos),
+            DesignColumn::Fixed(&z_a),
+        ],
+        &y_a,
+        1,
+        "a_refit",
+    )
+    .unwrap();
+    assert_eq!(ols_solver_counts().scalar_solves, 3);
+    assert_eq!(ols_solver_counts().cholesky_attempts, 5);
+
+    // Near-collinear downstream design triggers QR fallback once (uses `solve_xtx_inv_bilinear`).
+    let z_near: Vec<f64> = p_a_pos
+        .values()
+        .iter()
+        .enumerate()
+        .map(|(i, &pi)| pi + 1e-10 * ((i % 3) as f64 - 1.0))
+        .collect();
+    let a_qr = OlsModel::estimate_columns(
+        &a_rows_pos,
+        &[
+            DesignColumn::Fixed(&ones_a),
+            DesignColumn::Generated(&p_a_pos),
+            DesignColumn::Fixed(&z_near),
+        ],
+        &y_a,
+        1,
+        "a_qr_fallback",
+    )
+    .unwrap();
+    assert_eq!(ols_solver_counts().scalar_solves, 4);
+    assert_eq!(ols_solver_counts().qr_fallbacks, 1);
+    assert_eq!(
+        a_qr.infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
 }

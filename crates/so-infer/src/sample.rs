@@ -301,6 +301,29 @@ impl Rows {
         Arc::ptr_eq(&self.sample, &other.sample)
     }
 
+    /// Return `true` if `self` and `other` share the exact same root sample, have the exact
+    /// same length, and map every local position `0..self.len()` to the identical root index.
+    #[must_use]
+    pub fn same_selection(&self, other: &Self) -> bool {
+        if !self.same_root(other) {
+            return false;
+        }
+        match (&self.order, &other.order) {
+            (RowOrder::Identity, RowOrder::Identity) => true,
+            (RowOrder::Mapped(a), RowOrder::Mapped(b)) => {
+                Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+            }
+            (RowOrder::Identity, RowOrder::Mapped(mapped))
+            | (RowOrder::Mapped(mapped), RowOrder::Identity) => {
+                mapped.len() == self.sample.n_units()
+                    && mapped
+                        .iter()
+                        .enumerate()
+                        .all(|(pos, &root_idx)| pos == root_idx)
+            }
+        }
+    }
+
     /// Compose a Boolean mask with this selection, preserving the relative order of kept rows.
     ///
     /// # Errors

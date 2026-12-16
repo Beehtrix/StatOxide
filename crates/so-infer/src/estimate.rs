@@ -10,6 +10,7 @@ use so_linalg::{dd_add_with_err, l2_norm, neumaier_sum};
 
 use crate::infer::{Explanation, Inference, InferenceRequest};
 use crate::sample::{RowOrder, Rows, SampleInner};
+use crate::stage::StageIdentity;
 use crate::support::Support;
 
 /// Hard upper bound (in UTF-8 bytes) for generated composite expression labels.
@@ -83,6 +84,25 @@ pub struct LeafInfo {
     pub cr0_restriction: Option<Cr0Restriction>,
 }
 
+/// Internal provenance entry pairing an immutable deduplication identity token with [`LeafInfo`].
+///
+/// Regular single-stage leaves allocate a fresh identity token per leaf construction. Multiple
+/// upstream pullbacks emitted by the same fitted stage share one [`StageIdentity`] token so
+/// [`merge_leaves`] deduplicates the upstream audit entry while lattice-merging any
+/// direction-specific CR0 restrictions and retaining conservative centering bounds.
+#[derive(Clone)]
+pub(crate) struct LeafRecord {
+    identity: Arc<()>,
+    info: Arc<LeafInfo>,
+}
+
+impl LeafRecord {
+    #[inline]
+    pub(crate) fn info(&self) -> &LeafInfo {
+        &self.info
+    }
+}
+
 /// Shared immutable node backing an [`Estimate`].
 ///
 /// The allocation address of `Arc<EstimateInner>` defines object identity for $O(1)$
@@ -95,7 +115,7 @@ pub(crate) struct EstimateInner {
     value_err_bound: f64,
     contributions: Arc<[f64]>,
     support: Support,
-    leaves: Arc<[Arc<LeafInfo>]>,
+    leaves: Arc<[LeafRecord]>,
     denominators: Arc<[Arc<EstimateInner>]>,
     label: Arc<str>,
 }
@@ -137,7 +157,7 @@ impl EstimateInner {
     }
 
     #[inline]
-    pub(crate) fn leaves(&self) -> &[Arc<LeafInfo>] {
+    pub(crate) fn leaves(&self) -> &[LeafRecord] {
         &self.leaves
     }
 
@@ -763,12 +783,52 @@ fn compose_binary_label(op: &str, lhs: &str, rhs: &str) -> Arc<str> {
     Arc::from(format!("({lhs_shown} {op} {rhs_shown})"))
 }
 
-fn merge_leaves(lhs: &[Arc<LeafInfo>], rhs: &[Arc<LeafInfo>]) -> Arc<[Arc<LeafInfo>]> {
+fn merge_leaf_info(existing: &LeafInfo, incoming: &LeafInfo) -> LeafInfo {
+    let cr0_restriction = match (&existing.cr0_restriction, &incoming.cr0_restriction) {
+        (None, None) => None,
+        (Some(prev), None) => Some(prev.clone()),
+        (None, Some(next)) => Some(next.clone()),
+        (Some(prev), Some(next)) => Some(merge_cr0_restriction(Some(prev), next.clone())),
+    };
+    let centering_residual =
+        if incoming.centering_residual.abs() > existing.centering_residual.abs() {
+            incoming.centering_residual
+        } else {
+            existing.centering_residual
+        };
+    let relative_centering_residual = match (
+        existing.relative_centering_residual,
+        incoming.relative_centering_residual,
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    LeafInfo {
+        label: existing.label.clone(),
+        selected_count: existing.selected_count,
+        centering_residual,
+        relative_centering_residual,
+        all_zero_contributions: existing.all_zero_contributions && incoming.all_zero_contributions,
+        active_clusters: existing.active_clusters,
+        cr0_restriction,
+    }
+}
+
+fn merge_leaves(lhs: &[LeafRecord], rhs: &[LeafRecord]) -> Arc<[LeafRecord]> {
     let mut merged = Vec::with_capacity(lhs.len() + rhs.len());
     merged.extend(lhs.iter().cloned());
-    for leaf in rhs {
-        if !merged.iter().any(|existing| Arc::ptr_eq(existing, leaf)) {
-            merged.push(Arc::clone(leaf));
+    for incoming in rhs {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.identity, &incoming.identity))
+        {
+            if !Arc::ptr_eq(&existing.info, &incoming.info) {
+                existing.info = Arc::new(merge_leaf_info(&existing.info, &incoming.info));
+            }
+        } else {
+            merged.push(incoming.clone());
         }
     }
     Arc::from(merged)
@@ -944,6 +1004,46 @@ impl Estimate {
         signed: &[f64],
         label: impl Into<String>,
     ) -> SoResult<Self> {
+        Self::build_leaf_estimate(
+            rows,
+            value_hi,
+            value_lo,
+            value_err_bound,
+            signed,
+            label,
+            Arc::new(()),
+        )
+    }
+
+    /// Construct a zero-value upstream pullback contribution [`Estimate`] carrying a shared
+    /// [`StageIdentity`] token so multiple downstream branches sharing the same fitted
+    /// upstream stage deduplicate their upstream provenance entry while retaining every
+    /// numerical contribution path and merging direction-specific CR0 restrictions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `signed.len() != rows.len()`,
+    /// [`SoError::InsufficientObservations`] if `rows.len() < 2`,
+    /// [`SoError::NonFiniteInput`] if any entry of `signed` is non-finite, or
+    /// [`SoError::NumericalInstability`] if summing `signed` overflows.
+    pub fn from_upstream_pullback(
+        rows: &Rows,
+        stage: &StageIdentity,
+        signed: &[f64],
+        label: impl Into<String>,
+    ) -> SoResult<Self> {
+        Self::build_leaf_estimate(rows, 0.0, 0.0, 0.0, signed, label, Arc::clone(&stage.token))
+    }
+
+    fn build_leaf_estimate(
+        rows: &Rows,
+        value_hi: f64,
+        value_lo: f64,
+        value_err_bound: f64,
+        signed: &[f64],
+        label: impl Into<String>,
+        leaf_identity: Arc<()>,
+    ) -> SoResult<Self> {
         if !value_hi.is_finite() {
             return Err(SoError::NonFiniteInput {
                 name: "value".to_owned(),
@@ -1024,15 +1124,18 @@ impl Estimate {
         let (all_zero_contributions, relative_centering_residual) =
             compute_relative_centering(&contributions, centering_residual);
         let label_str = label.into();
-        let leaf = Arc::new(LeafInfo {
-            label: label_str.clone(),
-            selected_count: m,
-            centering_residual,
-            relative_centering_residual,
-            all_zero_contributions,
-            active_clusters,
-            cr0_restriction: None,
-        });
+        let leaf = LeafRecord {
+            identity: leaf_identity,
+            info: Arc::new(LeafInfo {
+                label: label_str.clone(),
+                selected_count: m,
+                centering_residual,
+                relative_centering_residual,
+                all_zero_contributions,
+                active_clusters,
+                cr0_restriction: None,
+            }),
+        };
 
         Ok(Self {
             inner: Arc::new(EstimateInner {
@@ -1055,9 +1158,14 @@ impl Estimate {
                 "Estimate::{op} applies only to a single leaf estimate"
             )));
         }
-        let mut updated_leaf = (*self.inner.leaves[0]).clone();
-        let merged = merge_cr0_restriction(updated_leaf.cr0_restriction.as_ref(), restriction);
-        updated_leaf.cr0_restriction = Some(merged);
+        let existing = &self.inner.leaves[0];
+        let mut updated_info = (*existing.info).clone();
+        let merged = merge_cr0_restriction(updated_info.cr0_restriction.as_ref(), restriction);
+        updated_info.cr0_restriction = Some(merged);
+        let updated_leaf = LeafRecord {
+            identity: Arc::clone(&existing.identity),
+            info: Arc::new(updated_info),
+        };
         Ok(Self {
             inner: Arc::new(EstimateInner {
                 sample: Arc::clone(&self.inner.sample),
@@ -1066,7 +1174,7 @@ impl Estimate {
                 value_err_bound: self.inner.value_err_bound,
                 contributions: Arc::clone(&self.inner.contributions),
                 support: self.inner.support.clone(),
-                leaves: Arc::from([Arc::new(updated_leaf)]),
+                leaves: Arc::from([updated_leaf]),
                 denominators: Arc::from([]),
                 label: Arc::clone(&self.inner.label),
             }),
@@ -1136,6 +1244,72 @@ impl Estimate {
             )));
         }
         Ok(())
+    }
+
+    /// Combine a downstream local [`Estimate`] with a zero-value upstream pullback
+    /// contribution on the shared root [`crate::Sample`].
+    ///
+    /// Preserves `self`'s two-part point estimate and label, sums root-aligned signed
+    /// contributions, records the support union $F \cup E$ (even under exact cancellation),
+    /// places upstream provenance before downstream leaves while deduplicating shared stages
+    /// by [`StageIdentity`], and preserves all random denominators.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `self` and `upstream` belong to different root
+    /// samples or if `upstream` has a non-zero point value, or [`SoError::NumericalInstability`]
+    /// if adding contributions overflows to a non-finite value.
+    pub fn try_add_upstream(&self, upstream: &Self) -> SoResult<Self> {
+        self.require_same_root(upstream, "try_add_upstream")?;
+        if !upstream.has_exact_zero_point_value() {
+            return Err(SoError::InvalidInput(
+                "Estimate::try_add_upstream: upstream contribution must have exact zero point value"
+                    .to_owned(),
+            ));
+        }
+        let mut out = Vec::with_capacity(self.inner.contributions.len());
+        for (root_idx, (&local_c, &up_c)) in self
+            .inner
+            .contributions
+            .iter()
+            .zip(upstream.inner.contributions.iter())
+            .enumerate()
+        {
+            let sum = local_c + up_c;
+            if !sum.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "Estimate::try_add_upstream: non-finite contribution sum at root index {root_idx}"
+                )));
+            }
+            out.push(sum);
+        }
+        Ok(Self {
+            inner: Arc::new(EstimateInner {
+                sample: Arc::clone(&self.inner.sample),
+                value: self.inner.value,
+                value_lo: self.inner.value_lo,
+                value_err_bound: self.inner.value_err_bound,
+                contributions: Arc::from(out),
+                support: self.inner.support.union(&upstream.inner.support),
+                leaves: merge_leaves(&upstream.inner.leaves, &self.inner.leaves),
+                denominators: merge_denominators(
+                    &self.inner.denominators,
+                    &upstream.inner.denominators,
+                    None,
+                ),
+                label: Arc::clone(&self.inner.label),
+            }),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn same_root_rows(&self, rows: &Rows) -> bool {
+        Arc::ptr_eq(&self.inner.sample, &rows.sample)
+    }
+
+    #[inline]
+    pub(crate) fn has_exact_zero_point_value(&self) -> bool {
+        self.inner.value == 0.0 && self.inner.value_lo == 0.0 && self.inner.value_err_bound == 0.0
     }
 
     /// Unary negation (`-self`).
@@ -1757,7 +1931,7 @@ impl Estimate {
 
     /// Iterate over the participating leaf metadata entries (deduplicated by identity).
     pub fn leaves(&self) -> impl ExactSizeIterator<Item = &LeafInfo> {
-        self.inner.leaves.iter().map(Arc::as_ref)
+        self.inner.leaves.iter().map(LeafRecord::info)
     }
 
     /// Return `true` if `self` and `other` reference the exact same immutable estimate node.

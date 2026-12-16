@@ -33,6 +33,7 @@ pub mod nonparametric;
 pub mod penalized;
 pub mod quantile;
 pub mod robust;
+pub mod stage;
 pub(crate) mod utils;
 pub mod vcov;
 
@@ -73,6 +74,7 @@ pub use robust::{
     MmEstimator, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, ScaleEstimator,
     TheilSenResult, theil_sen_1d,
 };
+pub use stage::{DesignColumn, OlsStage};
 pub use vcov::{
     ClusterSpec, Cr2Result, VcovRequest, WildBootstrapConfig, WildBootstrapResult,
     WildBootstrapWeight, compute_cr2_vcov, compute_sandwich_vcov, wild_cluster_bootstrap,

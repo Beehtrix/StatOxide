@@ -98,3 +98,33 @@ Use [existing SoError variants](../../../../crates/so-core/src/error.rs). Keep d
 ## 5. Oracle verification plan
 
 The acceptance matrix in the [implementation plan](../../architecture/autoinference-plan.md) is normative. Use the [mathematical fixtures](../../algorithms/kernel/influence-functions.md) and [project tolerance policy](../../architecture/verification-and-oracles.md). Each surface must reproduce both designs, both overlapping-fit examples and failure categories. Include a separate Rust integration consumer that constructs an estimate through the public protocol alone and composes it with an OLS coefficient.
+
+## 6. Phase 2 multi-stage Rust extension (dev experimental)
+
+To allow fitted predictions and residuals to enter downstream estimators without adding a crate, general graph executor, language bindings, or any edge between `so-stats` and `so-reg`, the development workspace extends the Rust protocol with a minimal model-agnostic pullback seam (see [ADR-003 Phase 2 Amendment](../../decisions/ADR-003-composable-inference.md) and [influence-functions.md Section 6](../../algorithms/kernel/influence-functions.md)):
+
+```text
+so_infer
+  Rows::same_selection(&other)                                       -> bool
+  StageIdentity::new() / same_stage(&other)                          -> StageIdentity / bool
+  Estimate::from_upstream_pullback(rows, stage, signed, label)       -> SoResult<Estimate>
+  Estimate::try_add_upstream(&upstream)                              -> SoResult<Estimate>
+  trait UpstreamPullback { fn pullback(&self, adjoint: &[f64]) -> SoResult<Estimate>; }
+  GeneratedColumn::new(rows, values, label, pullback)                -> SoResult<GeneratedColumn>
+  GeneratedColumn::{rows, values, len, is_empty, label, pullback}
+
+so_stats
+  mean_generated(predicted: &GeneratedColumn)                        -> SoResult<Estimate>
+  residual_mean_estimate(predicted: &GeneratedColumn, y: &[f64])     -> SoResult<Estimate>
+  residual_mean_table(predicted: &GeneratedColumn, table, col)       -> SoResult<Estimate>
+
+so_reg
+  OlsModel::fit_stage(rows, x, y, label)                             -> SoResult<OlsStage>
+  OlsModel::fit_stage_formula(rows, table, formula)                  -> SoResult<OlsStage>
+  OlsStage::{rows, coefficients, n_features, label, predict, predict_table}
+  enum DesignColumn<'a> { Fixed(&'a [f64]), Generated(&'a GeneratedColumn) }
+  OlsModel::estimate_columns(rows, columns, y, column_index, label)  -> SoResult<Estimate>
+```
+
+- **Audit & deduplication:** Each upstream pullback attaches the Stage-1 fit's shared `StageIdentity` so multi-branch expressions (`delta = b - a`, `lift = delta / m`) sum all numerical upstream paths while deduplicating Stage-1 provenance in `Explanation::leaves` and lattice-merging any direction-specific `Cr0Restriction`.
+- **Alignment & failure guards:** `GeneratedColumn::pullback` validates adjoint length, finiteness, matching root sample, and zero upstream point shift. `OlsModel::estimate_columns` requires `same_selection` (identical root, subset, and local order) for every generated column. Predictor columns are validated in `predict_table`; response columns are validated in `residual_mean_table`. Single active cluster in either stage restricts CR0 only (`InsufficientObservations`), preserving HC0.

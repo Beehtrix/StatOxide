@@ -48,8 +48,9 @@ pub use correlation::{
 };
 pub use descriptive::{
     DescribeSummary, QuantileMethod, TieMethod, describe, ecdf, huber_location, iqr, kurtosis, mad,
-    mean, mean_estimate, median, qn_scale, quantile, quantiles, rank_data, skewness, sn_scale,
-    std_dev, trimmed_mean, variance, weighted_mean, weighted_variance, winsorize,
+    mean, mean_estimate, mean_generated, median, qn_scale, quantile, quantiles, rank_data,
+    residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev, trimmed_mean,
+    variance, weighted_mean, weighted_variance, winsorize,
 };
 pub use entropy::{DiffEntropyMethod, differential_entropy, shannon_entropy};
 pub use experiments::{

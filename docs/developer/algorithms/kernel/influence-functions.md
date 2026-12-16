@@ -152,3 +152,71 @@ To reproduce these fractions, residualize `t` against the other columns in each 
 ### Literature
 
 [Holst's influence-function examples](https://cran.r-project.org/web/packages/lava/vignettes/influencefunction.html) cover common IDs, subgroups and transformations. [Stata's suest manual](https://www.stata.com/manuals/rsuest.pdf) describes joint score-based covariance across fitted equations. [Luedtke's work on automatic debiasing](https://arxiv.org/abs/2405.08675) motivates a later research track for deriving efficient influence functions. The first implementation takes a justified linearization from each producer.
+
+---
+
+## 6. Multi-stage first-order propagation (Phase 2A & 2B)
+
+This section specifies the mathematical derivation, adjoint projection algorithm, numerical tolerances, and failure rules for two-stage estimation on a shared root sample with fixed row selections, fixed cluster codes, and full-column-rank unpenalized OLS.
+
+### 6.1 Reverse-mode pullback for generated columns
+
+Let Stage 1 fit $\hat\theta \in \mathbb{R}^{p_1}$ on root subset $F$ with case-weight derivative $u_i = \partial\hat\theta/\partial w_i \in \mathbb{R}^{p_1}$ ($\mathbf{1}\{i\in F\}(X_F^\top X_F)^{-1}x_i r_i$ for full-rank OLS with residuals $r_i = d_i - x_i^\top \hat\beta$). On any same-root evaluation subset $E$ (allowing $E \not\subseteq F$, $E \cap F \ne \emptyset$, and arbitrary row order), Stage 1 emits generated predictions $p_i(\hat\theta)$ with row Jacobian $G_{i,:} = \partial p_i/\partial \hat\theta^\top$ ($G = X_E$ for OLS).
+
+Consider any smooth Stage-2 scalar target $\hat q$ evaluated on $E$ that depends on case weights both directly on $E$ (holding $p$ fixed, giving local contributions $c_i^{\text{local}}$) and indirectly through $p(\hat\theta)$ with row-wise sensitivity (adjoint) $\alpha_i = \partial \hat q / \partial p_i$:
+
+$$
+c_i(\hat q) = c_i^{\text{local}} + g^\top u_i, \qquad g = G^\top \alpha = \sum_{j \in E} \alpha_j \frac{\partial p_j}{\partial \hat\theta} \in \mathbb{R}^{p_1}.
+$$
+
+For OLS Stage 1, computing $g^\top u_i = \mathbf{1}\{i \in F\}\bigl(X_F (X_F^\top X_F)^{-1} g\bigr)_i r_i$ evaluates **one contrast projection** through the existing Stage-1 factorization (analytical intercept/binary-treatment solve, equilibrated Cholesky $(X_F^\top X_F)^{-1} g$, or `ColPivQrSolver::solve_x_xtx_inv_contrast(&g)`) in $O(|F| p_1)$ flops—never refitting Stage 1 and never forming an $N \times N$ prediction Jacobian. Total support is recorded as $F \cup E$ even when contributions cancel identically.
+
+### 6.2 Phase 2A — Mean of fitted residuals on $E$
+
+For Stage-1 OLS $y_i = x_i^\top \hat\beta + r_i$ on $F$ and Stage-2 residual mean $q = |E|^{-1}\sum_{i \in E}(y_i - p_i)$ on $E$:
+
+- Local direct contribution: $c_i^{\text{local}} = \mathbf{1}\{i \in E\}(r_i - q)/|E|$ via the exact-shifted TwoSum mean kernel (`mean_estimate_parts`).
+- Row-wise prediction adjoint: $\alpha_i = -1/|E|$ for $i \in E$, giving $g = -\bar x_E$.
+- Combined contribution:
+
+$$
+c_i(q) = \frac{\mathbf{1}\{i \in E\}}{|E|}(r_i - q) - \bar x_E^\top u_i, \qquad u_i = \mathbf{1}\{i \in F\}(X_F^\top X_F)^{-1} x_i r_i.
+$$
+
+**Exact full-sample degeneracy without thresholds.** When $X_F$ contains an intercept column and $E = F$ with identical unit weights, the weighted normal equations enforce $\sum_{i \in F} w_i r_i(w) \equiv 0$ for all positive case weights $w$, so $q \equiv 0$ and $c_i(q) \equiv 0$ identically. On the 8-row binary-treatment fixture (`y ~ 1 + t`), the analytical two-arm OLS solver produces exact dyadic cancellation (`0.0` at every row) and returns `InferenceStatus::Degenerate` without introducing any global zeroing threshold.
+
+### 6.3 Phase 2B — Generated-regressor OLS and shared upstream branches
+
+In Stage 2 on subset $A$, fit full-rank OLS $y_A \sim W_A$ where column $k$ of $W_A \in \mathbb{R}^{|A| \times p_2}$ is the generated column $p_A(\hat\theta)$, yielding coefficients $\hat\gamma$ and residuals $e = y_A - W_A \hat\gamma$. Differentiating the Stage-2 normal equations $W_A(\hat\theta)^\top (y_A - W_A(\hat\theta)\hat\gamma) = 0$ with respect to $\hat\theta$ gives the non-symmetric stacked cross-derivative:
+
+$$
+(W_A^\top W_A)\, J = e_k (e^\top G_A) - \hat\gamma_k W_A^\top G_A, \qquad J = \frac{\partial \hat\gamma}{\partial \hat\theta^\top} \in \mathbb{R}^{p_2 \times p_1}.
+$$
+
+For any scalar target coefficient $\hat\gamma_j = e_j^\top \hat\gamma$ (in Phase 2B, $j = k$), let $h = (W_A^\top W_A)^{-1} e_j$ and $z_W = W_A h$ (already computed for local contributions $c_i^{\text{local}} = z_{W,i} e_i$). By symmetry of $W_A^\top W_A$:
+
+$$
+e_j^\top J = h^\top \bigl(e_k (e^\top G_A) - \hat\gamma_k W_A^\top G_A\bigr) = \bigl(h_k e - \hat\gamma_k z_W\bigr)^\top G_A.
+$$
+
+Thus the exact row-wise prediction adjoint for generated column $k$ is simply
+
+$$
+\alpha_i = h_k e_i - \hat\gamma_k z_{W, i}, \qquad h_k = e_k^\top (W_A^\top W_A)^{-1} e_j,
+$$
+
+where $h_k$ is read directly from the existing Stage-2 Cholesky inverse, analytical two-arm formula, or QR bilinear solve $(R^{-\top}\Pi^\top e_k)^\top (R^{-\top}\Pi^\top e_j)$ (`ColPivQrSolver::solve_xtx_inv_bilinear`) without forming $W_A^\top W_A$ or solving a stacked non-symmetric system. For the prediction-mean branch $m = |M|^{-1}\sum_{i\in M} p_i$, $c_i^{\text{local}} = \mathbf{1}\{i\in M\}(p_i - m)/|M|$ and $\alpha_i = +1/|M|$ ($g = +\bar x_M$).
+
+When multiple downstream branches ($a$, $b$, $m$) share one Stage-1 fit and combine into $\delta = b - a$ and $\mathrm{lift} = \delta / m$, scalar arithmetic sums **all** numerical upstream contribution paths while `StageIdentity` deduplicates the shared Stage-1 audit leaf (retaining the strictest CR0 restriction via the restriction lattice).
+
+### 6.4 Tolerances, failure semantics & unsupported designs
+
+| Check | Tolerance / Expected Outcome |
+| :--- | :--- |
+| 2A 8-row exact fixture (full-sample `Degenerate`, `[18,9,70,41]` subset, frozen control) | Point, all 8 signed contributions, HC0 & CR0 variances within $\le 10^{-12}$ absolute; permutation-invariant |
+| 2B 96-unit / 12-cluster fixture (`a`, `b`, `m`, `delta`, `lift`) | Point, HC0 SE & CR0 SE within $\le 10^{-10}$ relative ($\le 10^{-12}$ abs near zero); all 480 signed components within $\le 10^{-10}$ absolute |
+| 2B independent 192-refit central finite differences ($w_i = 1 \pm 10^{-4}$) | All 480 signed components within $\le 2 \times 10^{-9}$ absolute; omitting upstream pullback must fail |
+| Fit reuse (`#[cfg(test)]` counters only, excluded from public ABI) | 2A: 1 Stage-1 fit; 2B: 3 fits total (1 Stage-1 + 2 Stage-2 OLS); 0 new fits on infer, recompose, or explain |
+| Failure cases | Cross-root or misaligned `Rows` → `InvalidInput`; rank-deficient Stage 1 or Stage 2 → `SingularMatrix`; missing predictor or response columns checked at their respective use sites (`InvalidInput`/`UnsupportedOperation`/`NonFiniteInput`); single active cluster in any leaf restricts CR0 only (`InsufficientObservations`), leaving HC0 valid; `r = delta / (m - 3)` makes `r - r` report `UnstableDenominator` first under both HC0 and CR0 at 95% while preserving denominator identity and upstream provenance |
+
+**Unsupported designs (explicitly out of scope for Phase 2 first slice):** random/data-dependent sample selection, post-selection inference, weak instruments, causal or IV identification claims on generated-regressor pipelines, differing time axes, repeated cross-fitting, and independent training samples. Direction-wise leave-one-cluster-out CR0 checks on Stage 1 verify each queried contrast $g$ against candidate high-leverage clusters ($\ell_c \ge 1 - 10^{-6}$), while general finite-sample CR0 coverage for arbitrary multi-stage contrasts remains a separate statistical validation gate.
