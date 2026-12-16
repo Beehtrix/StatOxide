@@ -216,3 +216,45 @@ so_infer
 - **Timestamp grid & subgroup contracts:** Both `Hac` and `DriscollKraay` require an attached root `TimeAxis` with $T \ge 2$ distinct regular-step timestamps ($T \ge 3$ for automatic bandwidths), rejecting missing or gapped axes (`InvalidInput`) and $L \ge T$ (`InvalidInput`). 1D `Hac` rejects duplicate timestamps (`InvalidInput`), directing panels to `DriscollKraay` (which aggregates root contributions by period via `so_linalg::group_sum_slice_coded_into`, matching one-way time `Cr0` at `FixedLags(0)` bit-for-bit). Subgroup (`Rows::filter` / `Sample::select`) contributions remain zero-padded on excluded calendar dates along the sorted root `TimeAxis`, guaranteeing exact physical lags and 0-ULP invariance to root row permutation.
 - **Scale-equivariant kernels & guards:** `QuadraticSpectral` always sums all observable lags `1..=T-1` (matching Bochner PSD and R `sandwich::kernHAC`). Calendar series are equilibrated by exact power-of-two scaling across the entire binary64 exponent range (`2^-1074..f64::MAX`) before automatic bandwidth selection (`AutoAndrews1991`, `AutoNeweyWest1994`) and Neumaier-compensated lag accumulation. Unit-root/explosive autocorrelation ($|\hat{\rho}| \ge 1 - 10^{-6}$ in `AutoAndrews1991`), collapsing preliminary spectral sums (`AutoNeweyWest1994`), and non-positive long-run variance despite nonzero contributions fail loudly with `SoError::NumericalInstability` (never silently clamped to `0.0`).
 - **Stage routing (`so-reg`):** `OlsStage::infer_contrasts` and `LogitStage::infer_contrasts` route `InferenceVcov::{Hac, DriscollKraay}` through `self.estimate_contrast(c)?.infer(req)` while leaving the streaming row-tiled fast path for `Hc0`/`Cr0` unchanged.
+
+## 9. Phase 4B joint Bayesian posterior pairing & structured `EvidenceReport`
+
+To enforce nominal joint-run pairing across Bayesian posterior parameters (preventing accidental index-based arithmetic across independent MCMC runs while preserving 2D `(n_chains, n_draws)` chain geometry for diagnostics) and unify structured, machine-readable audit output across all three paradigms:
+
+```text
+so_infer
+  PosteriorDrawPlan::{new, is_same_plan, n_chains, n_draws, total_draws,
+                      n_warmup, thin, seed, sampler_name, total_divergences}
+  enum PosteriorStatus { Ok, Degenerate, UnstableDenominator }
+  enum PosteriorIntervalKind { EqualTailed, ShortestHpd }
+  PosteriorEstimate::{from_draws, plan, draws, n_chains, n_draws, label, status,
+                      mean, median, sd, credible_interval, r_hat, ess_bulk,
+                      ess_tail, mcse_mean, mcse_sd, evidence, try_add, try_sub,
+                      try_mul, try_div, try_zip_with, try_lincomb}
+  r_hat_chains, ess_bulk_chains, ess_tail_chains, ess_basic_matrix,
+  mcse_mean_chains, mcse_sd_chains, eti_samples, hdi_samples
+
+  const EVIDENCE_SCHEMA_VERSION: u32 = 1
+  enum EvidenceParadigm { FirstOrderAsymptotic, ResamplingBootstrap, BayesianPosterior }
+  enum CheckOutcome { Passed, Warning, Withheld }
+  struct VerifiedCheck { code, outcome, detail }
+  struct UnverifiedAssumption { code, domain_scope, statement }
+  enum MethodEvidence { FirstOrder { .. }, Bootstrap { .. }, Posterior { .. } }
+  struct EvidenceReport { schema_version, label, paradigm, estimate,
+                          std_error_or_sd, interval, method,
+                          verified_checks, unverified_assumptions, diagnostics }
+
+  Estimate::evidence(&self, request: &InferenceRequest)                    -> SoResult<EvidenceReport>
+  Explanation::to_evidence_report(&self)                                   -> EvidenceReport
+  BootstrapEstimate::evidence(&self, label, ci_method, confidence_level)   -> SoResult<EvidenceReport>
+  PosteriorEstimate::evidence(&self, interval_kind, prob)                  -> SoResult<EvidenceReport>
+
+so_bayes
+  InferenceData::plan(&self)                                               -> &PosteriorDrawPlan
+  InferenceData::posterior_estimate(&self, name: &str)                     -> SoResult<PosteriorEstimate>
+```
+
+- **Nominal posterior pairing (`Arc::ptr_eq`):** `PosteriorDrawPlan::is_same_plan` compares allocation identity, rejecting independently constructed or separately sampled MCMC runs even when `(n_chains, n_draws, n_warmup, seed)` match. Deserializing `so_bayes::InferenceData` from JSON allocates a fresh nominal `PosteriorDrawPlan` shared across parameters inside that deserialized container while remaining distinct from any other `InferenceData`.
+- **Single-source-of-truth 1D chain diagnostics:** `so-infer` owns scale- and offset-invariant Vehtari et al. (2021) split rank-normalized $\hat{R}$ (with half-scaled folding when draws span `[-f64::MAX, +f64::MAX]`), FFT Bulk-ESS / Tail-ESS (`so_special::autocovariance_fft` equilibrated globally by exact power-of-two scaling), `ess_basic_matrix`, `mcse_mean`, `mcse_sd`, `eti_samples`, and overflow-safe Chen–Shao shortest contiguous `hdi_samples`. `so-bayes::diagnostics` delegates directly to `so-infer` with zero duplicated diagnostic logic.
+- **Bayesian ratio singularity guard:** `PosteriorEstimate::try_div` rejects any exact-zero denominator draw with `SoError::NumericalInstability` naming `(chain, draw)` (never dropping draws), and flags zero-straddling denominators (`min < 0 < max`, inducing Cauchy tails with undefined expectation/variance) as `PosteriorStatus::UnstableDenominator`, withholding `credible_interval`, `mcse_mean`, and `mcse_sd` (`Ok(None)`) while keeping `draws()`, `median()`, and `r_hat()` inspectable.
+- **Structured `EvidenceReport` (`serde`):** Materialized lazily with zero hot-path overhead on arithmetic. Enforces strictly disjoint `verified_checks` (mechanically verified runtime invariants) vs `unverified_assumptions` (untestable scientific/sampling responsibilities), emits finite JSON-safe floats across all fields (mapping non-finite split-$\hat{R}$ on stuck chains to `None` with a `Warning` diagnostic and rejecting overflowing SDs with `NumericalInstability`), and never serializes raw unit IDs, cluster IDs, timestamps, contributions, replicates, or posterior draw arrays.

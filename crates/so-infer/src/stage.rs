@@ -313,6 +313,6 @@ impl GeneratedColumn {
                     .to_owned(),
             ));
         }
-        Ok(upstream)
+        Ok(upstream.mark_upstream_pullback())
     }
 }

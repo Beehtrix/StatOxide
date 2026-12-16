@@ -18,6 +18,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_positive};
+use so_infer::{PosteriorDrawPlan, PosteriorEstimate};
 use so_linalg::{CholeskySolver, Mat, SymEigSolver};
 use so_special::logaddexp;
 
@@ -46,9 +47,47 @@ pub struct SampleStats {
     pub n_leapfrog: Vec<Vec<usize>>,
 }
 
+/// Wire representation for backwards-compatible [`InferenceData`] deserialization,
+/// allocating a fresh nominal [`PosteriorDrawPlan`] on every deserialized instance.
+#[derive(Deserialize)]
+struct InferenceDataWire {
+    param_names: Vec<String>,
+    unconstrained_dim: usize,
+    n_chains: usize,
+    n_draws: usize,
+    n_warmup: usize,
+    draws: Vec<Vec<Vec<f64>>>,
+    unconstrained_draws: Vec<Vec<Vec<f64>>>,
+    sample_stats: SampleStats,
+    log_likelihood: Option<Vec<Vec<Vec<f64>>>>,
+}
+
+impl TryFrom<InferenceDataWire> for InferenceData {
+    type Error = String;
+
+    fn try_from(wire: InferenceDataWire) -> Result<Self, Self::Error> {
+        Self::from_parts(
+            wire.param_names,
+            wire.unconstrained_dim,
+            wire.n_chains,
+            wire.n_draws,
+            wire.n_warmup,
+            wire.draws,
+            wire.unconstrained_draws,
+            wire.sample_stats,
+            wire.log_likelihood,
+            None,
+            "deserialized",
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// Unified posterior inference container holding constrained draws, unconstrained draws,
-/// sampler statistics, and optional pointwise log-likelihoods for PSIS-LOO / WAIC.
+/// sampler statistics, optional pointwise log-likelihoods for PSIS-LOO / WAIC, and a
+/// nominal [`PosteriorDrawPlan`] enforcing joint cross-parameter pairing identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "InferenceDataWire")]
 pub struct InferenceData {
     /// Names of constrained parameters (and named deterministic transforms).
     pub param_names: Vec<String>,
@@ -68,9 +107,148 @@ pub struct InferenceData {
     pub sample_stats: SampleStats,
     /// Optional pointwise observation log-likelihoods indexed as `[chain][draw][obs]`.
     pub log_likelihood: Option<Vec<Vec<Vec<f64>>>>,
+    #[serde(skip_serializing)]
+    plan: PosteriorDrawPlan,
 }
 
 impl InferenceData {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal constructor shared across mcmc, vi, smc, and serde deserialization"
+    )]
+    pub(crate) fn from_parts(
+        param_names: Vec<String>,
+        unconstrained_dim: usize,
+        n_chains: usize,
+        n_draws: usize,
+        n_warmup: usize,
+        draws: Vec<Vec<Vec<f64>>>,
+        unconstrained_draws: Vec<Vec<Vec<f64>>>,
+        sample_stats: SampleStats,
+        log_likelihood: Option<Vec<Vec<Vec<f64>>>>,
+        seed: Option<u64>,
+        sampler_name: &str,
+    ) -> SoResult<Self> {
+        let n_params = param_names.len();
+        if draws.len() != n_chains {
+            return Err(SoError::DimensionMismatch {
+                context: "InferenceData draws chain count".to_owned(),
+                expected: n_chains,
+                actual: draws.len(),
+            });
+        }
+        for (c, chain) in draws.iter().enumerate() {
+            if chain.len() != n_draws {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("InferenceData draws[{c}] length"),
+                    expected: n_draws,
+                    actual: chain.len(),
+                });
+            }
+            for (d, row) in chain.iter().enumerate() {
+                if row.len() != n_params {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("InferenceData draws[{c}][{d}] param count"),
+                        expected: n_params,
+                        actual: row.len(),
+                    });
+                }
+            }
+        }
+        let total_divergences = sample_stats
+            .diverging
+            .iter()
+            .flat_map(|c| c.iter())
+            .filter(|&&d| d)
+            .count();
+        let plan = PosteriorDrawPlan::new(
+            n_chains,
+            n_draws,
+            n_warmup,
+            1,
+            seed,
+            sampler_name,
+            total_divergences,
+        )?;
+        Ok(Self {
+            param_names,
+            unconstrained_dim,
+            n_chains,
+            n_draws,
+            n_warmup,
+            draws,
+            unconstrained_draws,
+            sample_stats,
+            log_likelihood,
+            plan,
+        })
+    }
+
+    /// Nominal [`PosteriorDrawPlan`] shared across every parameter drawn in this sampling run.
+    #[inline]
+    #[must_use]
+    pub fn plan(&self) -> &PosteriorDrawPlan {
+        &self.plan
+    }
+
+    pub(crate) fn posterior_estimate_at(
+        &self,
+        idx: usize,
+        label: &str,
+    ) -> SoResult<PosteriorEstimate> {
+        let expected_c = self.plan.n_chains();
+        let expected_d = self.plan.n_draws();
+        if self.draws.len() != expected_c {
+            return Err(SoError::DimensionMismatch {
+                context: "InferenceData::posterior_estimate n_chains".to_owned(),
+                expected: expected_c,
+                actual: self.draws.len(),
+            });
+        }
+        let mut flat = Vec::with_capacity(self.plan.total_draws());
+        for (c, chain) in self.draws.iter().enumerate() {
+            if chain.len() != expected_d {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("InferenceData::posterior_estimate chain[{c}] length"),
+                    expected: expected_d,
+                    actual: chain.len(),
+                });
+            }
+            for (d, draw) in chain.iter().enumerate() {
+                let Some(&val) = draw.get(idx) else {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!(
+                            "InferenceData::posterior_estimate chain[{c}][{d}] param count"
+                        ),
+                        expected: idx + 1,
+                        actual: draw.len(),
+                    });
+                };
+                flat.push(val);
+            }
+        }
+        PosteriorEstimate::from_draws(self.plan.clone(), flat, label)
+    }
+
+    /// Extract parameter `name` as a composable 2D `(n_chains, n_draws)` [`PosteriorEstimate`]
+    /// bound to this sampling run's nominal [`PosteriorDrawPlan`].
+    ///
+    /// Parameters extracted from the same `InferenceData` share nominal plan identity and can
+    /// be combined via `try_add`, `try_sub`, `try_mul`, `try_div`, `try_lincomb`, and
+    /// `try_zip_with` while preserving Markov chain geometry for split-$\hat{R}$, ESS, and MCSE.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `name` is not present, [`SoError::DimensionMismatch`]
+    /// if `draws` no longer matches the recorded `(n_chains, n_draws)` plan shape, or
+    /// [`SoError::NonFiniteInput`] if any draw for `name` is non-finite.
+    pub fn posterior_estimate(&self, name: &str) -> SoResult<PosteriorEstimate> {
+        let idx = self
+            .param_index(name)
+            .ok_or_else(|| SoError::InvalidInput(format!("unknown parameter `{name}`")))?;
+        self.posterior_estimate_at(idx, name)
+    }
+
     /// Locate a parameter's column index by name.
     #[must_use]
     pub fn param_index(&self, name: &str) -> Option<usize> {
@@ -81,31 +259,51 @@ impl InferenceData {
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::InvalidInput`] if `name` is not present.
+    /// Returns [`SoError::InvalidInput`] if `name` is not present, or
+    /// [`SoError::DimensionMismatch`] if any draw vector is shorter than `idx + 1`.
     pub fn param_chains(&self, name: &str) -> SoResult<Vec<Vec<f64>>> {
         let idx = self
             .param_index(name)
             .ok_or_else(|| SoError::InvalidInput(format!("unknown parameter `{name}`")))?;
-        Ok(self
-            .draws
-            .iter()
-            .map(|chain| chain.iter().map(|d| d[idx]).collect())
-            .collect())
+        let mut out = Vec::with_capacity(self.draws.len());
+        for (c, chain) in self.draws.iter().enumerate() {
+            let mut series = Vec::with_capacity(chain.len());
+            for (d, draw) in chain.iter().enumerate() {
+                let Some(&val) = draw.get(idx) else {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("InferenceData::param_chains chain[{c}][{d}] param count"),
+                        expected: idx + 1,
+                        actual: draw.len(),
+                    });
+                };
+                series.push(val);
+            }
+            out.push(series);
+        }
+        Ok(out)
     }
 
     /// Extract all draws pooled across chains for parameter `name`.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::InvalidInput`] if `name` is not present.
+    /// Returns [`SoError::InvalidInput`] if `name` is not present, or
+    /// [`SoError::DimensionMismatch`] if any draw vector is shorter than `idx + 1`.
     pub fn param_flat(&self, name: &str) -> SoResult<Vec<f64>> {
         let idx = self
             .param_index(name)
             .ok_or_else(|| SoError::InvalidInput(format!("unknown parameter `{name}`")))?;
         let mut out = Vec::with_capacity(self.n_chains * self.n_draws);
-        for chain in &self.draws {
-            for draw in chain {
-                out.push(draw[idx]);
+        for (c, chain) in self.draws.iter().enumerate() {
+            for (d, draw) in chain.iter().enumerate() {
+                let Some(&val) = draw.get(idx) else {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("InferenceData::param_flat chain[{c}][{d}] param count"),
+                        expected: idx + 1,
+                        actual: draw.len(),
+                    });
+                };
+                out.push(val);
             }
         }
         Ok(out)
@@ -1326,6 +1524,8 @@ fn assemble_inference_data<D: LogDensity + ?Sized>(
     chains: Vec<ChainOutput>,
     n_warmup: usize,
     compute_log_lik: bool,
+    seed: Option<u64>,
+    sampler_name: &str,
 ) -> SoResult<InferenceData> {
     let n_chains = chains.len();
     let n_draws = chains.first().map_or(0, |c| c.draws.len());
@@ -1357,15 +1557,15 @@ fn assemble_inference_data<D: LogDensity + ?Sized>(
         None
     };
 
-    Ok(InferenceData {
-        param_names: target.param_names(),
-        unconstrained_dim: target.dim(),
+    InferenceData::from_parts(
+        target.param_names(),
+        target.dim(),
         n_chains,
         n_draws,
         n_warmup,
         draws,
         unconstrained_draws,
-        sample_stats: SampleStats {
+        SampleStats {
             lp,
             energy,
             diverging,
@@ -1375,7 +1575,9 @@ fn assemble_inference_data<D: LogDensity + ?Sized>(
             n_leapfrog,
         },
         log_likelihood,
-    })
+        seed,
+        sampler_name,
+    )
 }
 
 /// Sample from any differentiable [`LogDensity`] (including [`crate::CompiledBayesModel`])
@@ -1521,7 +1723,14 @@ pub fn sample_nuts<D: LogDensity + ?Sized>(
         })
         .collect();
 
-    assemble_inference_data(target, chains?, config.n_warmup, config.compute_log_lik)
+    assemble_inference_data(
+        target,
+        chains?,
+        config.n_warmup,
+        config.compute_log_lik,
+        Some(config.seed),
+        "nuts",
+    )
 }
 
 // =============================================================================
@@ -1733,7 +1942,14 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
         })
         .collect();
 
-    assemble_inference_data(target, chains?, config.n_warmup, config.compute_log_lik)
+    assemble_inference_data(
+        target,
+        chains?,
+        config.n_warmup,
+        config.compute_log_lik,
+        Some(config.seed),
+        "hmc",
+    )
 }
 
 // =============================================================================
@@ -1897,7 +2113,14 @@ pub fn sample_slice<D: LogDensity + ?Sized>(
         })
         .collect();
 
-    assemble_inference_data(target, chains?, config.n_warmup, config.compute_log_lik)
+    assemble_inference_data(
+        target,
+        chains?,
+        config.n_warmup,
+        config.compute_log_lik,
+        Some(config.seed),
+        "slice",
+    )
 }
 
 // =============================================================================
@@ -2050,5 +2273,12 @@ pub fn sample_metropolis<D: LogDensity + ?Sized>(
         })
         .collect();
 
-    assemble_inference_data(target, chains?, config.n_warmup, config.compute_log_lik)
+    assemble_inference_data(
+        target,
+        chains?,
+        config.n_warmup,
+        config.compute_log_lik,
+        Some(config.seed),
+        "metropolis",
+    )
 }

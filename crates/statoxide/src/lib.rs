@@ -26,7 +26,7 @@
 //! | `optim` | `kernel` | `so-optim` | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, IPM LP/QP |
 //! | `dist` | `kernel` | `so-dist` | Continuous, discrete, multivariate distributions, bijectors, AD log-pdfs |
 //! | `formula` | `kernel` | `so-formula` | Wilkinson-Rogers formula compiler, contrasts, B-spline & natural splines |
-//! | `infer` | `kernel` | `so-infer` | Composable first-order joint & multi-stage inference (HC0/CR0), pullbacks |
+//! | `infer` | `kernel` | `so-infer` | Composable first-order inference (HC0/CR0/HAC/DK), paired bootstrap, joint posterior pairing, `EvidenceReport` |
 //! | `stats` | `domain` | `so-stats` | Descriptive stats, hypothesis/GoF tests, multiple testing, FFT KDE, conformal |
 //! | `reg` | `domain` | `so-reg` | OLS/WLS/GLS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
 //! | `panel` | `domain` | `so-panel` | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
@@ -186,10 +186,13 @@ pub mod prelude {
     #[cfg(feature = "infer")]
     pub use so_infer::{
         BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus,
-        Cr0Restriction, Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation,
+        CheckOutcome, Cr0Restriction, Cr0RestrictionKind, DenominatorCheck,
+        EVIDENCE_SCHEMA_VERSION, Estimate, EvidenceParadigm, EvidenceReport, Explanation,
         GeneratedColumn, HacBandwidth, HacSpec, Inference, InferenceRequest, InferenceStatus,
-        InferenceVcov, LeafInfo, ResamplingPlan, ResamplingScheme, Rows, RowsClusterCodes, Sample,
-        StageIdentity, TimeBlockKind, UpstreamPullback,
+        InferenceVcov, LeafInfo, MethodEvidence, PosteriorDrawPlan, PosteriorEstimate,
+        PosteriorIntervalKind, PosteriorStatus, ResamplingPlan, ResamplingScheme, Rows,
+        RowsClusterCodes, Sample, StageIdentity, TimeBlockKind, UnverifiedAssumption,
+        UpstreamPullback, VerifiedCheck,
     };
 
     #[cfg(feature = "stats")]

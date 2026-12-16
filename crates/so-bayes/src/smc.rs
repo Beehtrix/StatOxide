@@ -697,15 +697,15 @@ pub fn sample_smc<T: SmcTarget + ?Sized>(target: &T, config: &SmcConfig) -> SoRe
     };
 
     let n_p = config.n_particles;
-    let idata = InferenceData {
-        param_names: target.param_names(),
-        unconstrained_dim: dim,
-        n_chains: config.n_chains,
-        n_draws: n_p,
-        n_warmup: 0,
+    let idata = InferenceData::from_parts(
+        target.param_names(),
+        dim,
+        config.n_chains,
+        n_p,
+        0,
         draws,
-        unconstrained_draws: unc_draws,
-        sample_stats: SampleStats {
+        unc_draws,
+        SampleStats {
             lp: lp_chains,
             energy: energy_chains,
             diverging: vec![vec![false; n_p]; config.n_chains],
@@ -715,7 +715,9 @@ pub fn sample_smc<T: SmcTarget + ?Sized>(target: &T, config: &SmcConfig) -> SoRe
             n_leapfrog: vec![vec![0; n_p]; config.n_chains],
         },
         log_likelihood,
-    };
+        Some(config.seed),
+        "smc",
+    )?;
 
     Ok(SmcResult {
         draws: idata,

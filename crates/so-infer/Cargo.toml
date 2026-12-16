@@ -13,9 +13,13 @@ categories = ["science", "mathematics"]
 keywords = ["statistics", "inference", "influence-function", "sandwich", "econometrics"]
 
 [dependencies]
+serde.workspace = true
 so-core.workspace = true
 so-linalg.workspace = true
 so-special.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

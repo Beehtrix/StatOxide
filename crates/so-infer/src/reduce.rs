@@ -29,7 +29,7 @@ pub(crate) struct HacReductionMeta {
 /// Exact power-of-two scale $s = 2^k$ for any finite positive `v` (normal or subnormal)
 /// so that `v / s` lies in `[1.0, 2.0)` with 0-ULP mantissa shift.
 #[inline]
-fn exact_pow2_scale(v: f64) -> f64 {
+pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
     debug_assert!(v.is_finite() && v > 0.0);
     if v >= f64::MIN_POSITIVE {
         f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)

@@ -2,11 +2,13 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
 
+use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, HacKernel, SoError, SoResult, VcovKind};
 use so_linalg::dd_add_with_err;
 use so_special::{erfc, log_norm_sf, ndtri_exp, norm_isf};
 
-use crate::estimate::{EstimateInner, LeafInfo};
+use crate::estimate::{EstimateInner, LeafInfo, LeafRecord};
+use crate::evidence::EvidenceReport;
 use crate::reduce::{
     ClusterScratch, HacReductionMeta, reduce_se_inner, reduce_se_with_meta, validate_design_inner,
 };
@@ -18,7 +20,8 @@ const CORRECTION_HAC: &str = "none (raw HAC; no finite-sample adjustment)";
 const CORRECTION_DRISCOLL_KRAAY: &str = "none (raw Driscoll-Kraay; no finite-sample adjustment)";
 
 /// Bandwidth / lag-truncation rule for composable HAC and Driscoll–Kraay inference.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "value", rename_all = "snake_case")]
 pub enum HacBandwidth {
     /// Integer lag cutoff `0 <= L < T`.
     ///
@@ -39,7 +42,7 @@ pub enum HacBandwidth {
 }
 
 /// Kernel and bandwidth specification for composable HAC and Driscoll–Kraay variance estimation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HacSpec {
     /// Lag weighting kernel (`Bartlett`, `Parzen`, or `QuadraticSpectral`).
     pub kernel: HacKernel,
@@ -90,7 +93,8 @@ impl HacSpec {
 }
 
 /// Supported variance designs for first-order inference on an [`crate::Estimate`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InferenceVcov {
     /// White (1980) heteroskedasticity-consistent variance (`HC0`), no small-sample scaling.
     Hc0,
@@ -203,7 +207,8 @@ impl InferenceRequest {
 }
 
 /// Outcome status of first-order normal inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InferenceStatus {
     /// Regular finite normal interval and test were produced.
     Ok,
@@ -215,7 +220,7 @@ pub enum InferenceStatus {
 }
 
 /// Stability diagnostic for a single deduplicated random denominator under the requested design.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DenominatorCheck {
     /// Descriptive label of the denominator estimate.
     pub label: String,
@@ -273,6 +278,18 @@ pub struct Inference {
     pub diagnostics: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FirstOrderEvidenceSnapshot {
+    pub(crate) status: InferenceStatus,
+    pub(crate) std_error: Option<f64>,
+    pub(crate) conf_int: Option<ConfInt>,
+    pub(crate) time_periods: Option<usize>,
+    pub(crate) resolved_hac_bandwidth: Option<f64>,
+    pub(crate) resolved_hac_max_lag: Option<usize>,
+    pub(crate) has_upstream_pullback: bool,
+    pub(crate) excluded_root_units: usize,
+}
+
 /// Structured audit trail produced by [`crate::Estimate::explain`] without refitting or
 /// returning raw unit/cluster identifiers or outcome data.
 #[derive(Debug, Clone, PartialEq)]
@@ -308,6 +325,21 @@ pub struct Explanation {
     pub assumptions: Vec<String>,
     /// Additional diagnostic notes from leaves, denominator checks, and numerical evaluation.
     pub diagnostics: Vec<String>,
+    evidence_snapshot: FirstOrderEvidenceSnapshot,
+}
+
+impl Explanation {
+    #[inline]
+    pub(crate) fn evidence_snapshot(&self) -> &FirstOrderEvidenceSnapshot {
+        &self.evidence_snapshot
+    }
+
+    /// Project this audit trail into a compact, flat, `serde`-serializable [`EvidenceReport`]
+    /// without recomputing variance reductions or exposing raw identifiers.
+    #[must_use]
+    pub fn to_evidence_report(&self) -> EvidenceReport {
+        crate::evidence::build_first_order_evidence(self)
+    }
 }
 
 fn validate_request(req: &InferenceRequest) -> SoResult<f64> {
@@ -850,6 +882,26 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         }
     }
 
+    let n_root = inner.sample().n_units();
+    let union_support_len = inner.support().count();
+    let time_periods = match req.vcov {
+        InferenceVcov::Hac(_) | InferenceVcov::DriscollKraay(_) => evaluated
+            .hac_meta
+            .map(|m| m.time_periods)
+            .or_else(|| inner.sample().time_axis_index().map(|ta| ta.n_periods)),
+        InferenceVcov::Hc0 | InferenceVcov::Cr0 => None,
+    };
+    let evidence_snapshot = FirstOrderEvidenceSnapshot {
+        status: evaluated.inference.status,
+        std_error: evaluated.inference.std_error,
+        conf_int: evaluated.inference.conf_int,
+        time_periods,
+        resolved_hac_bandwidth: evaluated.hac_meta.map(|m| m.resolved_bandwidth),
+        resolved_hac_max_lag: evaluated.hac_meta.map(|m| m.resolved_max_lag),
+        has_upstream_pullback: inner.leaves().iter().any(LeafRecord::is_upstream_pullback),
+        excluded_root_units: n_root.saturating_sub(union_support_len),
+    };
+
     Ok(Explanation {
         label: inner.label().to_owned(),
         estimate: inner.value(),
@@ -857,8 +909,8 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         alpha: req.alpha,
         null: req.null,
         leaves,
-        n_root: inner.sample().n_units(),
-        union_support_len: inner.support().count(),
+        n_root,
+        union_support_len,
         union_active_clusters,
         correction_policy,
         reference_law: REFERENCE_LAW,
@@ -866,5 +918,6 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         checked_inputs,
         assumptions,
         diagnostics,
+        evidence_snapshot,
     })
 }

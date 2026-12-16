@@ -13,10 +13,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_positive};
 use so_linalg::{Mat, accurate_mean};
 use so_special::{NeumaierSum, norm_cdf, norm_isf, norm_ppf};
 
+use crate::evidence::EvidenceReport;
 use crate::sample::Rows;
 
 /// Frozen 64-bit domain separation tags for counter-keyed replicate streams (`"SOPLAN\0\x01"..`).
@@ -27,7 +29,8 @@ const TAG_CBB: u64 = 0x534F_504C_414E_0004;
 const TAG_SB: u64 = 0x534F_504C_414E_0005;
 
 /// Time-series block resampling kernel for [`ResamplingScheme::TimeBlock`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimeBlockKind {
     /// Künsch (1989) Moving Block Bootstrap with fixed non-wrapping block length `block_len`.
     MovingBlock {
@@ -47,7 +50,8 @@ pub enum TimeBlockKind {
 }
 
 /// Resampling design governed by a [`ResamplingPlan`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "scheme", content = "config", rename_all = "snake_case")]
 pub enum ResamplingScheme {
     /// Independent unit-level resampling with replacement ($m$ draws from `0..m`).
     IidUnits,
@@ -58,7 +62,8 @@ pub enum ResamplingScheme {
 }
 
 /// Statistical regularity status of a [`BootstrapEstimate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BootstrapStatus {
     /// Non-degenerate finite replicates with valid confidence intervals.
     Ok,
@@ -71,7 +76,8 @@ pub enum BootstrapStatus {
 }
 
 /// Confidence interval construction method for [`BootstrapEstimate::ci`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BootstrapCiMethod {
     /// Hyndman–Fan Type 7 (`R7`) percentile interval $[Q_{\alpha/2}(\theta^*), Q_{1-\alpha/2}(\theta^*)]$.
     Percentile,
@@ -266,7 +272,7 @@ fn validate_confidence_level(confidence_level: f64) -> SoResult<()> {
 /// Hyndman–Fan Type 7 (`R7`, matching NumPy/SciPy `method="linear"`) quantile on a
 /// non-empty slice sorted ascending via `f64::total_cmp`.
 #[inline]
-fn quantile_r7_sorted(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn quantile_r7_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     let p_clamped = p.clamp(0.0, 1.0);
     let h = p_clamped * ((n - 1) as f64);
@@ -854,6 +860,7 @@ pub struct BootstrapEstimate {
     jackknife_loo: Option<Arc<[f64]>>,
     jackknife_deltas: Option<Arc<[f64]>>,
     status: BootstrapStatus,
+    had_ratio: bool,
 }
 
 impl fmt::Debug for BootstrapEstimate {
@@ -873,7 +880,7 @@ impl fmt::Debug for BootstrapEstimate {
 /// Compute `(max_abs, pre_scale)` for centered deviations `pre_scale * v - pre_scale * mu`,
 /// falling back to `pre_scale = 0.5` only if any `v - mu` overflows `f64::MAX`.
 #[inline]
-fn centered_unit_scale(values: &[f64], mu: f64) -> (f64, f64) {
+pub(crate) fn centered_unit_scale(values: &[f64], mu: f64) -> (f64, f64) {
     let mut max_abs = 0.0_f64;
     for &v in values {
         let d = (v - mu).abs();
@@ -983,6 +990,7 @@ impl BootstrapEstimate {
             jackknife_arc,
             None,
             false,
+            false,
         ))
     }
 
@@ -1015,7 +1023,7 @@ impl BootstrapEstimate {
             .as_deref()
             .and_then(|ds| derive_loo_from_deltas(estimate, ds));
         Ok(Self::from_validated_parts(
-            plan, estimate, replicates, loo_arc, deltas_arc, false,
+            plan, estimate, replicates, loo_arc, deltas_arc, false, false,
         ))
     }
 
@@ -1054,6 +1062,7 @@ impl BootstrapEstimate {
         jackknife_loo: Option<Arc<[f64]>>,
         jackknife_deltas: Option<Arc<[f64]>>,
         force_unstable: bool,
+        had_ratio: bool,
     ) -> Self {
         let status = classify_replicates_status(&replicates, force_unstable);
         Self {
@@ -1063,6 +1072,7 @@ impl BootstrapEstimate {
             jackknife_loo,
             jackknife_deltas,
             status,
+            had_ratio,
         }
     }
 
@@ -1119,6 +1129,34 @@ impl BootstrapEstimate {
     #[must_use]
     pub fn status(&self) -> BootstrapStatus {
         self.status
+    }
+
+    #[inline]
+    pub(crate) fn has_jackknife(&self) -> bool {
+        self.jackknife_deltas.is_some() || self.jackknife_loo.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn had_ratio(&self) -> bool {
+        self.had_ratio
+    }
+
+    /// Assemble a structured, `serde`-serializable [`EvidenceReport`] separating mechanically
+    /// verified resampling checks from unverified bootstrap assumptions.
+    ///
+    /// Applies the exact same validation rules and interval semantics as [`BootstrapEstimate::ci`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates all validation, unsupported-scheme (`Bca` on `TimeBlock`), insufficient-cluster,
+    /// and BCa numerical errors from [`BootstrapEstimate::ci`].
+    pub fn evidence(
+        &self,
+        label: impl Into<String>,
+        ci_method: BootstrapCiMethod,
+        confidence_level: f64,
+    ) -> SoResult<EvidenceReport> {
+        crate::evidence::build_bootstrap_evidence(self, label, ci_method, confidence_level)
     }
 
     /// Mean $\bar{\theta}^* = \frac{1}{B}\sum_{b=0}^{B-1} \hat{\theta}^{*(b)}$ of bootstrap replicates.
@@ -1447,6 +1485,7 @@ impl BootstrapEstimate {
             loo_out,
             deltas_out,
             unstable,
+            self.had_ratio || other.had_ratio || matches!(op, BinaryDeltaOp::Div),
         ))
     }
 
@@ -1550,6 +1589,7 @@ impl BootstrapEstimate {
             loo_out,
             deltas_out,
             self.status == BootstrapStatus::UnstableDenominator,
+            self.had_ratio,
         ))
     }
 
@@ -1621,6 +1661,7 @@ impl BootstrapEstimate {
             loo_out,
             deltas_out,
             self.status == BootstrapStatus::UnstableDenominator,
+            self.had_ratio,
         ))
     }
 
@@ -1646,6 +1687,7 @@ impl BootstrapEstimate {
         }
         let first = terms[0].0;
         let mut unstable = false;
+        let mut had_ratio = false;
         let mut all_have_loo = true;
         let mut all_have_jack = true;
         let mut any_has_deltas = false;
@@ -1659,6 +1701,9 @@ impl BootstrapEstimate {
             first.require_same_plan(est)?;
             if est.status == BootstrapStatus::UnstableDenominator {
                 unstable = true;
+            }
+            if est.had_ratio {
+                had_ratio = true;
             }
             if est.jackknife_loo.is_none() {
                 all_have_loo = false;
@@ -1782,6 +1827,7 @@ impl BootstrapEstimate {
             loo_out,
             deltas_out,
             unstable,
+            had_ratio,
         ))
     }
 }

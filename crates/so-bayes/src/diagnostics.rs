@@ -17,12 +17,16 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_non_empty};
+use so_core::{SoError, SoResult, SoRng, validate_finite_slice};
+use so_infer::{
+    ess_basic_matrix, ess_bulk_chains, ess_tail_chains, eti_samples, hdi_samples, mcse_mean_chains,
+    mcse_sd_chains, r_hat_chains,
+};
 use so_optim::{
     DiffObjective, FistaConfig, OptimConfig, ScalarObjective, minimize_fista,
     project_simplex_in_place,
 };
-use so_special::{autocovariance_fft, logsumexp, norm_ppf, softplus};
+use so_special::{logsumexp, softplus};
 
 use crate::mcmc::InferenceData;
 
@@ -59,54 +63,6 @@ fn validate_chains(chains: &[Vec<f64>], min_draws: usize) -> SoResult<(usize, us
     Ok((chains.len(), n))
 }
 
-/// Split each chain in half (dropping the middle draw if length is odd) to detect
-/// within-chain non-stationarity, yielding `2 * M` chains of length `N / 2`.
-fn split_chains(chains: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n = chains[0].len();
-    let half = n / 2;
-    let second_start = n - half;
-    let mut out = Vec::with_capacity(chains.len() * 2);
-    for ch in chains {
-        out.push(ch[..half].to_vec());
-        out.push(ch[second_start..].to_vec());
-    }
-    out
-}
-
-/// Blom rank-normal transformation $z_i = \Phi^{-1}\bigl(\frac{r_i - 3/8}{S + 1/4}\bigr)$
-/// using 1-based average ranks for ties across all pooled split chains (Vehtari et al. 2021).
-fn rank_normalize(split: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let m = split.len();
-    let n = split[0].len();
-    let total = m * n;
-    let mut indexed: Vec<(f64, usize, usize)> = Vec::with_capacity(total);
-    for (c, ch) in split.iter().enumerate() {
-        for (t, &val) in ch.iter().enumerate() {
-            indexed.push((val, c, t));
-        }
-    }
-    indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut out = vec![vec![0.0_f64; n]; m];
-    let denom = (total as f64) + 0.25;
-    let mut i = 0usize;
-    while i < total {
-        let mut j = i + 1;
-        while j < total && indexed[j].0 == indexed[i].0 {
-            j += 1;
-        }
-        // 1-based average rank across tied indices [i, j)
-        let avg_rank = 0.5 * ((i + 1) as f64 + (j as f64));
-        let p = ((avg_rank - 0.375) / denom).clamp(1e-15, 1.0 - 1e-15);
-        let z = norm_ppf(p);
-        for &(_, c, t) in &indexed[i..j] {
-            out[c][t] = z;
-        }
-        i = j;
-    }
-    out
-}
-
 fn pooled_quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     if n == 1 {
@@ -119,120 +75,8 @@ fn pooled_quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-/// Classic Gelman–Rubin split-$\hat{R}$ computed on already-split chains `split`.
-fn split_rhat_core(split: &[Vec<f64>]) -> f64 {
-    let m = split.len();
-    let n = split[0].len();
-    let mf = m as f64;
-    let nf = n as f64;
-
-    let mut means = Vec::with_capacity(m);
-    let mut within_sum = 0.0_f64;
-    for ch in split {
-        let mean = ch.iter().sum::<f64>() / nf;
-        means.push(mean);
-        let s2 = ch.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (nf - 1.0);
-        within_sum += s2;
-    }
-    let w = within_sum / mf;
-    let grand_mean = means.iter().sum::<f64>() / mf;
-    let b = (nf / (mf - 1.0))
-        * means
-            .iter()
-            .map(|&cm| (cm - grand_mean) * (cm - grand_mean))
-            .sum::<f64>();
-
-    if w == 0.0 {
-        return if b == 0.0 { 1.0 } else { f64::INFINITY };
-    }
-    let var_plus = ((nf - 1.0) / nf) * w + (1.0 / nf) * b;
-    (var_plus / w).max(1.0).sqrt()
-}
-
-/// Multi-chain Effective Sample Size using `so_special::autocovariance_fft` and
-/// Geyer's initial positive + initial monotone sequence (Vehtari et al. 2021 Eq. 10–11).
-fn ess_core(split: &[Vec<f64>]) -> f64 {
-    let m = split.len();
-    let n = split[0].len();
-    let total = (m * n) as f64;
-    if n < 2 {
-        return total;
-    }
-    let mf = m as f64;
-    let nf = n as f64;
-    let scale = nf / (nf - 1.0);
-
-    let mut means = Vec::with_capacity(m);
-    let mut acovs = Vec::with_capacity(m);
-    let mut w = 0.0_f64;
-
-    for ch in split {
-        let mean = ch.iter().sum::<f64>() / nf;
-        means.push(mean);
-        let ac = autocovariance_fft(ch);
-        w += ac[0] * scale;
-        acovs.push(ac);
-    }
-    w /= mf;
-
-    let grand_mean = means.iter().sum::<f64>() / mf;
-    let b = (nf / (mf - 1.0))
-        * means
-            .iter()
-            .map(|&cm| (cm - grand_mean) * (cm - grand_mean))
-            .sum::<f64>();
-
-    let var_plus = ((nf - 1.0) / nf) * w + (1.0 / nf) * b;
-    if var_plus <= 0.0 || !var_plus.is_finite() {
-        return total;
-    }
-    if w == 0.0 {
-        return if b == 0.0 { total } else { 1.0 };
-    }
-
-    let mut mean_acov = vec![0.0_f64; n];
-    for ac in &acovs {
-        for (dst, &v) in mean_acov.iter_mut().zip(ac.iter()) {
-            *dst += v * scale;
-        }
-    }
-    for v in &mut mean_acov {
-        *v /= mf;
-    }
-
-    let rho_at = |lag: usize| -> f64 { 1.0 - (w - mean_acov[lag]) / var_plus };
-
-    // Geyer's Initial Positive Sequence (IPS) followed by Initial Monotone Sequence (IMS).
-    let max_pairs = n / 2;
-    let mut pairs = Vec::with_capacity(max_pairs);
-    for k in 0..max_pairs {
-        let p_k = rho_at(2 * k) + rho_at(2 * k + 1);
-        if !p_k.is_finite() || p_k <= 0.0 {
-            break;
-        }
-        pairs.push(p_k);
-    }
-
-    if pairs.is_empty() {
-        return total;
-    }
-
-    // Enforce monotone non-increasing pairs.
-    for k in 1..pairs.len() {
-        if pairs[k] > pairs[k - 1] {
-            pairs[k] = pairs[k - 1];
-        }
-    }
-
-    let sum_p: f64 = pairs.iter().sum();
-    let tau_raw = -1.0 + 2.0 * sum_p;
-    let min_tau = 1.0 / total.log10().max(1.0);
-    let tau = tau_raw.max(min_tau);
-    (total / tau).clamp(1.0, total * total.log10().max(1.0))
-}
-
 // =============================================================================
-// Public Convergence & Posterior Summary Diagnostics
+// Public Convergence & Posterior Summary Diagnostics (Delegated to `so-infer`)
 // =============================================================================
 
 /// Vehtari et al. (2021) Split Rank-Normalized $\hat{R} = \max(\hat{R}_{\text{bulk}}, \hat{R}_{\text{tail}})$.
@@ -244,20 +88,7 @@ fn ess_core(split: &[Vec<f64>]) -> f64 {
 /// Returns [`SoError::InsufficientObservations`], [`SoError::DimensionMismatch`], or
 /// [`SoError::NonFiniteInput`] on invalid chain inputs.
 pub fn r_hat(chains: &[Vec<f64>]) -> SoResult<f64> {
-    let _ = validate_chains(chains, 4)?;
-    let split = split_chains(chains);
-    let r_bulk = split_rhat_core(&rank_normalize(&split));
-
-    let mut flat: Vec<f64> = split.iter().flat_map(|c| c.iter().copied()).collect();
-    flat.sort_by(f64::total_cmp);
-    let med = pooled_quantile_sorted(&flat, 0.5);
-    let folded: Vec<Vec<f64>> = split
-        .iter()
-        .map(|ch| ch.iter().map(|&x| (x - med).abs()).collect())
-        .collect();
-    let r_tail = split_rhat_core(&rank_normalize(&folded));
-
-    Ok(r_bulk.max(r_tail))
+    r_hat_chains(chains)
 }
 
 /// Vehtari et al. (2021) Rank-Normalized Bulk Effective Sample Size (Bulk-ESS)
@@ -267,10 +98,7 @@ pub fn r_hat(chains: &[Vec<f64>]) -> SoResult<f64> {
 ///
 /// Returns validation errors if chains are empty, ragged, non-finite, or have fewer than 4 draws.
 pub fn ess_bulk(chains: &[Vec<f64>]) -> SoResult<f64> {
-    let _ = validate_chains(chains, 4)?;
-    let split = split_chains(chains);
-    let ranked = rank_normalize(&split);
-    Ok(ess_core(&ranked))
+    ess_bulk_chains(chains)
 }
 
 /// Vehtari et al. (2021) Tail Effective Sample Size (Tail-ESS): minimum of the
@@ -280,31 +108,7 @@ pub fn ess_bulk(chains: &[Vec<f64>]) -> SoResult<f64> {
 ///
 /// Returns validation errors if chains are empty, ragged, non-finite, or have fewer than 4 draws.
 pub fn ess_tail(chains: &[Vec<f64>]) -> SoResult<f64> {
-    let _ = validate_chains(chains, 4)?;
-    let split = split_chains(chains);
-    let mut flat: Vec<f64> = split.iter().flat_map(|c| c.iter().copied()).collect();
-    flat.sort_by(f64::total_cmp);
-    let q05 = pooled_quantile_sorted(&flat, 0.05);
-    let q95 = pooled_quantile_sorted(&flat, 0.95);
-
-    let ind05: Vec<Vec<f64>> = split
-        .iter()
-        .map(|ch| {
-            ch.iter()
-                .map(|&x| if x <= q05 { 1.0 } else { 0.0 })
-                .collect()
-        })
-        .collect();
-    let ind95: Vec<Vec<f64>> = split
-        .iter()
-        .map(|ch| {
-            ch.iter()
-                .map(|&x| if x <= q95 { 1.0 } else { 0.0 })
-                .collect()
-        })
-        .collect();
-
-    Ok(ess_core(&ind05).min(ess_core(&ind95)))
+    ess_tail_chains(chains)
 }
 
 /// Monte Carlo Standard Error of the posterior mean: $\widehat{\text{SD}} / \sqrt{\text{ESS}_{\text{mean}}}$.
@@ -313,14 +117,7 @@ pub fn ess_tail(chains: &[Vec<f64>]) -> SoResult<f64> {
 ///
 /// Returns validation errors on invalid chain inputs.
 pub fn mcse_mean(chains: &[Vec<f64>]) -> SoResult<f64> {
-    let _ = validate_chains(chains, 4)?;
-    let split = split_chains(chains);
-    let flat: Vec<f64> = chains.iter().flat_map(|c| c.iter().copied()).collect();
-    let n = flat.len() as f64;
-    let mean = flat.iter().sum::<f64>() / n;
-    let var = flat.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0);
-    let ess = ess_core(&split);
-    Ok((var / ess).max(0.0).sqrt())
+    mcse_mean_chains(chains)
 }
 
 /// Monte Carlo Standard Error of the posterior standard deviation (Vehtari et al. 2021).
@@ -329,22 +126,7 @@ pub fn mcse_mean(chains: &[Vec<f64>]) -> SoResult<f64> {
 ///
 /// Returns validation errors on invalid chain inputs.
 pub fn mcse_sd(chains: &[Vec<f64>]) -> SoResult<f64> {
-    let _ = validate_chains(chains, 4)?;
-    let flat: Vec<f64> = chains.iter().flat_map(|c| c.iter().copied()).collect();
-    let n = flat.len() as f64;
-    let mean = flat.iter().sum::<f64>() / n;
-    let m2 = flat.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n;
-    if m2 <= 0.0 {
-        return Ok(0.0);
-    }
-    let m4 = flat.iter().map(|&x| (x - mean).powi(4)).sum::<f64>() / n;
-    let sq_chains: Vec<Vec<f64>> = chains
-        .iter()
-        .map(|ch| ch.iter().map(|&x| (x - mean).powi(2)).collect())
-        .collect();
-    let ess_v = ess_core(&split_chains(&sq_chains));
-    let var_sd = ((m4 - m2 * m2).max(0.0)) / (4.0 * m2 * ess_v);
-    Ok(var_sd.max(0.0).sqrt())
+    mcse_sd_chains(chains)
 }
 
 /// Exact shortest contiguous Highest Density Interval (HDI) containing `prob`
@@ -355,31 +137,7 @@ pub fn mcse_sd(chains: &[Vec<f64>]) -> SoResult<f64> {
 /// Returns [`SoError::InsufficientObservations`], [`SoError::NonFiniteInput`], or
 /// [`SoError::InvalidInput`] if `prob` is outside `(0, 1)`.
 pub fn hdi(samples: &[f64], prob: f64) -> SoResult<(f64, f64)> {
-    validate_non_empty("samples", samples)?;
-    validate_finite_slice("samples", samples)?;
-    if !prob.is_finite() || !(0.0 < prob && prob < 1.0) {
-        return Err(SoError::InvalidInput(format!(
-            "hdi prob must lie strictly in (0, 1), got {prob}"
-        )));
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n == 1 {
-        return Ok((sorted[0], sorted[0]));
-    }
-    let interval_idx = ((prob * (n as f64)).floor() as usize).clamp(1, n - 1);
-    let n_windows = n - interval_idx;
-    let mut best_i = 0usize;
-    let mut best_width = f64::INFINITY;
-    for i in 0..n_windows {
-        let w = sorted[i + interval_idx] - sorted[i];
-        if w < best_width {
-            best_width = w;
-            best_i = i;
-        }
-    }
-    Ok((sorted[best_i], sorted[best_i + interval_idx]))
+    hdi_samples(samples, prob)
 }
 
 /// Equal-Tailed Credible Interval (ETI) at central probability mass `prob`.
@@ -388,20 +146,7 @@ pub fn hdi(samples: &[f64], prob: f64) -> SoResult<(f64, f64)> {
 ///
 /// Returns validation errors if `samples` is empty/non-finite or `prob` is outside `(0, 1)`.
 pub fn eti(samples: &[f64], prob: f64) -> SoResult<(f64, f64)> {
-    validate_non_empty("samples", samples)?;
-    validate_finite_slice("samples", samples)?;
-    if !prob.is_finite() || !(0.0 < prob && prob < 1.0) {
-        return Err(SoError::InvalidInput(format!(
-            "eti prob must lie strictly in (0, 1), got {prob}"
-        )));
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let alpha = 0.5 * (1.0 - prob);
-    Ok((
-        pooled_quantile_sorted(&sorted, alpha),
-        pooled_quantile_sorted(&sorted, 1.0 - alpha),
-    ))
+    eti_samples(samples, prob)
 }
 
 /// Betancourt (2016) Energy Bayesian Fraction of Missing Information (E-BFMI) per chain.
@@ -505,24 +250,25 @@ pub fn summarize(idata: &InferenceData, hdi_prob: f64) -> SoResult<PosteriorSumm
     let mut rows = Vec::with_capacity(n_params);
 
     for (idx, name) in idata.param_names.iter().enumerate() {
-        let chains: Vec<Vec<f64>> = idata
-            .draws
-            .iter()
-            .map(|ch| ch.iter().map(|d| d[idx]).collect())
-            .collect();
-        let flat: Vec<f64> = chains.iter().flat_map(|c| c.iter().copied()).collect();
-        let n = flat.len() as f64;
-        let mean = flat.iter().sum::<f64>() / n;
-        let var = flat.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-        let sd = var.max(0.0).sqrt();
-
-        let (hdi_low, hdi_high) = hdi(&flat, hdi_prob)?;
-        let (eti_low, eti_high) = eti(&flat, hdi_prob)?;
-        let rh = r_hat(&chains)?;
-        let eb = ess_bulk(&chains)?;
-        let et = ess_tail(&chains)?;
-        let mm = mcse_mean(&chains)?;
-        let ms = mcse_sd(&chains)?;
+        let pe = if idata.param_index(name) == Some(idx) {
+            idata.posterior_estimate(name)?
+        } else {
+            idata.posterior_estimate_at(idx, name)?
+        };
+        let mean = pe.mean();
+        let sd = pe.sd();
+        if !sd.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "summarize posterior SD overflowed f64 for parameter `{name}`"
+            )));
+        }
+        let (hdi_low, hdi_high) = hdi(pe.draws(), hdi_prob)?;
+        let (eti_low, eti_high) = eti(pe.draws(), hdi_prob)?;
+        let rh = pe.r_hat()?;
+        let eb = pe.ess_bulk()?;
+        let et = pe.ess_tail()?;
+        let mm = pe.mcse_mean()?.unwrap_or(0.0);
+        let ms = pe.mcse_sd()?.unwrap_or(0.0);
 
         rows.push(ParamSummary {
             name: name.clone(),
@@ -979,22 +725,13 @@ fn psis_loo_obs(
 
     // Relative efficiency r_eff = ESS(exp(ll - max_ll)) / S (exact R `loo` / ArviZ).
     let r_eff = if n_draws >= 4 {
-        let half = n_draws / 2;
-        let second_start = n_draws - half;
-        let mut split_lik = Vec::with_capacity(n_chains * 2);
+        let mut lik_flat = Vec::with_capacity(total_s);
         for ch in log_lik {
-            let first: Vec<f64> = ch[..half]
-                .iter()
-                .map(|row| (row[obs] - max_ll).exp())
-                .collect();
-            let second: Vec<f64> = ch[second_start..]
-                .iter()
-                .map(|row| (row[obs] - max_ll).exp())
-                .collect();
-            split_lik.push(first);
-            split_lik.push(second);
+            for row in ch {
+                lik_flat.push((row[obs] - max_ll).exp());
+            }
         }
-        let ess_l = ess_core(&split_lik);
+        let ess_l = ess_basic_matrix(&lik_flat, n_chains, n_draws)?;
         (ess_l / (total_s as f64)).clamp(1e-3, 1.0)
     } else {
         1.0

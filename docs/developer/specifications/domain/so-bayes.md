@@ -24,7 +24,7 @@
    - `sample_hmc`: Static Euclidean HMC with dual-averaging step size and Stan windowed metric adaptation.
    - `sample_slice`: Neal (2003) gradient-free univariate coordinate-wise slice sampler with stepping-out, shrinkage, and warmup width tuning.
    - `sample_metropolis`: Haario–Saksman–Tamminen (2001) adaptive Random-Walk Metropolis-Hastings with empirical covariance scaled by $2.38^2 / d$ and Robbins–Monro scale adaptation frozen after warmup.
-   - Unified `InferenceData` + `SampleStats` container holding constrained/unconstrained draws, `lp`, `energy`, `diverging`, `tree_depth`, `step_size`, `accept_stat`, `n_leapfrog`, and optional pointwise `log_likelihood`.
+   - Unified `InferenceData` + `SampleStats` container holding constrained/unconstrained draws, `lp`, `energy`, `diverging`, `tree_depth`, `step_size`, `accept_stat`, `n_leapfrog`, optional pointwise `log_likelihood`, and a nominal `so_infer::PosteriorDrawPlan` (`idata.plan()`, `idata.posterior_estimate(name)`) for joint cross-parameter posterior algebra while preserving 2D `(n_chains, n_draws)` chain geometry.
 3. **Variational, Pathfinder & Laplace Inference (`vi`)** —
    - `fit_advi`: Mean-Field (`AdviMode::MeanField`) and Full-Rank (`AdviMode::FullRank`) Gaussian ADVI with antithetic pathwise reparameterization gradients, global gradient clipping, Adam optimization, ELBO history, and constrained posterior draws.
    - `fit_pathfinder`: Single- and multi-path Pathfinder (Zhang et al. 2022) constructing L-BFGS SPD inverse-Hessian Gaussian approximations along optimization paths, selecting ELBO-maximizing iterates, and combining paths via exact mixture Pareto-Smoothed Importance Resampling (PSIS).
@@ -32,7 +32,7 @@
 4. **Adaptive-Tempering Sequential Monte Carlo (`smc`)** —
    - `sample_smc` & `SmcTarget`: Multi-chain adaptive-tempering SMC selecting $\Delta\beta_t$ via exact bisection on log-space particle ESS, accumulating unbiased log marginal likelihood $\ln \hat{Z}$, systematic resampling, and adaptive-covariance `RandomWalkMh` or tempered `Hmc` rejuvenation, plus `bayes_factor` with Kass–Raftery qualitative evidence labels.
 5. **`ArviZ`-Grade Diagnostics & Model Comparison (`diagnostics`)** —
-   - Vehtari et al. (2021) Split Rank-Normalized `r_hat` (max of bulk and folded-tail), FFT-accelerated `ess_bulk` and `ess_tail` (`so_special::autocovariance_fft` + Geyer initial positive/monotone sequence), `mcse_mean`, `mcse_sd`, exact shortest `hdi`, `eti`, Betancourt `bfmi_per_chain`, and full `summarize`.
+   - Vehtari et al. (2021) Split Rank-Normalized `r_hat` (max of bulk and folded-tail), FFT-accelerated `ess_bulk` and `ess_tail`, `mcse_mean`, `mcse_sd`, exact shortest `hdi`, and `eti` (delegated directly to `so-infer` so zero 1D chain-diagnostic math is duplicated across crates), plus Betancourt `bfmi_per_chain` and full `summarize`.
    - `psis_smooth_log_weights` & `psis_loo`: Zhang & Stephens (2009) empirical Bayes profile-likelihood GPD tail smoothing with Vehtari et al. (2017/2024) prior shrinkage, relative efficiency $R_{\text{eff}}$, `elpd_loo`, `looic`, `p_loo`, `se`, pointwise `elpd_i`, `pareto_k`, and diagnostic bucket counts (`n_good`, `n_ok`, `n_bad`, `n_very_bad`).
    - `waic`: Variance-form Widely Applicable Information Criterion.
    - `compare_models`: Ranked model comparison supporting exact Bayesian Stacking (`WeightMethod::Stacking` solved over the simplex via `so_optim::minimize_fista` + `project_simplex_in_place`), `WeightMethod::PseudoBma`, and Dirichlet Bayesian Bootstrap `WeightMethod::PseudoBmaBb`.
@@ -43,7 +43,7 @@
 ### Explicit Non-Goals & Tier Boundaries
 
 - **No discrete latent-variable Gibbs/SMC enumeration:** Discrete latent variables should be marginalized analytically in the log-posterior graph (standard Stan/NUTS practice).
-- **No external C++/Stan/PyTorch/JAX runtimes:** Strictly 100% pure Rust built on StatOxide's `kernel` crates (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`), `rayon`, and `serde`.
+- **No external C++/Stan/PyTorch/JAX runtimes:** Strictly 100% pure Rust built on StatOxide's `kernel` crates (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-infer`), `rayon`, and `serde`.
 - **Independent domain sibling:** `so-bayes` never depends on `so-causal`, `so-survival`, `so-multivar`, `statoxide`, or `so-py`; zero direct `faer` or `libm` dependencies; `#![forbid(unsafe_code)]`.
 
 ---
@@ -55,7 +55,7 @@
 | Module | Public Entry Points | Primary Config & Result Structs |
 | :--- | :--- | :--- |
 | `model` | `ModelBuilder::{new, normal, half_normal, student_t, cauchy, half_cauchy, exponential, gamma, inverse_gamma, beta, log_normal, uniform, laplace, normal_vec, ordered_normal, dirichlet, lkj_cholesky, deterministic, observe_*, add_potential, compile}`, `CompiledBayesModel::{eval_unconstrained_logp_and_grad, eval_prior_and_lik, constrain_draw, unconstrain_point, eval_pointwise_log_lik, sample_prior_predictive, sample_posterior_predictive}` | `Param`, `RvHandle`, `RvVecHandle`, `LogDensity`, `LogDensityEval`, `ClosureLogDensity`, `PredictiveSamples` |
-| `mcmc` | `sample_nuts`, `sample_hmc`, `sample_slice`, `sample_metropolis` | `NutsConfig`, `HmcConfig`, `SliceConfig`, `MetropolisConfig`, `MassMatrixKind`, `InferenceData`, `SampleStats` |
+| `mcmc` | `sample_nuts`, `sample_hmc`, `sample_slice`, `sample_metropolis`, `InferenceData::{plan, posterior_estimate}` | `NutsConfig`, `HmcConfig`, `SliceConfig`, `MetropolisConfig`, `MassMatrixKind`, `InferenceData`, `SampleStats` |
 | `vi` | `fit_advi`, `fit_pathfinder`, `fit_laplace` | `AdviConfig`, `AdviMode`, `AdviResult`, `PathfinderConfig`, `PathfinderResult`, `LaplaceConfig`, `LaplaceResult` |
 | `smc` | `sample_smc`, `bayes_factor` | `SmcTarget`, `SmcConfig`, `SmcKernel`, `SmcResult`, `BayesFactorResult` |
 | `diagnostics` | `r_hat`, `ess_bulk`, `ess_tail`, `mcse_mean`, `mcse_sd`, `hdi`, `eti`, `bfmi_per_chain`, `summarize`, `psis_smooth_log_weights`, `psis_loo`, `waic`, `compare_models`, `savage_dickey_bf` | `ParamSummary`, `PosteriorSummary`, `PsisLooResult`, `WaicResult`, `WeightMethod`, `ModelComparisonRow`, `ModelComparisonResult`, `SavageDickeyResult` |

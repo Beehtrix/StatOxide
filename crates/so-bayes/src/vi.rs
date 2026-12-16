@@ -37,6 +37,8 @@ fn build_approx_inference_data<D: LogDensity + ?Sized>(
     unconstrained: Vec<Vec<f64>>,
     lps: Vec<f64>,
     compute_log_lik: bool,
+    seed: Option<u64>,
+    sampler_name: &str,
 ) -> SoResult<InferenceData> {
     let n_draws = unconstrained.len();
     let mut constrained = Vec::with_capacity(n_draws);
@@ -51,15 +53,15 @@ fn build_approx_inference_data<D: LogDensity + ?Sized>(
         None
     };
 
-    Ok(InferenceData {
-        param_names: target.param_names(),
-        unconstrained_dim: target.dim(),
-        n_chains: 1,
+    InferenceData::from_parts(
+        target.param_names(),
+        target.dim(),
+        1,
         n_draws,
-        n_warmup: 0,
-        draws: vec![constrained],
-        unconstrained_draws: unc_chains,
-        sample_stats: SampleStats {
+        0,
+        vec![constrained],
+        unc_chains,
+        SampleStats {
             lp: vec![lps],
             energy: vec![energies],
             diverging: vec![vec![false; n_draws]],
@@ -69,7 +71,9 @@ fn build_approx_inference_data<D: LogDensity + ?Sized>(
             n_leapfrog: vec![vec![0; n_draws]],
         },
         log_likelihood,
-    })
+        seed,
+        sampler_name,
+    )
 }
 
 /// Evaluate $\ln \mathcal{N}(z \mid \mu, L L^\top)$ in $O(d^2)$ via forward substitution.
@@ -493,7 +497,14 @@ pub fn fit_advi<D: LogDensity + ?Sized>(target: &D, config: &AdviConfig) -> SoRe
         lps.push(lp);
     }
 
-    let draws = build_approx_inference_data(target, unc_draws, lps, config.compute_log_lik)?;
+    let draws = build_approx_inference_data(
+        target,
+        unc_draws,
+        lps,
+        config.compute_log_lik,
+        Some(config.seed),
+        "advi",
+    )?;
 
     Ok(AdviResult {
         mode: config.mode,
@@ -1016,8 +1027,14 @@ pub fn fit_pathfinder<D: LogDensity + ?Sized>(
         }
     }
 
-    let draws =
-        build_approx_inference_data(target, resampled_z, resampled_lp, config.compute_log_lik)?;
+    let draws = build_approx_inference_data(
+        target,
+        resampled_z,
+        resampled_lp,
+        config.compute_log_lik,
+        Some(config.seed),
+        "pathfinder",
+    )?;
 
     Ok(PathfinderResult {
         mean,
@@ -1215,7 +1232,14 @@ pub fn fit_laplace<D: LogDensity + ?Sized>(
         lps.push(lp);
     }
 
-    let draws = build_approx_inference_data(target, unc_draws, lps, config.compute_log_lik)?;
+    let draws = build_approx_inference_data(
+        target,
+        unc_draws,
+        lps,
+        config.compute_log_lik,
+        Some(config.seed),
+        "laplace",
+    )?;
 
     Ok(LaplaceResult {
         mode_unconstrained: z_hat,

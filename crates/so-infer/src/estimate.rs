@@ -5,9 +5,11 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{dd_add_with_err, l2_norm, neumaier_sum};
 
+use crate::evidence::EvidenceReport;
 use crate::infer::{Explanation, Inference, InferenceRequest};
 use crate::sample::{RowOrder, Rows, SampleInner};
 use crate::stage::StageIdentity;
@@ -23,7 +25,8 @@ const MAX_COMPOSITE_LABEL_BYTES: usize = 128;
 const REL_CENTER_SCALE_DOWN: f64 = f64::from_bits(((1023 - 600) as u64) << 52);
 
 /// Category of a producer-declared one-way CR0 restriction on a participating leaf.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Cr0RestrictionKind {
     /// Target estimand lacks independent multi-cluster support (`InsufficientObservations`).
     InsufficientIndependentClusters {
@@ -38,7 +41,7 @@ pub enum Cr0RestrictionKind {
 ///
 /// Restrictions are stored on leaf provenance and enforced lazily only when CR0 inference
 /// or explanation is requested, leaving point estimates and HC0 unaffected.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cr0Restriction {
     /// Human-readable reason why CR0 is unsupported for this leaf (e.g., target estimand
     /// depends structurally on a single cluster, or leave-one-cluster-out rank is ambiguous).
@@ -64,7 +67,7 @@ impl Cr0Restriction {
 }
 
 /// Immutable provenance metadata recorded for each participating leaf estimator.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeafInfo {
     /// Descriptive producer label (not used for identity).
     pub label: String,
@@ -94,12 +97,18 @@ pub struct LeafInfo {
 pub(crate) struct LeafRecord {
     identity: Arc<()>,
     info: Arc<LeafInfo>,
+    is_upstream_pullback: bool,
 }
 
 impl LeafRecord {
     #[inline]
     pub(crate) fn info(&self) -> &LeafInfo {
         &self.info
+    }
+
+    #[inline]
+    pub(crate) fn is_upstream_pullback(&self) -> bool {
+        self.is_upstream_pullback
     }
 }
 
@@ -838,6 +847,7 @@ fn merge_leaves(lhs: &[LeafRecord], rhs: &[LeafRecord]) -> Arc<[LeafRecord]> {
             if !Arc::ptr_eq(&existing.info, &incoming.info) {
                 existing.info = Arc::new(merge_leaf_info(&existing.info, &incoming.info));
             }
+            existing.is_upstream_pullback |= incoming.is_upstream_pullback;
         } else {
             merged.push(incoming.clone());
         }
@@ -1025,6 +1035,7 @@ impl Estimate {
             label_str.clone(),
             label_str,
             Arc::new(()),
+            false,
         )
     }
 
@@ -1069,6 +1080,7 @@ impl Estimate {
             stage_label.into(),
             estimate_label.into(),
             Arc::clone(&stage.token),
+            false,
         )
     }
 
@@ -1099,6 +1111,7 @@ impl Estimate {
             label_str.clone(),
             label_str,
             Arc::clone(&stage.token),
+            true,
         )
     }
 
@@ -1115,6 +1128,7 @@ impl Estimate {
         stage_label: String,
         estimate_label: String,
         leaf_identity: Arc<()>,
+        is_upstream_pullback: bool,
     ) -> SoResult<Self> {
         if !value_hi.is_finite() {
             return Err(SoError::NonFiniteInput {
@@ -1206,6 +1220,7 @@ impl Estimate {
                 active_clusters,
                 cr0_restriction: None,
             }),
+            is_upstream_pullback,
         };
 
         Ok(Self {
@@ -1236,6 +1251,7 @@ impl Estimate {
         let updated_leaf = LeafRecord {
             identity: Arc::clone(&existing.identity),
             info: Arc::new(updated_info),
+            is_upstream_pullback: existing.is_upstream_pullback,
         };
         Ok(Self {
             inner: Arc::new(EstimateInner {
@@ -1381,6 +1397,40 @@ impl Estimate {
     #[inline]
     pub(crate) fn has_exact_zero_point_value(&self) -> bool {
         self.inner.value == 0.0 && self.inner.value_lo == 0.0 && self.inner.value_err_bound == 0.0
+    }
+
+    pub(crate) fn mark_upstream_pullback(self) -> Self {
+        if self
+            .inner
+            .leaves
+            .iter()
+            .all(LeafRecord::is_upstream_pullback)
+        {
+            return self;
+        }
+        let leaves: Vec<LeafRecord> = self
+            .inner
+            .leaves
+            .iter()
+            .cloned()
+            .map(|mut rec| {
+                rec.is_upstream_pullback = true;
+                rec
+            })
+            .collect();
+        Self {
+            inner: Arc::new(EstimateInner {
+                sample: Arc::clone(&self.inner.sample),
+                value: self.inner.value,
+                value_lo: self.inner.value_lo,
+                value_err_bound: self.inner.value_err_bound,
+                contributions: Arc::clone(&self.inner.contributions),
+                support: self.inner.support.clone(),
+                leaves: Arc::from(leaves),
+                denominators: Arc::clone(&self.inner.denominators),
+                label: Arc::clone(&self.inner.label),
+            }),
+        }
     }
 
     /// Unary negation (`-self`).
@@ -1963,6 +2013,18 @@ impl Estimate {
     /// Returns the exact same validation and numerical errors as [`Estimate::infer`].
     pub fn explain(&self, request: &InferenceRequest) -> SoResult<Explanation> {
         crate::infer::run_explain(&self.inner, request)
+    }
+
+    /// Assemble a compact, `serde`-serializable [`EvidenceReport`] separating mechanically
+    /// verified runtime checks from unverified statistical assumptions under `request`.
+    ///
+    /// Equivalent to `Ok(self.explain(request)?.to_evidence_report())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact same validation and numerical errors as [`Estimate::infer`].
+    pub fn evidence(&self, request: &InferenceRequest) -> SoResult<EvidenceReport> {
+        Ok(self.explain(request)?.to_evidence_report())
     }
 
     /// Return the scalar point estimate.

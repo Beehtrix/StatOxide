@@ -5,10 +5,12 @@
 //! root-aligned signed unit contributions ([`Estimate`], [`LeafInfo`], [`Cr0Restriction`]),
 //! pointwise first-order HC0 / one-way CR0 / HAC / panel Driscoll–Kraay inference and
 //! explanations ([`InferenceRequest`], [`InferenceVcov`], [`HacSpec`], [`HacBandwidth`],
-//! [`Inference`], [`InferenceStatus`], [`DenominatorCheck`], [`Explanation`]), and
-//! cross-domain paired resampling ([`ResamplingPlan`],
-//! [`ResamplingScheme`], [`TimeBlockKind`], [`BootstrapEstimate`], [`BootstrapJointEstimate`],
-//! [`BootstrapCiMethod`], [`BootstrapStatus`]).
+//! [`Inference`], [`InferenceStatus`], [`DenominatorCheck`], [`Explanation`]),
+//! cross-domain paired resampling ([`ResamplingPlan`], [`ResamplingScheme`], [`TimeBlockKind`],
+//! [`BootstrapEstimate`], [`BootstrapJointEstimate`], [`BootstrapCiMethod`], [`BootstrapStatus`]),
+//! joint Bayesian posterior pairing ([`PosteriorDrawPlan`], [`PosteriorEstimate`],
+//! [`PosteriorStatus`], [`PosteriorIntervalKind`]), and structured machine-readable
+//! [`EvidenceReport`] audit artifacts across all three paradigms.
 //!
 //! # Contribution Convention
 //!
@@ -34,7 +36,9 @@
 )]
 
 mod estimate;
+mod evidence;
 mod infer;
+mod posterior;
 mod reduce;
 mod resample;
 mod sample;
@@ -42,9 +46,18 @@ mod stage;
 mod support;
 
 pub use estimate::{Cr0Restriction, Cr0RestrictionKind, Estimate, LeafInfo};
+pub use evidence::{
+    CheckOutcome, EVIDENCE_SCHEMA_VERSION, EvidenceParadigm, EvidenceReport, MethodEvidence,
+    UnverifiedAssumption, VerifiedCheck,
+};
 pub use infer::{
     DenominatorCheck, Explanation, HacBandwidth, HacSpec, Inference, InferenceRequest,
     InferenceStatus, InferenceVcov, finish_inference_from_se,
+};
+pub use posterior::{
+    PosteriorDrawPlan, PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus, ess_basic_matrix,
+    ess_bulk_chains, ess_tail_chains, eti_samples, hdi_samples, mcse_mean_chains, mcse_sd_chains,
+    r_hat_chains,
 };
 pub use reduce::hac_kernel_weight;
 pub use resample::{
