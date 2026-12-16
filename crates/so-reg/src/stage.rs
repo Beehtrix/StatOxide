@@ -1,11 +1,16 @@
-//! Multi-stage full-column-rank OLS first-stage provider ([`OlsStage`]) and
+//! Multi-stage first-stage providers ([`OlsStage`], [`LogitStage`]) and
 //! generated-regressor OLS consumer ([`DesignColumn`], [`OlsModel::estimate_columns`]).
 //!
-//! Reuses the exact single-fit factorization branches (`InterceptOnly`, `BinaryTreatment`,
-//! condition-guarded equilibrated `Cholesky`, and `ColPivQrSolver` fallback) and
-//! leave-one-cluster-out CR0 estimability logic from [`crate::linear`] with zero refitting
-//! on downstream predictions, pullbacks, inference, or explanations.
+//! `OlsStage` reuses the single-fit factorization branches (`InterceptOnly`, `BinaryTreatment`,
+//! condition-guarded equilibrated `Cholesky`, and `ColPivQrSolver` fallback) from
+//! [`crate::linear`]; `LogitStage` fits unpenalized canonical Bernoulli logistic regression via
+//! column-equilibrated damped QR-Newton with dual score/step convergence, Fisher singular-value
+//! separation detection, and weighted QR pullbacks. Both share direction-wise leave-one-cluster-out
+//! CR0 estimability checking with zero refitting on downstream predictions, pullbacks, inference,
+//! or explanations.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,10 +18,12 @@ use so_core::{ColumnView, MissingPolicy, SoError, SoResult, TableView};
 use so_formula::Formula;
 use so_infer::{Estimate, GeneratedColumn, Rows, StageIdentity, UpstreamPullback};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SvdSolver, accurate_mean_and_residuals, col_ref_from_slice,
-    col_to_vec, dd_add_with_err, l2_norm, neumaier_sum, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
+    col_ref_from_slice, col_to_vec, dd_add_with_err, l2_norm, neumaier_sum, validate_finite_mat,
 };
+use so_special::{NeumaierSum, expit, softplus};
 
+use crate::discrete::LogitModel;
 #[cfg(test)]
 use crate::linear::bump_solver_count;
 use crate::linear::{
@@ -25,6 +32,38 @@ use crate::linear::{
     target_null_distance_dir, try_equilibrated_cholesky_ls, validate_raw_numeric_ols_formula,
 };
 use crate::utils::{mat_vec_mul, validate_xy};
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LogitSolverCounts {
+    pub(crate) stage_fits: usize,
+    pub(crate) newton_iters: usize,
+    pub(crate) pullbacks: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOGIT_SOLVER_COUNTS: Cell<LogitSolverCounts> = Cell::new(LogitSolverCounts::default());
+}
+
+#[cfg(test)]
+pub(crate) fn reset_logit_solver_counts() {
+    LOGIT_SOLVER_COUNTS.with(|c| c.set(LogitSolverCounts::default()));
+}
+
+#[cfg(test)]
+pub(crate) fn logit_solver_counts() -> LogitSolverCounts {
+    LOGIT_SOLVER_COUNTS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn bump_logit_solver_count(f: impl FnOnce(&mut LogitSolverCounts)) {
+    LOGIT_SOLVER_COUNTS.with(|c| {
+        let mut counts = c.get();
+        f(&mut counts);
+        c.set(counts);
+    });
+}
 
 /// One design column for a multi-stage OLS regression: either fixed observed numeric data
 /// or a [`GeneratedColumn`] carrying its values and upstream first-order pullback.
@@ -52,10 +91,125 @@ impl fmt::Debug for DesignColumn<'_> {
     }
 }
 
-/// Column specification retained when an [`OlsStage`] is fitted via [`OlsModel::fit_stage_formula`].
+/// Column specification retained when a Stage-1 model is fitted via a formula constructor.
 enum StageColumnSpec {
     Intercept,
     Column(String),
+}
+
+/// Shared predictor extraction for formula-fitted Stage-1 models (`OlsStage` & `LogitStage`).
+fn extract_stage_table_design(
+    caller: &str,
+    specs: &[StageColumnSpec],
+    fit_rows: &Rows,
+    eval_rows: &Rows,
+    table: &TableView<'_>,
+) -> SoResult<Mat<f64>> {
+    if !fit_rows.same_root(eval_rows) {
+        return Err(SoError::InvalidInput(format!(
+            "{caller}: eval_rows do not belong to the same root Sample as the fitted stage"
+        )));
+    }
+    let m_eval = eval_rows.len();
+    if table.nrows() != m_eval {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{caller} table rows"),
+            expected: m_eval,
+            actual: table.nrows(),
+        });
+    }
+
+    let p = specs.len();
+    let mut x_eval = Mat::<f64>::zeros(m_eval, p);
+    for (j, spec) in specs.iter().enumerate() {
+        match spec {
+            StageColumnSpec::Intercept => {
+                for i in 0..m_eval {
+                    x_eval[(i, j)] = 1.0;
+                }
+            }
+            StageColumnSpec::Column(name) => match table.column(name)? {
+                ColumnView::F64(slice) => {
+                    for (i, &v) in slice.iter().enumerate() {
+                        if !v.is_finite() {
+                            return Err(SoError::NonFiniteInput {
+                                name: name.clone(),
+                                index: i,
+                            });
+                        }
+                        x_eval[(i, j)] = v;
+                    }
+                }
+                ColumnView::I64(slice) => {
+                    for (i, &v) in slice.iter().enumerate() {
+                        x_eval[(i, j)] = v as f64;
+                    }
+                }
+                ColumnView::Bool(slice) => {
+                    for (i, &b) in slice.iter().enumerate() {
+                        x_eval[(i, j)] = if b { 1.0 } else { 0.0 };
+                    }
+                }
+                ColumnView::Categorical { .. } => {
+                    return Err(SoError::UnsupportedOperation(format!(
+                        "{caller} does not support categorical predictor `{name}`"
+                    )));
+                }
+            },
+        }
+    }
+    Ok(x_eval)
+}
+
+struct MaterializedStageFormula {
+    kept_rows: Rows,
+    x: Mat<f64>,
+    y: Vec<f64>,
+    specs: Vec<StageColumnSpec>,
+}
+
+/// Shared formula validation and materialization for raw-numeric Stage-1 models.
+fn materialize_stage_formula(
+    caller: &str,
+    rows: &Rows,
+    table: &TableView<'_>,
+    formula: &str,
+) -> SoResult<MaterializedStageFormula> {
+    if table.nrows() != rows.len() {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{caller} table rows"),
+            expected: rows.len(),
+            actual: table.nrows(),
+        });
+    }
+    let parsed = Formula::parse(formula)?;
+    validate_raw_numeric_ols_formula(caller, &parsed, table)?;
+
+    let dm = parsed.materialize(table, MissingPolicy::Raise)?;
+    let y_col = dm.y.as_ref().ok_or_else(|| {
+        SoError::FormulaError(format!(
+            "{caller} requires a two-sided formula with a response variable"
+        ))
+    })?;
+    let kept_rows = rows.select_local_indices(&dm.kept_rows)?;
+    let specs: Vec<StageColumnSpec> = dm
+        .col_names
+        .iter()
+        .map(|name| {
+            if name == "(Intercept)" {
+                StageColumnSpec::Intercept
+            } else {
+                StageColumnSpec::Column(name.clone())
+            }
+        })
+        .collect();
+    let y = col_to_vec(y_col.as_ref());
+    Ok(MaterializedStageFormula {
+        kept_rows,
+        x: dm.x,
+        y,
+        specs,
+    })
 }
 
 /// Retained single-fit OLS factorization for $O(|F| p)$ contrast projections without refitting.
@@ -138,6 +292,7 @@ impl OlsStageFactor {
 /// one active cluster on $F$ exceeds the certified leverage threshold (or the QR fallback
 /// design lies inside the CR0 rank-ambiguity band).
 struct StageCr0State {
+    stage_name: &'static str,
     x_fit: Mat<f64>,
     codes: Box<[usize]>,
     cluster_counts: Box<[usize]>,
@@ -153,6 +308,7 @@ impl StageCr0State {
     /// leave-one-cluster-out estimable with zero per-pullback SVD overhead) or fewer than 2
     /// active clusters exist (which `so-infer` rejects directly on CR0 requests).
     fn build(
+        stage_name: &'static str,
         x: MatRef<'_, f64>,
         hat_diag: &[f64],
         root_n_clusters: usize,
@@ -161,7 +317,7 @@ impl StageCr0State {
     ) -> SoResult<Option<Self>> {
         let codes: Vec<usize> = cluster_codes.collect();
         let Some(prescreen) = prescreen_cr0_clusters(
-            "OlsStage",
+            stage_name,
             x,
             hat_diag,
             root_n_clusters,
@@ -173,6 +329,7 @@ impl StageCr0State {
         };
 
         Ok(Some(Self {
+            stage_name,
             x_fit: x.to_owned(),
             codes: codes.into_boxed_slice(),
             cluster_counts: prescreen.cluster_counts.into_boxed_slice(),
@@ -237,10 +394,10 @@ impl StageCr0State {
         for &cand in &self.candidates {
             let remaining = m.saturating_sub(self.cluster_counts[cand]);
             if remaining == 0 {
-                return Ok(Cr0Estimability::StructuralDependence(
-                    "upstream OLS contrast depends on a single cluster (no observations remain without that cluster)"
-                        .to_owned(),
-                ));
+                return Ok(Cr0Estimability::StructuralDependence(format!(
+                    "upstream {} contrast depends on a single cluster (no observations remain without that cluster)",
+                    self.stage_name
+                )));
             }
 
             // O(m) exact-zero short-circuit: if any column touched by `contrast` vanishes
@@ -254,7 +411,8 @@ impl StageCr0State {
                     .any(|(i, &code)| code != cand && self.x_fit[(i, nz_j)] != 0.0);
                 if !col_nonzero {
                     return Ok(Cr0Estimability::StructuralDependence(format!(
-                        "upstream OLS contrast direction touches column {nz_j}, which vanishes outside a single cluster"
+                        "upstream {} contrast direction touches column {nz_j}, which vanishes outside a single cluster",
+                        self.stage_name
                     )));
                 }
             }
@@ -303,10 +461,10 @@ impl StageCr0State {
             let dist_hi = target_null_distance_dir(svd.v(), rank_hi, &g_unit);
 
             if dist_lo >= DIST_OUT_ROW_MIN && dist_hi >= DIST_OUT_ROW_MIN {
-                return Ok(Cr0Estimability::StructuralDependence(
-                    "upstream OLS contrast direction is not estimable when one cluster is removed (single-cluster structural dependence)"
-                        .to_owned(),
-                ));
+                return Ok(Cr0Estimability::StructuralDependence(format!(
+                    "upstream {} contrast direction is not estimable when one cluster is removed (single-cluster structural dependence)",
+                    self.stage_name
+                )));
             }
 
             if dist_lo <= DIST_IN_ROW_MAX && dist_hi <= DIST_IN_ROW_MAX {
@@ -741,61 +899,13 @@ impl OlsStage {
                     .to_owned(),
             ));
         };
-        if !self.inner.fit_rows.same_root(eval_rows) {
-            return Err(SoError::InvalidInput(
-                "OlsStage::predict_table: eval_rows do not belong to the same root Sample as the fitted stage"
-                    .to_owned(),
-            ));
-        }
-        let m_eval = eval_rows.len();
-        if table.nrows() != m_eval {
-            return Err(SoError::DimensionMismatch {
-                context: "OlsStage::predict_table table rows".to_owned(),
-                expected: m_eval,
-                actual: table.nrows(),
-            });
-        }
-
-        let p = specs.len();
-        let mut x_eval = Mat::<f64>::zeros(m_eval, p);
-        for (j, spec) in specs.iter().enumerate() {
-            match spec {
-                StageColumnSpec::Intercept => {
-                    for i in 0..m_eval {
-                        x_eval[(i, j)] = 1.0;
-                    }
-                }
-                StageColumnSpec::Column(name) => match table.column(name)? {
-                    ColumnView::F64(slice) => {
-                        for (i, &v) in slice.iter().enumerate() {
-                            if !v.is_finite() {
-                                return Err(SoError::NonFiniteInput {
-                                    name: name.clone(),
-                                    index: i,
-                                });
-                            }
-                            x_eval[(i, j)] = v;
-                        }
-                    }
-                    ColumnView::I64(slice) => {
-                        for (i, &v) in slice.iter().enumerate() {
-                            x_eval[(i, j)] = v as f64;
-                        }
-                    }
-                    ColumnView::Bool(slice) => {
-                        for (i, &b) in slice.iter().enumerate() {
-                            x_eval[(i, j)] = if b { 1.0 } else { 0.0 };
-                        }
-                    }
-                    ColumnView::Categorical { .. } => {
-                        return Err(SoError::UnsupportedOperation(format!(
-                            "OlsStage::predict_table does not support categorical predictor `{name}`"
-                        )));
-                    }
-                },
-            }
-        }
-
+        let x_eval = extract_stage_table_design(
+            "OlsStage::predict_table",
+            specs,
+            &self.inner.fit_rows,
+            eval_rows,
+            table,
+        )?;
         self.predict(eval_rows, x_eval.as_ref())
     }
 }
@@ -840,7 +950,7 @@ fn fit_ols_stage_core(
             rows.cluster_codes(),
         ) {
             (Some(hat), Some(root_g), Some(codes)) => {
-                StageCr0State::build(x, hat, root_g, codes, false)?
+                StageCr0State::build("OlsStage", x, hat, root_g, codes, false)?
             }
             _ => None,
         };
@@ -947,7 +1057,7 @@ fn fit_ols_stage_core(
             rows.cluster_codes(),
         ) {
             (Some(hat), Some(root_g), Some(codes)) => {
-                StageCr0State::build(x, hat, root_g, codes, false)?
+                StageCr0State::build("OlsStage", x, hat, root_g, codes, false)?
             }
             _ => None,
         };
@@ -1056,7 +1166,7 @@ fn fit_ols_stage_core(
         rows.cluster_codes(),
     ) {
         (Some(hat), Some(root_g), Some(codes)) => {
-            StageCr0State::build(x, hat, root_g, codes, used_qr_fallback)?
+            StageCr0State::build("OlsStage", x, hat, root_g, codes, used_qr_fallback)?
         }
         _ => None,
     };
@@ -1114,38 +1224,15 @@ impl OlsModel {
         table: &TableView<'_>,
         formula: &str,
     ) -> SoResult<OlsStage> {
-        if table.nrows() != rows.len() {
-            return Err(SoError::DimensionMismatch {
-                context: "OlsModel::fit_stage_formula table rows".to_owned(),
-                expected: rows.len(),
-                actual: table.nrows(),
-            });
-        }
-        let parsed = Formula::parse(formula)?;
-        validate_raw_numeric_ols_formula("OlsModel::fit_stage_formula", &parsed, table)?;
-
-        let dm = parsed.materialize(table, MissingPolicy::Raise)?;
-        let y_col = dm.y.as_ref().ok_or_else(|| {
-            SoError::FormulaError(
-                "OlsModel::fit_stage_formula requires a two-sided formula with a response variable"
-                    .to_owned(),
-            )
-        })?;
-        let kept_rows = rows.select_local_indices(&dm.kept_rows)?;
-        let specs: Vec<StageColumnSpec> = dm
-            .col_names
-            .iter()
-            .map(|name| {
-                if name == "(Intercept)" {
-                    StageColumnSpec::Intercept
-                } else {
-                    StageColumnSpec::Column(name.clone())
-                }
-            })
-            .collect();
-        let y = col_to_vec(y_col.as_ref());
+        let mat = materialize_stage_formula("OlsModel::fit_stage_formula", rows, table, formula)?;
         let label = format!("ols_stage({formula})");
-        fit_ols_stage_core(&kept_rows, dm.x.as_ref(), &y, label, Some(specs))
+        fit_ols_stage_core(
+            &mat.kept_rows,
+            mat.x.as_ref(),
+            &mat.y,
+            label,
+            Some(mat.specs),
+        )
     }
 
     /// Estimate a single full-column-rank OLS coefficient over design `columns` that may mix
@@ -1380,5 +1467,737 @@ impl OlsModel {
         }
 
         Ok(total_est)
+    }
+}
+
+// ============================================================================
+// Phase 2C: Canonical Bernoulli Logit Stage-1 Provider (`LogitStage`)
+// ============================================================================
+
+/// Compute $\sigma_{\min}(A / \sqrt{m})$ for a full-rank `ColPivQrSolver` in $O(p^3)$ flops
+/// via the largest eigenvalue of $(A^\top A)^{-1} = R^{-1} R^{-\top}$ (avoiding cancellation
+/// in $R^\top R$ and avoiding $O(m p^2)$ thin SVDs on the Newton hot path).
+fn sigma_min_from_full_rank_qr(qr: &ColPivQrSolver, m: usize) -> SoResult<f64> {
+    let pinv = match qr.xtx_pinv() {
+        Ok(mat) => mat,
+        Err(SoError::NumericalInstability(_)) => return Ok(0.0),
+        Err(err) => return Err(err),
+    };
+    let eig = SymEigSolver::factor(pinv.as_ref())?;
+    let lambda_max = eig.eigenvalues().last().copied().unwrap_or(0.0);
+    if !lambda_max.is_finite() || lambda_max <= 0.0 {
+        return Ok(0.0);
+    }
+    let denom = (m as f64) * lambda_max;
+    if !denom.is_finite() || denom <= 0.0 {
+        return Ok(0.0);
+    }
+    Ok(1.0 / denom.sqrt())
+}
+
+/// Exact fallback $\sigma_{\min}(A / \sqrt{m})$ via thin SVD, invoked ONLY when weighted QR
+/// drops rank on an error path to distinguish Fisher separation from structural rank drop.
+fn sigma_min_fallback_svd(a: MatRef<'_, f64>) -> f64 {
+    let m = a.nrows();
+    let p = a.ncols();
+    let inv_sqrt_m = 1.0 / (m as f64).sqrt();
+    let scaled = Mat::from_fn(m, p, |i, j| a[(i, j)] * inv_sqrt_m);
+    let Ok(svd) = SvdSolver::factor_thin(scaled.as_ref()) else {
+        return 0.0;
+    };
+    let s = svd.singular_values();
+    if s.len() < p { 0.0 } else { s[p - 1] }
+}
+
+struct LogitStageInner {
+    stage_id: StageIdentity,
+    fit_rows: Rows,
+    label: String,
+    n_features: usize,
+    coefficients: Box<[f64]>,
+    col_rms: Box<[f64]>,
+    beta_eq: Box<[f64]>,
+    qr_wx: ColPivQrSolver,
+    pearson_resid: Box<[f64]>,
+    cr0_state: Option<StageCr0State>,
+    formula_spec: Option<Vec<StageColumnSpec>>,
+}
+
+impl LogitStageInner {
+    /// Project an equilibrated parameter contrast `g_scaled = D^{-1} g` ($p_1$-vector) onto
+    /// root-aligned Stage-1 signed contributions via weighted QR without forming normal equations:
+    /// $\widetilde{q} = W_F^{1/2}\check{X}_F(\check{X}_F^\top W_F \check{X}_F)^{-1} g_{\text{scaled}}$,
+    /// $c_k^{\text{upstream}} = \widetilde{q}_k r_k^{\text{Pearson}}$.
+    fn pullback_scaled_contrast(&self, g_scaled: &[f64]) -> SoResult<Estimate> {
+        let q_tilde = self.qr_wx.solve_x_xtx_inv_contrast(g_scaled)?;
+        let m = self.pearson_resid.len();
+        let mut signed = Vec::with_capacity(m);
+        for (k, (&qk, &rk)) in q_tilde.iter().zip(self.pearson_resid.iter()).enumerate() {
+            let ck = qk * rk;
+            if !ck.is_finite() || (qk != 0.0 && rk != 0.0 && ck == 0.0) {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitStage::pullback: nonzero upstream contribution not representable at local index {k}"
+                )));
+            }
+            signed.push(ck);
+        }
+        let mut est =
+            Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
+        if let Some(ref cr0) = self.cr0_state {
+            match cr0.check_contrast(g_scaled)? {
+                Cr0Estimability::Estimable => {}
+                Cr0Estimability::StructuralDependence(reason) => {
+                    est = est.with_cr0_restriction(reason, 1)?;
+                }
+                Cr0Estimability::NumericalUncertainty(reason) => {
+                    est = est.with_cr0_numerical_uncertainty(reason)?;
+                }
+            }
+        }
+        Ok(est)
+    }
+}
+
+struct LogitPullback {
+    stage: Arc<LogitStageInner>,
+    /// Evaluation design already scaled by Stage-1 column RMS: $X_{E,\text{eq}}^* = X_E^* D^{-1}$.
+    x_eval_eq: Mat<f64>,
+    /// Cancellation-free logistic derivatives $v_j = e^{-|\eta_{E,j}^*|} / (1 + e^{-|\eta_{E,j}^*|})^2$.
+    v_eval: Box<[f64]>,
+}
+
+impl UpstreamPullback for LogitPullback {
+    fn pullback(&self, adjoint: &[f64]) -> SoResult<Estimate> {
+        #[cfg(test)]
+        bump_logit_solver_count(|c| c.pullbacks += 1);
+
+        let m_eval = self.x_eval_eq.nrows();
+        let p = self.x_eval_eq.ncols();
+        if adjoint.len() != m_eval {
+            return Err(SoError::DimensionMismatch {
+                context: "LogitStage::pullback adjoint".to_owned(),
+                expected: m_eval,
+                actual: adjoint.len(),
+            });
+        }
+
+        let mut accs = vec![NeumaierSum::new(); p];
+        for (j, (&aj, &vj)) in adjoint.iter().zip(self.v_eval.iter()).enumerate() {
+            if !aj.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "adjoint".to_owned(),
+                    index: j,
+                });
+            }
+            if aj == 0.0 {
+                continue;
+            }
+            if !vj.is_finite() || vj == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitStage::pullback: logistic derivative underflowed to zero for nonzero adjoint at local index {j}"
+                )));
+            }
+            let av = aj * vj;
+            if !av.is_finite() || av == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitStage::pullback: nonzero adjoint-derivative product not representable at local index {j}"
+                )));
+            }
+            for (l, acc) in accs.iter_mut().enumerate() {
+                let x_jl = self.x_eval_eq[(j, l)];
+                if x_jl == 0.0 {
+                    continue;
+                }
+                let term = av * x_jl;
+                if !term.is_finite() || term == 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "LogitStage::pullback: nonzero contrast term not representable at local index {j}, col {l}"
+                    )));
+                }
+                acc.add(term);
+            }
+        }
+
+        let mut g_scaled = Vec::with_capacity(p);
+        for (l, acc) in accs.into_iter().enumerate() {
+            let gl = acc.sum();
+            if !gl.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitStage::pullback: non-finite equilibrated contrast at column {l}"
+                )));
+            }
+            g_scaled.push(gl);
+        }
+
+        self.stage.pullback_scaled_contrast(&g_scaled)
+    }
+}
+
+/// Fitted full-column-rank unpenalized canonical Bernoulli logistic regression Stage-1 model
+/// retaining its equilibrated weighted QR factorization for zero-refit predictions (including
+/// deterministic counterfactual designs) and first-order uncertainty pullbacks into downstream
+/// estimators (`so-stats::mean_generated`, `so-stats::residual_mean_estimate`,
+/// `OlsModel::estimate_columns`).
+///
+/// Cloning is $O(1)$ (`Arc` handle) and preserves the same [`StageIdentity`] across downstream
+/// branches so shared upstream provenance is deduplicated in [`so_infer::Explanation`] while
+/// all numerical upstream contribution paths are accumulated.
+#[derive(Clone)]
+pub struct LogitStage {
+    inner: Arc<LogitStageInner>,
+}
+
+impl fmt::Debug for LogitStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogitStage")
+            .field("label", &self.label())
+            .field("n_fit", &self.inner.fit_rows.len())
+            .field("n_features", &self.inner.n_features)
+            .finish()
+    }
+}
+
+impl LogitStage {
+    /// Return the validated fitting row selection $F$ attached to this stage.
+    #[inline]
+    #[must_use]
+    pub fn rows(&self) -> &Rows {
+        &self.inner.fit_rows
+    }
+
+    /// Return the fitted unpenalized logistic regression coefficient vector $\hat{\beta} \in \mathbb{R}^p$.
+    #[inline]
+    #[must_use]
+    pub fn coefficients(&self) -> &[f64] {
+        &self.inner.coefficients
+    }
+
+    /// Return the number of predictor columns $p$ in the Stage-1 design matrix.
+    #[inline]
+    #[must_use]
+    pub fn n_features(&self) -> usize {
+        self.inner.n_features
+    }
+
+    /// Return the descriptive label of this upstream stage.
+    #[inline]
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    /// Generate predicted probabilities $p_j = \sigma((x_{E,j}^*)^\top \hat{\beta})$ on
+    /// `eval_rows` for any fixed (observed or counterfactual) design matrix `x_eval` aligned
+    /// to `eval_rows`, bound to this stage's weighted QR first-order pullback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `eval_rows` belongs to a different root sample,
+    /// [`SoError::DimensionMismatch`] if `x_eval.nrows() != eval_rows.len()` or
+    /// `x_eval.ncols() != self.n_features()`, [`SoError::NonFiniteInput`] if `x_eval` has
+    /// non-finite entries, or [`SoError::NumericalInstability`] if covariate equilibration
+    /// or linear predictor evaluation overflows or underflows non-representably.
+    pub fn predict(&self, eval_rows: &Rows, x_eval: MatRef<'_, f64>) -> SoResult<GeneratedColumn> {
+        if !self.inner.fit_rows.same_root(eval_rows) {
+            return Err(SoError::InvalidInput(
+                "LogitStage::predict: eval_rows do not belong to the same root Sample as the fitted stage"
+                    .to_owned(),
+            ));
+        }
+        let m_eval = eval_rows.len();
+        let p = self.inner.n_features;
+        if x_eval.nrows() != m_eval {
+            return Err(SoError::DimensionMismatch {
+                context: "LogitStage::predict x_eval rows".to_owned(),
+                expected: m_eval,
+                actual: x_eval.nrows(),
+            });
+        }
+        if x_eval.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "LogitStage::predict x_eval cols".to_owned(),
+                expected: p,
+                actual: x_eval.ncols(),
+            });
+        }
+        validate_finite_mat("x_eval", x_eval)?;
+
+        let mut x_eval_eq = Mat::<f64>::zeros(m_eval, p);
+        let mut preds = Vec::with_capacity(m_eval);
+        let mut v_eval = Vec::with_capacity(m_eval);
+
+        for j in 0..m_eval {
+            let mut eta_acc = NeumaierSum::new();
+            for l in 0..p {
+                let raw = x_eval[(j, l)];
+                if raw == 0.0 {
+                    continue;
+                }
+                let scaled = raw / self.inner.col_rms[l];
+                if !scaled.is_finite() || scaled == 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "LogitStage::predict: covariate equilibration not representable at local index {j}, col {l}"
+                    )));
+                }
+                x_eval_eq[(j, l)] = scaled;
+                let term = scaled * self.inner.beta_eq[l];
+                if !term.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "LogitStage::predict: linear predictor term overflowed at local index {j}, col {l}"
+                    )));
+                }
+                eta_acc.add(term);
+            }
+            let eta = eta_acc.sum();
+            if !eta.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitStage::predict: non-finite linear predictor at local index {j}"
+                )));
+            }
+            let p_j = expit(eta);
+            let em = (-eta.abs()).exp();
+            let one_p = 1.0 + em;
+            let v_j = em / (one_p * one_p);
+            if !p_j.is_finite() || !v_j.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitStage::predict: non-finite predicted probability or derivative at local index {j}"
+                )));
+            }
+            preds.push(p_j);
+            v_eval.push(v_j);
+        }
+
+        let pullback = Arc::new(LogitPullback {
+            stage: Arc::clone(&self.inner),
+            x_eval_eq,
+            v_eval: v_eval.into_boxed_slice(),
+        });
+        let pred_label = format!("pred({})", self.inner.label);
+        GeneratedColumn::new(eval_rows.clone(), preds, pred_label, pullback)
+    }
+
+    /// Generate predicted probabilities from a [`TableView`] aligned to `eval_rows` for a stage
+    /// fitted via [`LogitModel::fit_stage_formula`], supporting both observed and deterministic
+    /// counterfactual tables while checking only required predictor columns at prediction time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if this stage was not fitted from a formula, if
+    /// `eval_rows` belongs to another root, or if a required predictor column is missing;
+    /// [`SoError::DimensionMismatch`] if `table.nrows() != eval_rows.len()`;
+    /// [`SoError::UnsupportedOperation`] if a predictor column is categorical; or
+    /// [`SoError::NonFiniteInput`] / [`SoError::NumericalInstability`] on invalid values.
+    pub fn predict_table(
+        &self,
+        eval_rows: &Rows,
+        table: &TableView<'_>,
+    ) -> SoResult<GeneratedColumn> {
+        let Some(ref specs) = self.inner.formula_spec else {
+            return Err(SoError::InvalidInput(
+                "LogitStage::predict_table requires a LogitStage fitted via LogitModel::fit_stage_formula"
+                    .to_owned(),
+            ));
+        };
+        let x_eval = extract_stage_table_design(
+            "LogitStage::predict_table",
+            specs,
+            &self.inner.fit_rows,
+            eval_rows,
+            table,
+        )?;
+        self.predict(eval_rows, x_eval.as_ref())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fit_logit_stage_with_max_iter(
+    rows: &Rows,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    label: String,
+    max_iter: usize,
+) -> SoResult<LogitStage> {
+    fit_logit_stage_core(rows, x, y, label, None, max_iter)
+}
+
+fn fit_logit_stage_core(
+    rows: &Rows,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    label: String,
+    formula_spec: Option<Vec<StageColumnSpec>>,
+    max_iter: usize,
+) -> SoResult<LogitStage> {
+    const GRAD_TOL: f64 = 1e-11;
+    const STEP_TOL: f64 = 1e-9;
+    const SEP_RATIO_TOL: f64 = 1e-6;
+    const MAX_BETA_EQ: f64 = 50.0;
+    const ARMIJO_C1: f64 = 1e-4;
+    const ARMIJO_MAX_HALVINGS: usize = 35;
+
+    #[cfg(test)]
+    bump_logit_solver_count(|c| c.stage_fits += 1);
+
+    let (m, p) = validate_xy("LogitModel::fit_stage", x, y)?;
+    if m != rows.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "LogitModel::fit_stage rows".to_owned(),
+            expected: rows.len(),
+            actual: m,
+        });
+    }
+    if m <= p {
+        return Err(SoError::InsufficientObservations {
+            context: "LogitModel::fit_stage residual degrees of freedom".to_owned(),
+            required: p + 1,
+            actual: m,
+        });
+    }
+
+    let mut n_ones = 0usize;
+    let mut sgn = Vec::with_capacity(m);
+    for (idx, &yi) in y.iter().enumerate() {
+        if yi == 0.0 {
+            sgn.push(-1.0_f64);
+        } else if yi == 1.0 {
+            n_ones += 1;
+            sgn.push(1.0_f64);
+        } else {
+            return Err(SoError::InvalidInput(format!(
+                "LogitModel::fit_stage requires binary response y in {{0, 1}}, got {yi} at index {idx}"
+            )));
+        }
+    }
+    if n_ones == 0 || n_ones == m {
+        return Err(SoError::InvalidInput(
+            "LogitModel::fit_stage: fitting sample has constant binary response (all 0 or all 1)"
+                .to_owned(),
+        ));
+    }
+
+    // Overflow-safe RMS column equilibration: ||x_eq[:, j]||_2 == sqrt(m).
+    let sqrt_m = (m as f64).sqrt();
+    let mut col_rms = vec![0.0_f64; p];
+    let mut x_eq = Mat::<f64>::zeros(m, p);
+    let mut col_buf = vec![0.0_f64; m];
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m {
+            max_abs = max_abs.max(x[(i, j)].abs());
+        }
+        if max_abs == 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "LogitModel::fit_stage: design column {j} is identically zero"
+            )));
+        }
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)] / max_abs;
+        }
+        let snorm = l2_norm(&col_buf);
+        let rms_ratio = snorm / sqrt_m;
+        let rms = max_abs * rms_ratio;
+        if !snorm.is_finite()
+            || !rms_ratio.is_finite()
+            || rms_ratio == 0.0
+            || !rms.is_finite()
+            || rms == 0.0
+        {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: column RMS equilibration failed at column {j}"
+            )));
+        }
+        col_rms[j] = rms;
+        for (i, &scaled_i) in col_buf.iter().enumerate() {
+            x_eq[(i, j)] = scaled_i / rms_ratio;
+        }
+    }
+
+    // Unweighted full-column-rank check & baseline smallest singular value sigma_0 = sigma_min(X_eq / sqrt(m)).
+    let qr_x0 = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
+    if qr_x0.rank() < p {
+        return Err(SoError::SingularMatrix(format!(
+            "LogitModel::fit_stage requires a full-column-rank design matrix (rank {} < {p} columns)",
+            qr_x0.rank()
+        )));
+    }
+    let sigma_0 = sigma_min_from_full_rank_qr(&qr_x0, m)?;
+    let raw_rank_floor = (m.max(p) as f64) * f64::EPSILON;
+    if !sigma_0.is_finite() || sigma_0 <= raw_rank_floor {
+        return Err(SoError::SingularMatrix(format!(
+            "LogitModel::fit_stage: unweighted design matrix is numerically rank-deficient (sigma_0={sigma_0:.3e})"
+        )));
+    }
+
+    let mut beta_eq = vec![0.0_f64; p];
+    let mut eta = vec![0.0_f64; m];
+    let mut nll = (m as f64) * std::f64::consts::LN_2; // sum_i softplus(0) == m * ln(2)
+
+    let mut raw_resid = vec![0.0_f64; m];
+    let mut sqrt_w = vec![0.0_f64; m];
+    let mut score_eq = vec![0.0_f64; p];
+    let mut wx_eq = Mat::<f64>::zeros(m, p);
+    let mut beta_try = vec![0.0_f64; p];
+    let mut eta_try = vec![0.0_f64; m];
+
+    let mut converged_qr: Option<ColPivQrSolver> = None;
+
+    for it in 0..=max_iter {
+        for i in 0..m {
+            let si = sgn[i];
+            let ei = eta[i];
+            raw_resid[i] = si * expit(-si * ei);
+            let ae = ei.abs();
+            let em_half = (-0.5 * ae).exp();
+            let em_full = (-ae).exp();
+            sqrt_w[i] = em_half / (1.0 + em_full);
+        }
+
+        let mut score_inf = 0.0_f64;
+        for j in 0..p {
+            let mut acc = NeumaierSum::new();
+            for i in 0..m {
+                acc.add(x_eq[(i, j)] * raw_resid[i]);
+            }
+            let sj = acc.sum();
+            if !sj.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "LogitModel::fit_stage: non-finite score component at column {j}, iter {it}"
+                )));
+            }
+            score_eq[j] = sj;
+            score_inf = score_inf.max(sj.abs());
+        }
+        let grad_inf_rms = score_inf / sqrt_m;
+
+        for j in 0..p {
+            for i in 0..m {
+                wx_eq[(i, j)] = sqrt_w[i] * x_eq[(i, j)];
+            }
+        }
+
+        let qr_wx = ColPivQrSolver::factor(wx_eq.as_ref(), None)?;
+        let beta_inf = beta_eq.iter().fold(0.0_f64, |acc, &b| acc.max(b.abs()));
+        let sigma_w = if qr_wx.rank() == p {
+            sigma_min_from_full_rank_qr(&qr_wx, m)?
+        } else {
+            sigma_min_fallback_svd(wx_eq.as_ref())
+        };
+
+        if !sigma_w.is_finite() || sigma_w <= SEP_RATIO_TOL * sigma_0 || beta_inf > MAX_BETA_EQ {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: complete or quasi-complete separation detected at iter {it} (Fisher sigma_W/sigma_0 = {:.3e}, ||beta_eq||_inf = {beta_inf:.2})",
+                sigma_w / sigma_0
+            )));
+        }
+        if qr_wx.rank() < p {
+            return Err(SoError::SingularMatrix(format!(
+                "LogitModel::fit_stage: weighted design matrix dropped rank ({} < {p}) at iter {it}",
+                qr_wx.rank()
+            )));
+        }
+
+        // Exact Newton step via QR triangular solves without forming X^T W X or squaring kappa:
+        //   q_vec = W^{1/2} X_eq (X_eq^T W X_eq)^{-1} score_eq = Q (R^{-T} P^T score_eq),
+        //   delta_eq = argmin ||W^{1/2} X_eq delta - q_vec||_2 = P R^{-1} (R^{-T} P^T score_eq),
+        //   slope = score_eq^T delta_eq = ||q_vec||_2^2 >= 0.
+        let (delta_eq, slope) = if score_inf == 0.0 {
+            (vec![0.0_f64; p], 0.0_f64)
+        } else {
+            let q_vec = qr_wx.solve_x_xtx_inv_contrast(&score_eq)?;
+            let q_norm = l2_norm(&q_vec);
+            let slope_val = q_norm * q_norm;
+            let delta_col = qr_wx.solve_ls(col_ref_from_slice(&q_vec))?;
+            (col_to_vec(delta_col.as_ref()), slope_val)
+        };
+        let step_inf = delta_eq.iter().fold(0.0_f64, |acc, &d| acc.max(d.abs()));
+        if !step_inf.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: non-finite Newton step at iter {it}"
+            )));
+        }
+
+        if grad_inf_rms <= GRAD_TOL && step_inf <= STEP_TOL {
+            converged_qr = Some(qr_wx);
+            break;
+        }
+
+        if it == max_iter {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "LogitModel::fit_stage QR-Newton".to_owned(),
+                iterations: max_iter,
+                detail: format!(
+                    "failed to satisfy dual score ({grad_inf_rms:.2e} <= {GRAD_TOL:.0e}) and step ({step_inf:.2e} <= {STEP_TOL:.0e}) tolerances"
+                ),
+            });
+        }
+
+        if !slope.is_finite() || slope <= 0.0 {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: non-positive Newton ascent slope ({slope:.3e}) at iter {it}"
+            )));
+        }
+
+        #[cfg(test)]
+        bump_logit_solver_count(|c| c.newton_iters += 1);
+
+        let mut step = 1.0_f64;
+        let mut accepted = false;
+        for _ in 0..ARMIJO_MAX_HALVINGS {
+            for j in 0..p {
+                beta_try[j] = beta_eq[j] + step * delta_eq[j];
+            }
+            let mut nll_acc = NeumaierSum::new();
+            let mut all_finite = true;
+            for i in 0..m {
+                let mut e_i = 0.0_f64;
+                for j in 0..p {
+                    e_i += x_eq[(i, j)] * beta_try[j];
+                }
+                if !e_i.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                eta_try[i] = e_i;
+                nll_acc.add(softplus(-sgn[i] * e_i));
+            }
+            let nll_try = nll_acc.sum();
+            if all_finite
+                && nll_try.is_finite()
+                && nll_try <= nll - ARMIJO_C1 * step * slope + 1e-14 * nll.max(1.0)
+            {
+                beta_eq.copy_from_slice(&beta_try);
+                eta.copy_from_slice(&eta_try);
+                nll = nll_try;
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+        }
+
+        if !accepted {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "LogitModel::fit_stage QR-Newton".to_owned(),
+                iterations: it + 1,
+                detail: format!(
+                    "Armijo backtracking line search stalled (grad={grad_inf_rms:.2e}, step={step_inf:.2e})"
+                ),
+            });
+        }
+    }
+
+    let Some(qr_wx) = converged_qr else {
+        return Err(SoError::ConvergenceFailure {
+            algorithm: "LogitModel::fit_stage QR-Newton".to_owned(),
+            iterations: max_iter,
+            detail: "solver terminated without a converged factorization".to_owned(),
+        });
+    };
+
+    // Unscale coefficients back to raw covariate units and guard representability.
+    let mut coefficients = Vec::with_capacity(p);
+    for j in 0..p {
+        let cj = beta_eq[j] / col_rms[j];
+        if !cj.is_finite() || (beta_eq[j] != 0.0 && cj == 0.0) {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: unscaled coefficient not representable in f64 at column {j}"
+            )));
+        }
+        coefficients.push(cj);
+    }
+
+    // Cancellation-free exponential Pearson residuals for binary y in {0, 1}:
+    // r_k^Pearson = (y_k - mu_k) / sqrt(w_k) = sgn_k * exp(-0.5 * sgn_k * eta_k).
+    let mut pearson_resid = Vec::with_capacity(m);
+    for i in 0..m {
+        let rp = sgn[i] * (-0.5 * sgn[i] * eta[i]).exp();
+        if !rp.is_finite() || (raw_resid[i] != 0.0 && rp == 0.0) {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: Pearson residual not representable at local index {i}"
+            )));
+        }
+        pearson_resid.push(rp);
+    }
+
+    // Direction-wise Fisher-linearized leave-one-cluster-out CR0 pre-screen on W_F^{1/2} X_eq
+    // using the certified dynamic QR leverage margin (`used_qr_fallback = true`).
+    let cr0_state = match (rows.root_n_clusters(), rows.cluster_codes()) {
+        (Some(root_g), Some(codes)) => {
+            let hat_diag = qr_wx.hat_diag();
+            StageCr0State::build("LogitStage", wx_eq.as_ref(), &hat_diag, root_g, codes, true)?
+        }
+        _ => None,
+    };
+
+    Ok(LogitStage {
+        inner: Arc::new(LogitStageInner {
+            stage_id: StageIdentity::new(),
+            fit_rows: rows.clone(),
+            label,
+            n_features: p,
+            coefficients: coefficients.into_boxed_slice(),
+            col_rms: col_rms.into_boxed_slice(),
+            beta_eq: beta_eq.into_boxed_slice(),
+            qr_wx,
+            pearson_resid: pearson_resid.into_boxed_slice(),
+            cr0_state,
+            formula_spec,
+        }),
+    })
+}
+
+impl LogitModel {
+    /// Fit a reusable full-column-rank unpenalized canonical Bernoulli logistic regression
+    /// first-stage model on `(rows, x, y)` retaining its equilibrated weighted QR factorization
+    /// for multi-stage probability predictions and first-order uncertainty pullbacks.
+    ///
+    /// Uses unclamped column-equilibrated damped QR-Newton enforcing both scale-free score
+    /// ($\le 10^{-11}$) and Newton-step ($\le 10^{-9}$) convergence alongside Fisher
+    /// singular-value separation detection ($\sigma_W \le 10^{-6}\sigma_0$ or
+    /// $\|\check{\beta}\|_\infty > 50$).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] on non-binary or constant `y` or empty design,
+    /// [`SoError::DimensionMismatch`] on mismatched dimensions, [`SoError::NonFiniteInput`]
+    /// on non-finite entries, [`SoError::InsufficientObservations`] if `rows.len() <= x.ncols()`,
+    /// [`SoError::SingularMatrix`] on rank-deficient design, [`SoError::NumericalInstability`]
+    /// on complete/quasi-complete separation or numerical overflow/underflow, or
+    /// [`SoError::ConvergenceFailure`] if damped QR-Newton does not converge within 100 steps.
+    pub fn fit_stage(
+        rows: &Rows,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        label: impl Into<String>,
+    ) -> SoResult<LogitStage> {
+        fit_logit_stage_core(rows, x, y, label.into(), None, 100)
+    }
+
+    /// Fit a reusable full-column-rank canonical Bernoulli logistic regression first-stage model
+    /// from a raw-numeric two-sided Wilkinson–Rogers `formula` against `table` under
+    /// [`MissingPolicy::Raise`].
+    ///
+    /// Retains the predictor column specification so [`LogitStage::predict_table`] evaluates
+    /// observed or deterministic counterfactual tables without requiring the response column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::FormulaError`],
+    /// [`SoError::UnsupportedOperation`], or propagates fitting errors from
+    /// [`LogitModel::fit_stage`].
+    pub fn fit_stage_formula(
+        rows: &Rows,
+        table: &TableView<'_>,
+        formula: &str,
+    ) -> SoResult<LogitStage> {
+        let mat = materialize_stage_formula("LogitModel::fit_stage_formula", rows, table, formula)?;
+        let label = format!("logit_stage({formula})");
+        fit_logit_stage_core(
+            &mat.kept_rows,
+            mat.x.as_ref(),
+            &mat.y,
+            label,
+            Some(mat.specs),
+            100,
+        )
     }
 }

@@ -2836,3 +2836,400 @@ fn fit_stage_formula_error_reports_correct_caller_name() {
         "unexpected estimate_formula caller in error: {msg}"
     );
 }
+
+#[test]
+fn phase2c_logit_stage_solver_counts_separation_outlier_convergence_and_cr0() {
+    use crate::stage::{
+        LogitSolverCounts, fit_logit_stage_with_max_iter, logit_solver_counts,
+        reset_logit_solver_counts,
+    };
+    use so_infer::{Estimate, InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+    use so_linalg::mean_estimate_parts;
+
+    // Helper using only `GeneratedColumn::pullback` (keeps `so-reg` independent of `so-stats`).
+    fn eval_mean_generated(pred: &so_infer::GeneratedColumn) -> so_core::SoResult<Estimate> {
+        let m = pred.len();
+        let parts = mean_estimate_parts(pred.values())?;
+        let local = Estimate::from_contributions_two_part(
+            pred.rows(),
+            parts.mean,
+            parts.mean_lo,
+            parts.err_bound,
+            &parts.contributions,
+            format!("mean:{}", pred.label()),
+        )?;
+        let adjoint = vec![1.0 / (m as f64); m];
+        let upstream = pred.pullback(&adjoint)?;
+        local.try_add_upstream(&upstream)
+    }
+
+    // 1. Exact-dyadic 48-unit / 8-cluster fixture: verify 1 Stage-1 fit + zero refits across
+    //    predictions, counterfactuals, Stage-2 OLS, infer, explain, and recomposition.
+    let n = 48usize;
+    let ids: Vec<i64> = (0..n).map(|i| 100 + 7 * (i as i64)).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i / 6) as i64).collect();
+    let t: Vec<f64> = (0..n).map(|i| ((i * 5 + (i / 6)) % 2) as f64).collect();
+    let x1: Vec<f64> = (0..n)
+        .map(|i| (((i * 7 + 3) % 11) as f64 - 5.0) / 4.0)
+        .collect();
+    let z: Vec<f64> = (0..n)
+        .map(|i| (((i * 13 + 1) % 9) as f64 - 4.0) / 4.0)
+        .collect();
+    let y_bin: Vec<f64> = (0..n)
+        .map(|i| {
+            let latent = -0.35 + 1.10 * t[i] + 0.85 * x1[i] - 0.55 * z[i];
+            let innov = (((i * 19 + 7) % 13) as f64 - 6.0) / 4.0;
+            if latent + innov > 0.0 { 1.0 } else { 0.0 }
+        })
+        .collect();
+    let y2: Vec<f64> = (0..n)
+        .map(|i| {
+            let noise2 = (((i * 11 + 2) % 7) as f64 - 3.0) / 8.0;
+            1.25 + 1.75 * y_bin[i] - 0.50 * z[i] + 0.25 * x1[i] + noise2
+        })
+        .collect();
+
+    let fit_idx: Vec<usize> = (0..n).filter(|&i| i % 7 != 2).collect();
+    let ols_idx: Vec<usize> = (0..n).filter(|&i| i % 5 != 0).rev().collect();
+    let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+    let sel = |idx: &[usize]| {
+        let u: Vec<i64> = idx.iter().map(|&i| ids[i]).collect();
+        sample.select(&u).unwrap()
+    };
+    let build_x = |idx: &[usize], t_override: Option<f64>| {
+        Mat::from_fn(idx.len(), 4, |r, c| match c {
+            0 => 1.0,
+            1 => t_override.unwrap_or(t[idx[r]]),
+            2 => x1[idx[r]],
+            _ => z[idx[r]],
+        })
+    };
+
+    let fit_rows = sel(&fit_idx);
+    let ols_rows = sel(&ols_idx);
+    let x_fit = build_x(&fit_idx, None);
+    let y_fit: Vec<f64> = fit_idx.iter().map(|&i| y_bin[i]).collect();
+
+    reset_logit_solver_counts();
+    let stage = LogitModel::fit_stage(&fit_rows, x_fit.as_ref(), &y_fit, "logit_s1").unwrap();
+    let after_fit = logit_solver_counts();
+    assert_eq!(after_fit.stage_fits, 1);
+    assert!(
+        (4..=12).contains(&after_fit.newton_iters),
+        "expected quadratic convergence in 4..=12 steps, got {}",
+        after_fit.newton_iters
+    );
+    assert_eq!(after_fit.pullbacks, 0);
+
+    let p1 = stage
+        .predict(&fit_rows, build_x(&fit_idx, Some(1.0)).as_ref())
+        .unwrap();
+    let p0 = stage
+        .predict(&fit_rows, build_x(&fit_idx, Some(0.0)).as_ref())
+        .unwrap();
+    let p_ols = stage
+        .predict(&ols_rows, build_x(&ols_idx, None).as_ref())
+        .unwrap();
+    let mu1 = eval_mean_generated(&p1).unwrap();
+    let mu0 = eval_mean_generated(&p0).unwrap();
+    let ate = mu1.try_sub(&mu0).unwrap();
+    let rr = mu1.try_div(&mu0).unwrap();
+    let ones_ols = vec![1.0; ols_idx.len()];
+    let z_ols: Vec<f64> = ols_idx.iter().map(|&i| z[i]).collect();
+    let y2_ols: Vec<f64> = ols_idx.iter().map(|&i| y2[i]).collect();
+    let gp = OlsModel::estimate_columns(
+        &ols_rows,
+        &[
+            DesignColumn::Fixed(&ones_ols),
+            DesignColumn::Generated(&p_ols),
+            DesignColumn::Fixed(&z_ols),
+        ],
+        &y2_ols,
+        1,
+        "gp",
+    )
+    .unwrap();
+
+    let hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+    for est in [&ate, &rr, &gp] {
+        assert_eq!(est.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+        assert_eq!(est.infer(&cr0).unwrap().status, InferenceStatus::Ok);
+        let _exp = est.explain(&cr0).unwrap();
+    }
+    let _recomp = mu1.try_sub(&mu0).unwrap().try_div(&mu0).unwrap();
+
+    // Still 1 Stage-1 fit and 3 pullbacks (p1, p0, p_ols); ZERO refits on infer/explain/recompose!
+    assert_eq!(
+        logit_solver_counts(),
+        LogitSolverCounts {
+            stage_fits: 1,
+            newton_iters: after_fit.newton_iters,
+            pullbacks: 3,
+        }
+    );
+
+    // Positive control: a second fit increments `stage_fits`.
+    let _refit = LogitModel::fit_stage(&fit_rows, x_fit.as_ref(), &y_fit, "refit").unwrap();
+    assert_eq!(logit_solver_counts().stage_fits, 2);
+
+    // 2. Deterministic ConvergenceFailure at max_iter = 2 on interior problem.
+    assert!(matches!(
+        fit_logit_stage_with_max_iter(
+            &fit_rows,
+            x_fit.as_ref(),
+            &y_fit,
+            "short_budget".to_owned(),
+            2,
+        ),
+        Err(SoError::ConvergenceFailure { iterations: 2, .. })
+    ));
+
+    // 3. Complete, quasi-complete, and rare-exposure separation -> NumericalInstability.
+    let s6 = Sample::new(&[1, 2, 3, 4, 5, 6], None).unwrap();
+    let x_csep = Mat::from_fn(6, 2, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            [-3.0, -2.0, -1.0, 1.0, 2.0, 3.0][i]
+        }
+    });
+    let err_csep = LogitModel::fit_stage(
+        &s6.rows(),
+        x_csep.as_ref(),
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        "csep",
+    )
+    .expect_err("complete separation must fail");
+    assert!(matches!(err_csep, SoError::NumericalInstability(_)));
+    assert!(err_csep.to_string().contains("separation"));
+
+    let s8 = Sample::new(&[1, 2, 3, 4, 5, 6, 7, 8], None).unwrap();
+    let x_qsep = Mat::from_fn(8, 2, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            [-2.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0][i]
+        }
+    });
+    assert!(matches!(
+        LogitModel::fit_stage(
+            &s8.rows(),
+            x_qsep.as_ref(),
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+            "qsep",
+        ),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    let s10 = Sample::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], None).unwrap();
+    let x_rare = Mat::from_fn(10, 2, |i, j| if j == 0 || i >= 8 { 1.0 } else { 0.0 });
+    assert!(matches!(
+        LogitModel::fit_stage(
+            &s10.rows(),
+            x_rare.as_ref(),
+            &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+            "rare_sep",
+        ),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    // 4. Valid interior MLE with single extreme covariate outlier (max |eta| > 25) MUST succeed!
+    let mut ids_ext: Vec<i64> = fit_idx.iter().map(|&i| ids[i]).collect();
+    ids_ext.push(9999);
+    let s_ext = Sample::new(&ids_ext, None).unwrap();
+    let m_ext = ids_ext.len();
+    let x_ext = Mat::from_fn(m_ext, 4, |r, c| {
+        if r + 1 == m_ext {
+            [1.0, 1.0, 32.0, -10.0][c]
+        } else {
+            x_fit[(r, c)]
+        }
+    });
+    let mut y_ext = y_fit.clone();
+    y_ext.push(1.0);
+    let st_ext = LogitModel::fit_stage(&s_ext.rows(), x_ext.as_ref(), &y_ext, "outlier").unwrap();
+    let max_eta: f64 = (0..m_ext)
+        .map(|i| {
+            (0..4)
+                .map(|j| x_ext[(i, j)] * st_ext.coefficients()[j])
+                .sum::<f64>()
+                .abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(max_eta > 25.0, "expected max |eta| > 25, got {max_eta}");
+
+    // 5. Collinear design / zero column -> SingularMatrix; non-binary / constant y -> InvalidInput.
+    let x_sing = Mat::from_fn(8, 3, |i, j| match j {
+        0 => 1.0,
+        1 => i as f64,
+        _ => 2.0 * (i as f64),
+    });
+    assert!(matches!(
+        LogitModel::fit_stage(
+            &s8.rows(),
+            x_sing.as_ref(),
+            &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            "collinear",
+        ),
+        Err(SoError::SingularMatrix(_))
+    ));
+    for bad_y in [
+        [0.0, 0.5, 1.0, 0.0, 1.0, 0.0],
+        [0.0, -1.0, 1.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    ] {
+        assert!(matches!(
+            LogitModel::fit_stage(&s6.rows(), x_csep.as_ref(), &bad_y, "bad_y"),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    // 6. Formula caller diagnostic check for LogitModel::fit_stage_formula.
+    let tbl_bad = Table::from_columns(vec![
+        (
+            "y".to_owned(),
+            OwnedColumn::F64(vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+        ),
+        (
+            "x1".to_owned(),
+            OwnedColumn::F64(vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+        ),
+        (
+            "x2".to_owned(),
+            OwnedColumn::F64(vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]),
+        ),
+    ])
+    .unwrap();
+    let form_err = LogitModel::fit_stage_formula(&s6.rows(), &tbl_bad.as_view(), "y ~ x1:x2")
+        .expect_err("interaction term must fail");
+    assert!(
+        form_err
+            .to_string()
+            .contains("LogitModel::fit_stage_formula")
+    );
+
+    // 7. Direction-wise Fisher CR0 on LogitStage (reparameterization invariance `d0` vs `1 - d0`):
+    //    cluster 0 has mixed y = [0, 1] so full-sample Logit converges cleanly while `d0`
+    //    depends structurally on cluster 0 under CR0.
+    let cl_ids: [i64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let cl_grp: [i64; 10] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+    let s_cl = Sample::new(&cl_ids, Some(&cl_grp)).unwrap();
+    let t_cl = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let d0_cl = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let y_cl = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    let x_d0 = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t_cl[i],
+        _ => d0_cl[i],
+    });
+    let x_not_d0 = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => t_cl[i],
+        _ => 1.0 - d0_cl[i],
+    });
+    let st_d0 = LogitModel::fit_stage(&s_cl.rows(), x_d0.as_ref(), &y_cl, "logit_d0").unwrap();
+    let st_not_d0 =
+        LogitModel::fit_stage(&s_cl.rows(), x_not_d0.as_ref(), &y_cl, "logit_not_d0").unwrap();
+
+    // Outside cluster 0 (`rows 2..10`): both parameterizations are CR0-estimable with identical SE!
+    let eval_out = s_cl.select(&cl_ids[2..]).unwrap();
+    let m_d0_out = eval_mean_generated(
+        &st_d0
+            .predict(
+                &eval_out,
+                Mat::from_fn(8, 3, |r, c| x_d0[(r + 2, c)]).as_ref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let m_not_d0_out = eval_mean_generated(
+        &st_not_d0
+            .predict(
+                &eval_out,
+                Mat::from_fn(8, 3, |r, c| x_not_d0[(r + 2, c)]).as_ref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let cr_d0 = m_d0_out.infer(&cr0).unwrap();
+    let cr_not_d0 = m_not_d0_out.infer(&cr0).unwrap();
+    assert_eq!(cr_d0.status, InferenceStatus::Ok);
+    assert_eq!(cr_not_d0.status, InferenceStatus::Ok);
+    assert!((cr_d0.std_error.unwrap() - cr_not_d0.std_error.unwrap()).abs() <= 1e-12);
+
+    // Inside cluster 0 (`rows 0..2`): touches single-cluster direction -> HC0 Ok, CR0 rejected!
+    // Check both `d0` (exact-zero column short-circuit) and `1 - d0` (SVD structural dependence)
+    // and confirm LogitStage CR0 diagnostics name `LogitStage`, never `OlsStage`.
+    let eval_c0 = s_cl.select(&cl_ids[..2]).unwrap();
+    let p_c0 = st_d0
+        .predict(&eval_c0, Mat::from_fn(2, 3, |r, c| x_d0[(r, c)]).as_ref())
+        .unwrap();
+    let up_c0 = p_c0.pullback(&[0.5, 0.5]).unwrap();
+    assert_eq!(up_c0.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+    let err_d0 = up_c0
+        .infer(&cr0)
+        .expect_err("single-cluster d0 direction must fail CR0");
+    assert!(matches!(
+        err_d0,
+        SoError::InsufficientObservations {
+            required: 2,
+            actual: 1,
+            ..
+        }
+    ));
+    let err_d0_msg = err_d0.to_string();
+    assert!(err_d0_msg.contains("LogitStage") && !err_d0_msg.contains("OlsStage"));
+
+    let p_c0_not = st_not_d0
+        .predict(
+            &eval_c0,
+            Mat::from_fn(2, 3, |r, c| x_not_d0[(r, c)]).as_ref(),
+        )
+        .unwrap();
+    let err_not_d0 = p_c0_not
+        .pullback(&[0.5, 0.5])
+        .unwrap()
+        .infer(&cr0)
+        .expect_err("single-cluster 1-d0 direction must fail CR0");
+    assert!(matches!(
+        err_not_d0,
+        SoError::InsufficientObservations {
+            required: 2,
+            actual: 1,
+            ..
+        }
+    ));
+    let err_not_d0_msg = err_not_d0.to_string();
+    assert!(err_not_d0_msg.contains("LogitStage") && !err_not_d0_msg.contains("OlsStage"));
+
+    // 8. Documented two-layer CR0 scope boundary (12-unit / 6-cluster nonlinear separation):
+    //    full-sample Logit has full Fisher rank and moderate weighted leverages (< 0.4), so
+    //    first-order CR0 succeeds, whereas explicitly refitting without cluster 5 separates.
+    let ids12: Vec<i64> = (0..12).collect();
+    let cl12: Vec<i64> = (0..12).map(|i| i / 2).collect();
+    let s12 = Sample::new(&ids12, Some(&cl12)).unwrap();
+    let x12_vals = [
+        -2.0, 2.0, -1.0, 1.0, -2.0, 2.0, -1.0, 1.0, -1.5, 1.5, 1.0, -1.0,
+    ];
+    let y12 = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let x12 = Mat::from_fn(12, 2, |i, j| if j == 0 { 1.0 } else { x12_vals[i] });
+    let st12 = LogitModel::fit_stage(&s12.rows(), x12.as_ref(), &y12, "nl_boundary").unwrap();
+    let p12 = st12.predict(&s12.rows(), x12.as_ref()).unwrap();
+    assert_eq!(
+        eval_mean_generated(&p12)
+            .unwrap()
+            .infer(&cr0)
+            .unwrap()
+            .status,
+        InferenceStatus::Ok
+    );
+    // Refit excluding cluster 5 (rows 0..10) triggers complete separation loudly.
+    let drop5_rows = s12.select(&ids12[..10]).unwrap();
+    let x10 = Mat::from_fn(10, 2, |i, j| x12[(i, j)]);
+    assert!(matches!(
+        LogitModel::fit_stage(&drop5_rows, x10.as_ref(), &y12[..10], "drop_c5"),
+        Err(SoError::NumericalInstability(_))
+    ));
+}

@@ -74,7 +74,7 @@ pub use robust::{
     MmEstimator, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, ScaleEstimator,
     TheilSenResult, theil_sen_1d,
 };
-pub use stage::{DesignColumn, OlsStage};
+pub use stage::{DesignColumn, LogitStage, OlsStage};
 pub use vcov::{
     ClusterSpec, Cr2Result, VcovRequest, WildBootstrapConfig, WildBootstrapResult,
     WildBootstrapWeight, compute_cr2_vcov, compute_sandwich_vcov, wild_cluster_bootstrap,

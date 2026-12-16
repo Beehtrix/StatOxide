@@ -219,4 +219,57 @@ When multiple downstream branches ($a$, $b$, $m$) share one Stage-1 fit and comb
 | Fit reuse (`#[cfg(test)]` counters only, excluded from public ABI) | 2A: 1 Stage-1 fit; 2B: 3 fits total (1 Stage-1 + 2 Stage-2 OLS); 0 new fits on infer, recompose, or explain |
 | Failure cases | Cross-root or misaligned `Rows` → `InvalidInput`; rank-deficient Stage 1 or Stage 2 → `SingularMatrix`; non-representable nonzero bilinear/adjoint product underflow or large-offset Stage-2 predictor quantization ($\sum_k \eta_k > 10^{-3}$) → `NumericalInstability`; missing predictor or response columns checked at their respective use sites (`InvalidInput`/`UnsupportedOperation`/`NonFiniteInput`); single active cluster in any leaf restricts CR0 only (`InsufficientObservations`), leaving HC0 valid; `r = delta / (m - 3)` makes `r - r` report `UnstableDenominator` first under both HC0 and CR0 at 95% while preserving denominator identity and upstream provenance |
 
-**Unsupported designs (explicitly out of scope for Phase 2 first slice):** random/data-dependent sample selection, post-selection inference, weak instruments, causal or IV identification claims on generated-regressor pipelines, differing time axes, repeated cross-fitting, and independent training samples. Direction-wise leave-one-cluster-out CR0 checks verify each queried contrast $g \in \operatorname{row}(X_{-c})$ against candidate high-leverage clusters using the certified threshold $\ell_c \ge 1 - 10^{-6}$ on well-conditioned branches and a condition-adjusted dynamic margin $\tau(\tilde{X}) = \max(0, 1 - \max(10^{-6}, 4 m p (\mathrm{tol}_{\mathrm{hi}}/\sigma_{\min}(\tilde{X}))^2))$ on `ColPivQrSolver` fallbacks, while general finite-sample CR0 coverage for arbitrary multi-stage contrasts remains a separate statistical validation gate.
+**Unsupported designs (explicitly out of scope for Phase 2 first slice):** random/data-dependent sample selection, post-selection inference, weak instruments, causal or IV identification claims on generated-regressor pipelines, differing time axes, repeated cross-fitting, and independent training samples. Direction-wise leave-one-cluster-out CR0 checks verify each queried contrast $g \in \operatorname{row}(X_{-c})$ against candidate high-leverage clusters using the certified threshold $\ell_c \ge 1 - 10^{-6}$ on well-conditioned branches and a condition-adjusted dynamic margin $\tau(\tilde{X}) = \max(0, 1 - \max(10^{-6}, 4 m p (\mathrm{tol}_{\mathrm{hi}}/\sigma_{\min}(\tilde{X}))^2))$ on `ColPivQrSolver` fallbacks.
+
+### 6.5 Phase 2C — Canonical Bernoulli Logit `UpstreamPullback` & Monte Carlo CR0 Coverage
+
+#### Model, canonical score & weighted QR pullback
+
+For binary responses $y_i \in \{0, 1\}$ and covariates $x_i \in \mathbb{R}^{p_1}$ on fitting selection $F$ ($m_F > p_1$), unpenalized canonical Bernoulli logistic regression maximizes $\ell_F(\beta) = -\sum_{i \in F} \operatorname{softplus}(-(2y_i - 1) x_i^\top \beta)$ by solving $\sum_{i \in F} x_i (y_i - \sigma(x_i^\top \hat\beta)) = \mathbf{0}$, where $\sigma(\eta) = (1 + e^{-\eta})^{-1}$. Because the logit link is canonical, the observed negative Hessian $A_F(\beta) = X_F^\top W_F(\beta) X_F$ ($W_F(\beta) = \operatorname{diag}(\mu_i(1-\mu_i))$) does not depend on $y_i$ and equals the expected Fisher information identically; hence the case-weight derivative
+
+$$
+u_i = \frac{\partial \hat\beta}{\partial w_i}\Big|_{w = \mathbf{1}} = \mathbf{1}\{i \in F\}\,(X_F^\top W_F X_F)^{-1} x_i (y_i - \hat\mu_i)
+$$
+
+remains first-order exact for the quasi-MLE target $\beta^*$ under conditional mean misspecification and within-cluster dependence.
+
+On any same-root evaluation selection $E$ and fixed (observed or counterfactual) design $X_E^* \in \mathbb{R}^{m_E \times p_1}$, predictions are $p_j(\hat\beta) = \sigma(\eta_{E,j}^*)$ ($\eta_{E,j}^* = (x_{E,j}^*)^\top \hat\beta$) with row Jacobian $G_{j,:} = v_j (x_{E,j}^*)^\top$, $v_j = e^{-|\eta_{E,j}^*|} / (1 + e^{-|\eta_{E,j}^*|})^2$. For any downstream row adjoint $\alpha \in \mathbb{R}^{m_E}$:
+
+$$
+g = G^\top \alpha = \sum_{j \in E} (\alpha_j v_j)\, x_{E,j}^*, \qquad c_i^{\text{upstream}} = \mathbf{1}\{i \in F\}\,\bigl(X_F (X_F^\top W_F X_F)^{-1} g\bigr)_i (y_i - \hat\mu_i).
+$$
+
+To guarantee covariate-scale invariance and eliminate cancellation in the logistic tails ($|\eta| \gg 1$), let $D = \operatorname{diag}(d_0, \dots, d_{p_1-1})$ with overflow-safe column RMS scales $d_l = \|X_{F,\cdot l}\|_2 / \sqrt{m_F} > 0$, equilibrated design $\check{X}_F = X_F D^{-1}$, and cancellation-free binary factors ($s_i = 2 y_i - 1 \in \{-1, +1\}$):
+
+$$
+y_i - \hat\mu_i = s_i\,\sigma(-s_i \hat\eta_i), \qquad \sqrt{w_i} = \frac{e^{-|\hat\eta_i|/2}}{1 + e^{-|\hat\eta_i|}}, \qquad r_i^{\text{Pearson}} = \frac{y_i - \hat\mu_i}{\sqrt{w_i}} = s_i \exp\!\left(-\tfrac{1}{2} s_i \hat\eta_i\right).
+$$
+
+Factoring $\widetilde{X}_{\text{eq}} = W_F^{1/2}\check{X}_F$ once via `ColPivQrSolver` and storing $X_{E,\text{eq}}^* = X_E^* D^{-1}$ yields $g_{\text{scaled}} = D^{-1} g = (X_{E,\text{eq}}^*)^\top (V_E^* \alpha)$, $\widetilde{q} = \text{qr\_wx.solve\_x\_xtx\_inv\_contrast}(\&g_{\text{scaled}})$, and $c_k^{\text{upstream}} = \widetilde{q}_k r_k^{\text{Pearson}}$ without forming normal equations or squaring $\kappa_2$. Every nonzero product/scaling factor (including $v_j$ underflow to `0.0` when $\alpha_j \ne 0$, $\alpha_j v_j$, $(\alpha_j v_j) x_{E,\text{eq},jl}^*$, and $\widetilde{q}_k r_k^{\text{Pearson}}$) rejects overflow or silent underflow with `SoError::NumericalInstability`.
+
+#### Equilibrated damped QR-Newton, dual convergence & separation guard
+
+`LogitModel::fit_stage` solves in equilibrated coordinates $\check\beta = D \beta$ ($\check\beta^{(0)} = \mathbf{0}$, `max_iter = 100`) without clamping $\mu_i$ or $w_i$:
+
+1. **Unweighted baseline:** Compute $\sigma_0 = \sigma_{\min}(\check{X}_F / \sqrt{m_F})$; reject zero columns or $\operatorname{rank}(\check{X}_F) < p_1$ with `SoError::SingularMatrix`.
+2. **Per-step separation guard:** Compute $\sigma_W = \sigma_{\min}(W_F^{1/2}\check{X}_F / \sqrt{m_F})$ from the weighted QR factor; reject $\sigma_W \le 10^{-6}\sigma_0$ or $\|\check\beta\|_\infty > 50.0$ with `SoError::NumericalInstability` (naming complete or quasi-complete separation). If $\sigma_W > 10^{-6}\sigma_0$ yet weighted QR drops rank, return `SoError::SingularMatrix`.
+3. **Dual convergence criterion:** Compute the Newton direction $\Delta\check\beta = (\check{X}_F^\top W_F \check{X}_F)^{-1}\check{X}_F^\top(y_F - \mu_F)$ via QR triangular solves (avoiding normal-equation squaring and Pearson-residual explosion on misclassified points). Converge iff **both** $\|\check{X}_F^\top(y_F - \mu_F)\|_\infty / \sqrt{m_F} \le 10^{-11}$ **and** $\|\Delta\check\beta\|_\infty \le 10^{-9}$ (preventing false convergence along separating rays where score and weight decay at the same exponential rate while $\Delta\check\beta = O(1)$, while accepting well-identified interior MLEs with single extreme covariate outliers).
+4. **Damping & exhaustion:** Armijo backtracking (`1, 2^-1, ..., 2^-34`) on exact compensated softplus negative log-likelihood; exhaustion or Armijo stall returns `SoError::ConvergenceFailure`.
+
+#### Training-sample score identity & counterfactual standardization
+
+When $X_F$ contains an intercept ($X_F u_0 = \mathbf{1}_{m_F}$) and $E = F$ with $X_E^* = X_F$, the score equation gives $\bar p_F = \bar y_F$ and uniform adjoint $\alpha = m_F^{-1}\mathbf{1}_{m_F}$ yields $g = m_F^{-1} X_F^\top W_F X_F u_0$, so $c_i^{\text{upstream}} = (y_i - \hat\mu_i)/m_F$ and $c_i^{\text{local}} + c_i^{\text{upstream}} = (y_i - \bar y_F)/m_F$ identically (up to iterative solver tolerance $\le 10^{-12}$; general iterative Logit tests assert $\le 10^{-12}$ proximity rather than bit-exact `Degenerate`).
+
+Evaluating two counterfactual designs $X_E^{(1)}$ ($t \leftarrow 1$) and $X_E^{(0)}$ ($t \leftarrow 0$) from one `LogitStage` on the same `eval_rows` gives marginal counterfactual risks $\hat\mu_1 = \text{mean\_generated}(p^{(1)})$, $\hat\mu_0 = \text{mean\_generated}(p^{(0)})$, risk difference $\mathrm{ATE} = \hat\mu_1 - \hat\mu_0$, and risk ratio $\mathrm{RR} = \hat\mu_1 / \hat\mu_0$ (with automatic denominator stability checks and shared-stage provenance deduplication). Passing $p_A$ into `OlsModel::estimate_columns` propagates Stage-1 logistic uncertainty into both generated and non-generated Stage-2 coefficients unchanged.
+
+#### Two-layer CR0 contract, tolerances & Monte Carlo coverage gate
+
+`LogitStage` reuses `StageCr0State` on $\widetilde{X}_{\text{eq}} = W_F^{1/2}\check{X}_F$ with the dynamic QR leverage pre-screen (`used_qr_fallback = true`), checking direction-wise Fisher-linearized leave-one-cluster-out estimability $g_{\text{scaled}} \in \operatorname{row}(\widetilde{X}_{\text{eq},-c})$ with zero per-cluster refits. Nonlinear combinatorial cluster-drop outcome separation at moderate weighted leverage ($\ell_c^W \ll 1$) and small-$G$ normal-approximation corrections remain explicitly outside first-order CR0 scope.
+
+| Check | Tolerance / Expected Outcome |
+| :--- | :--- |
+| 2C training-sample identity (`mean_generated(p_F)` vs `mean_estimate(y_F)`) | Point, HC0 SE, CR0 SE, and per-unit contributions within $\le 10^{-12}$ abs; frozen Stage-1 negative control diverges (`> 1e-2`) |
+| 2C 48-unit / 8-cluster 8-target fixture vs 10×10 stacked LU & 96 weighted FD refits ($h=10^{-5}$) | Point/SE $\le 10^{-10}$ rel ($\le 10^{-12}$ abs near zero); 384 components $\le 10^{-10}$ vs LU and $\le 2 \times 10^{-9}$ vs FD |
+| 2C row-permutation & $\operatorname{diag}(1, 10^6, 10^{-6}, 2^{20})$ rescaling invariance | Point, HC0/CR0 SE, and root-ordered components within $\le 10^{-13}$ (perm) / $\le 10^{-12}$ (rescale) |
+| 2C fit reuse (`#[cfg(test)]` `LogitSolverCounts`) | `1` Logit Stage-1 fit across all 8 targets, `infer`, `explain`, and recomposition |
+| Two-tier Monte Carlo 95% raw-CR0 coverage across 5 targets (`2A_q`, `2B_lift`, `2C_ate`, `2C_rr`, `2C_gp`, clustered partial-overlap DGP) | Routine CI ($R=250$, $G\in\{12,60\}$): $G=12 \in [0.820, 0.945]$, $G=60 \in [0.900, 0.980]$, mean CR0($G=60$) $>$ mean CR0($G=12$), CR0 $-$ HC0 $\ge +0.05$ at $G=60$, frozen `2C_ate` $\le 0.20$; extended `#[ignore]` ($R=2000$, $G\in\{12,30,60\}$): $G=12 \in [0.840, 0.930]$, $G=30 \in [0.900, 0.955]$, $G=60 \in [0.925, 0.965]$ |
