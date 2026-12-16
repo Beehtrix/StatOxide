@@ -17,6 +17,7 @@ rayon.workspace = true
 serde.workspace = true
 so-core.workspace = true
 so-dist.workspace = true
+so-infer.workspace = true
 so-linalg.workspace = true
 so-optim.workspace = true
 so-reg.workspace = true

@@ -1,11 +1,13 @@
 //! Composable first-order joint statistical inference kernel for **StatOxide**.
 //!
-//! `so-infer` owns root sample identity ([`Sample`]), explicit row selections and
-//! permutations ([`Rows`]), composable scalar estimates carrying root-aligned signed
-//! unit contributions ([`Estimate`], [`LeafInfo`], [`Cr0Restriction`]), and pointwise
-//! first-order HC0 / one-way CR0 inference and explanations ([`InferenceRequest`],
+//! `so-infer` owns root sample identity ([`Sample`], optional [`Sample::with_time_axis`]),
+//! explicit row selections and permutations ([`Rows`]), composable scalar estimates carrying
+//! root-aligned signed unit contributions ([`Estimate`], [`LeafInfo`], [`Cr0Restriction`]),
+//! pointwise first-order HC0 / one-way CR0 inference and explanations ([`InferenceRequest`],
 //! [`InferenceVcov`], [`Inference`], [`InferenceStatus`], [`DenominatorCheck`],
-//! [`Explanation`]).
+//! [`Explanation`]), and cross-domain paired resampling ([`ResamplingPlan`],
+//! [`ResamplingScheme`], [`TimeBlockKind`], [`BootstrapEstimate`], [`BootstrapJointEstimate`],
+//! [`BootstrapCiMethod`], [`BootstrapStatus`]).
 //!
 //! # Contribution Convention
 //!
@@ -33,6 +35,7 @@
 mod estimate;
 mod infer;
 mod reduce;
+mod resample;
 mod sample;
 mod stage;
 mod support;
@@ -41,6 +44,11 @@ pub use estimate::{Cr0Restriction, Cr0RestrictionKind, Estimate, LeafInfo};
 pub use infer::{
     DenominatorCheck, Explanation, Inference, InferenceRequest, InferenceStatus, InferenceVcov,
     finish_inference_from_se,
+};
+pub use resample::{
+    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus, ResamplingPlan,
+    ResamplingScheme, TimeBlockKind, bca_ci_endpoints, collect_bootstrap_outcomes,
+    fill_time_block_indices,
 };
 pub use sample::{Rows, RowsClusterCodes, Sample};
 pub use stage::{GeneratedColumn, StageIdentity, UpstreamPullback};

@@ -84,7 +84,8 @@ pub use parametric::{
     z_test_1samp, z_test_2samp,
 };
 pub use resampling::{
-    BootstrapMethod, BootstrapResult, JackknifeResult, PermutationKind, bootstrap_ci, jackknife,
+    BootstrapMethod, BootstrapResult, JackknifeResult, PermutationKind, bootstrap_ci,
+    bootstrap_mean_with_plan, bootstrap_subgroup_with_plan, bootstrap_with_plan, jackknife,
     permutation_test,
 };
 pub use transform::{

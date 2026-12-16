@@ -7,16 +7,19 @@ use std::sync::Arc;
 use so_core::{SoError, SoResult, TableView};
 
 /// Dense zero-based one-way cluster index aligned to root unit order.
+#[derive(Clone)]
 pub(crate) struct ClusterIndex {
     pub(crate) codes: Box<[usize]>,
     pub(crate) n_clusters: usize,
 }
 
 /// Immutable root sample backing storage; allocation address defines private root identity.
+#[derive(Clone)]
 pub(crate) struct SampleInner {
     unit_ids: Box<[i64]>,
     id_to_root: HashMap<i64, usize>,
     clusters: Option<ClusterIndex>,
+    time_axis: Option<Box<[i64]>>,
 }
 
 impl SampleInner {
@@ -33,6 +36,11 @@ impl SampleInner {
     #[inline]
     pub(crate) fn n_clusters(&self) -> Option<usize> {
         self.clusters.as_ref().map(|c| c.n_clusters)
+    }
+
+    #[inline]
+    pub(crate) fn time_axis(&self) -> Option<&[i64]> {
+        self.time_axis.as_deref()
     }
 
     /// Count the number of distinct root clusters represented among `root_indices`.
@@ -84,6 +92,7 @@ impl fmt::Debug for Sample {
         f.debug_struct("Sample")
             .field("n_units", &self.n_units())
             .field("n_clusters", &self.n_clusters())
+            .field("has_time_axis", &self.time_axis().is_some())
             .finish()
     }
 }
@@ -148,8 +157,49 @@ impl Sample {
                 unit_ids: unit_ids.to_vec().into_boxed_slice(),
                 id_to_root,
                 clusters,
+                time_axis: None,
             }),
         })
+    }
+
+    /// Attach an explicit integer timestamp axis (e.g. epoch seconds/days or regular
+    /// period index) aligned 1-to-1 with root sample units `0..self.n_units()`.
+    ///
+    /// This is a **root-construction builder** that returns a fresh [`Sample`] root
+    /// identity (distinct from any previously cloned [`Sample`] or derived [`Rows`]
+    /// handles). Chain `Sample::new(...)?.with_time_axis(...)` before deriving [`Rows`]
+    /// or [`crate::Estimate`] handles so all downstream objects share the same nominal
+    /// root sample. Regularity and strict monotonicity are validated on the selected
+    /// [`Rows`] when constructing a time-block [`crate::ResamplingPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `timestamps.len() != self.n_units()`.
+    pub fn with_time_axis(self, timestamps: &[i64]) -> SoResult<Self> {
+        let expected = self.n_units();
+        if timestamps.len() != expected {
+            return Err(SoError::DimensionMismatch {
+                context: "Sample::with_time_axis".to_owned(),
+                expected,
+                actual: timestamps.len(),
+            });
+        }
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        };
+        inner.time_axis = Some(timestamps.to_vec().into_boxed_slice());
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Return the root-aligned integer timestamp axis if one was attached via
+    /// [`Sample::with_time_axis`].
+    #[inline]
+    #[must_use]
+    pub fn time_axis(&self) -> Option<&[i64]> {
+        self.inner.time_axis()
     }
 
     /// Return the total number of unique units $N$ in this root sample.
@@ -357,6 +407,74 @@ impl Rows {
             sample: Arc::clone(&self.sample),
             order: RowOrder::Mapped(Arc::from(kept)),
         })
+    }
+
+    /// Return the root sample's timestamps mapped into this selection's local row order,
+    /// or `None` if no [`Sample::with_time_axis`] was attached to the root sample.
+    pub(crate) fn time_axis_values(&self) -> Option<Vec<i64>> {
+        let root_ts = self.sample.time_axis()?;
+        Some(match &self.order {
+            RowOrder::Identity => root_ts.to_vec(),
+            RowOrder::Mapped(indices) => indices.iter().map(|&r| root_ts[r]).collect(),
+        })
+    }
+
+    /// Map every row of `subgroup` (in `subgroup`'s local order) to its local row index
+    /// within `self` (`0..self.len()`), rejecting cross-root selections or units absent
+    /// from `self`.
+    pub(crate) fn map_subgroup_to_local(&self, subgroup: &Self) -> SoResult<Vec<usize>> {
+        if !self.same_root(subgroup) {
+            return Err(SoError::InvalidInput(
+                "subgroup rows do not belong to the same root Sample as the frame Rows".to_owned(),
+            ));
+        }
+        let sub_len = subgroup.len();
+        if sub_len == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "subgroup rows".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        match &self.order {
+            RowOrder::Identity => {
+                let mapped = match &subgroup.order {
+                    RowOrder::Identity => (0..sub_len).collect(),
+                    RowOrder::Mapped(sub_roots) => sub_roots.to_vec(),
+                };
+                Ok(mapped)
+            }
+            RowOrder::Mapped(frame_roots) => {
+                let mut root_to_frame = HashMap::with_capacity(frame_roots.len());
+                for (frame_pos, &root_idx) in frame_roots.iter().enumerate() {
+                    root_to_frame.insert(root_idx, frame_pos);
+                }
+                let mut out = Vec::with_capacity(sub_len);
+                match &subgroup.order {
+                    RowOrder::Identity => {
+                        for root_idx in 0..sub_len {
+                            let Some(&frame_pos) = root_to_frame.get(&root_idx) else {
+                                return Err(SoError::InvalidInput(format!(
+                                    "subgroup rows are not a subset of ResamplingPlan frame rows (missing unit at subgroup position {root_idx})"
+                                )));
+                            };
+                            out.push(frame_pos);
+                        }
+                    }
+                    RowOrder::Mapped(sub_roots) => {
+                        for (sub_pos, &root_idx) in sub_roots.iter().enumerate() {
+                            let Some(&frame_pos) = root_to_frame.get(&root_idx) else {
+                                return Err(SoError::InvalidInput(format!(
+                                    "subgroup rows are not a subset of ResamplingPlan frame rows (missing unit at subgroup position {sub_pos})"
+                                )));
+                            };
+                            out.push(frame_pos);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Return the total number of distinct clusters $G_{\text{root}}$ in the root sample

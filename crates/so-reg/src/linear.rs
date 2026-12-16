@@ -8,6 +8,7 @@
 //! through a strictly condition-guarded, diagonally equilibrated Cholesky fast path with
 //! iterative refinement.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
     ColumnView, ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, SummaryTable, TableView,
@@ -15,13 +16,16 @@ use so_core::{
 };
 use so_dist::{ContinuousDist, FisherF, StudentT};
 use so_formula::{Factor, Formula, FormulaEncoding};
-use so_infer::{Estimate, Rows};
+use so_infer::{
+    BootstrapJointEstimate, Estimate, ResamplingPlan, ResamplingScheme, Rows,
+    collect_bootstrap_outcomes,
+};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, accurate_mean_and_residuals,
     col_ref_from_slice, col_to_vec, dd_add_with_err, gram_xtx, l2_norm, mean_estimate_parts,
     two_sum, validate_finite_mat,
 };
-use so_special::norm_isf;
+use so_special::{NeumaierSum, norm_isf};
 
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, has_constant_column, mat_mul, mat_mul_t,
@@ -1568,6 +1572,415 @@ impl OlsModel {
         let label = format!("ols[{term}]");
         solve_ols_estimate(&kept_rows, dm.x.as_ref(), &y, column_index, &label)
     }
+
+    /// Fit a Rayon-parallel paired pairs/cluster-pairs/block bootstrap over all $p$ OLS
+    /// coefficients bound to `plan`, returning a [`BootstrapJointEstimate`].
+    ///
+    /// - For [`ResamplingScheme::IidUnits`] and [`ResamplingScheme::OneWayCluster`], each
+    ///   replicate uses normalized frequency-multiplicity WLS
+    ///   ($\widetilde{X}_{k,j} = \sqrt{m_{i_k} / M^{*(b)}} X_{i_k,j}$,
+    ///   $\widetilde{y}_k = \sqrt{m_{i_k} / M^{*(b)}} y_{i_k}$) solved via exact power-of-two
+    ///   column-equilibrated [`ColPivQrSolver`] with extreme-response rescaling and exact
+    ///   response shifting when an all-ones intercept column is present, guaranteeing algebraic
+    ///   equivalence to expanded-row OLS, overflow immunity near `f64::MAX`, and exact
+    ///   location-shift equivariance under unbalanced clusters while keeping per-replicate cost
+    ///   bounded by $O(m p^2)$.
+    /// - For [`ResamplingScheme::TimeBlock`], each replicate gathers rows in exact drawn
+    ///   block order and solves via the same equilibrated [`ColPivQrSolver`] path.
+    /// - Computes exact $O(m p^2)$ centered Sherman–Morrison LOO jackknife deltas (with direct
+    ///   high-leverage fallback) for `IidUnits` and parallel centered LOCO jackknife deltas for
+    ///   `OneWayCluster` ($G \ge 3$), preventing large-offset absorption and enabling paired
+    ///   BCa composition via `.component(j)` and `.contrast(&c)`.
+    /// - Never silently drops singular or rank-deficient replicates: fails deterministically
+    ///   with total failed count and smallest failing replicate index $b_{\min}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `x.nrows() != plan.n_units()` or
+    /// `y.len() != x.nrows()`, [`SoError::InsufficientObservations`] if `x.nrows() <= x.ncols()`,
+    /// [`SoError::NonFiniteInput`] on non-finite inputs, [`SoError::SingularMatrix`] if the
+    /// full-sample design or any bootstrap replicate is rank-deficient, or
+    /// [`SoError::NumericalInstability`] on non-finite coefficients.
+    pub fn bootstrap_with_plan(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        plan: &ResamplingPlan,
+    ) -> SoResult<BootstrapJointEstimate> {
+        let (m, p) = validate_xy("OlsModel::bootstrap_with_plan", x, y)?;
+        if m != plan.n_units() {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::bootstrap_with_plan rows".to_owned(),
+                expected: plan.n_units(),
+                actual: m,
+            });
+        }
+        if m <= p {
+            return Err(SoError::InsufficientObservations {
+                context: "OlsModel::bootstrap_with_plan residual degrees of freedom".to_owned(),
+                required: p + 1,
+                actual: m,
+            });
+        }
+
+        // Exact 0-ULP response shift when an exact all-ones intercept column is present:
+        // solves full sample, replicates, and LOO/LOCO deltas in shifted O(1) response space
+        // so large location offsets (e.g. 1e13 + noise) never degrade conditioning or absorb deltas.
+        let shift_info = exact_unit_intercept_column(x).and_then(|j0| {
+            select_exact_response_shift(y).map(|(shift, y_shifted)| (j0, shift, y_shifted))
+        });
+        let (y_work, shift_restore): (&[f64], Option<(usize, f64)>) = match &shift_info {
+            Some((j0, shift, y_shifted)) => (y_shifted.as_slice(), Some((*j0, *shift))),
+            None => (y, None),
+        };
+
+        // Factor full-sample design once via exact power-of-two equilibrated ColPivQrSolver.
+        let full_factor = solve_ols_full_rank_equilibrated_parts(
+            x,
+            y_work,
+            m,
+            "OlsModel::bootstrap_with_plan full sample",
+        )?;
+        let mut estimates = full_factor.beta.clone();
+        if let Some((j0, shift)) = shift_restore {
+            let restored = estimates[j0] + shift;
+            if !restored.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "OlsModel::bootstrap_with_plan: restored shifted intercept overflowed"
+                        .to_owned(),
+                ));
+            }
+            estimates[j0] = restored;
+        }
+
+        let n_boot = plan.n_replicates();
+        let scheme = plan.scheme();
+        let outcomes: Vec<SoResult<Vec<f64>>> = match scheme {
+            ResamplingScheme::IidUnits | ResamplingScheme::OneWayCluster => (0..n_boot)
+                .into_par_iter()
+                .map_init(
+                    || vec![0_u32; m],
+                    |counts, b| {
+                        let total_obs = plan.draw_replicate_multiplicities(b, counts)?;
+                        let n_active = counts.iter().filter(|&&c| c > 0).count();
+                        if total_obs < p || n_active < p {
+                            return Err(SoError::SingularMatrix(format!(
+                                "OlsModel::bootstrap_with_plan: resampled design has {n_active} active row(s) < {p} predictor(s)"
+                            )));
+                        }
+                        let total_obs_f = total_obs as f64;
+                        let mut x_w = Mat::<f64>::zeros(n_active, p);
+                        let mut y_w = Vec::with_capacity(n_active);
+                        let mut row_out = 0usize;
+                        for (row_i, &c) in counts.iter().enumerate() {
+                            if c == 0 {
+                                continue;
+                            }
+                            // Normalized multiplicity root in (0, 1] is algebraically invariant
+                            // for WLS and bounds |sw * x| <= |x|, |sw * y| <= |y|.
+                            let sw = (f64::from(c) / total_obs_f).sqrt();
+                            y_w.push(sw * y_work[row_i]);
+                            for j in 0..p {
+                                x_w[(row_out, j)] = sw * x[(row_i, j)];
+                            }
+                            row_out += 1;
+                        }
+                        let mut beta = solve_ols_full_rank_equilibrated(
+                            x_w.as_ref(),
+                            &y_w,
+                            total_obs,
+                            "OlsModel::bootstrap_with_plan replicate",
+                        )?;
+                        if let Some((j0, shift)) = shift_restore {
+                            let restored = beta[j0] + shift;
+                            if !restored.is_finite() {
+                                return Err(SoError::NumericalInstability(
+                                    "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
+                                        .to_owned(),
+                                ));
+                            }
+                            beta[j0] = restored;
+                        }
+                        Ok(beta)
+                    },
+                )
+                .collect(),
+            ResamplingScheme::TimeBlock(_) => (0..n_boot)
+                .into_par_iter()
+                .map_init(
+                    || Vec::<usize>::with_capacity(m),
+                    |idx_scratch, b| {
+                        plan.draw_replicate_indices(b, idx_scratch)?;
+                        let n_rows = idx_scratch.len();
+                        let mut x_b = Mat::<f64>::zeros(n_rows, p);
+                        let mut y_b = Vec::with_capacity(n_rows);
+                        for (out_r, &src_r) in idx_scratch.iter().enumerate() {
+                            y_b.push(y_work[src_r]);
+                            for j in 0..p {
+                                x_b[(out_r, j)] = x[(src_r, j)];
+                            }
+                        }
+                        let mut beta = solve_ols_full_rank_equilibrated(
+                            x_b.as_ref(),
+                            &y_b,
+                            n_rows,
+                            "OlsModel::bootstrap_with_plan replicate",
+                        )?;
+                        if let Some((j0, shift)) = shift_restore {
+                            let restored = beta[j0] + shift;
+                            if !restored.is_finite() {
+                                return Err(SoError::NumericalInstability(
+                                    "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
+                                        .to_owned(),
+                                ));
+                            }
+                            beta[j0] = restored;
+                        }
+                        Ok(beta)
+                    },
+                )
+                .collect(),
+        };
+
+        let beta_reps = collect_bootstrap_outcomes("OlsModel::bootstrap_with_plan", outcomes)?;
+        let mut reps_flat = Vec::with_capacity(n_boot * p);
+        for beta_b in beta_reps {
+            reps_flat.extend_from_slice(&beta_b);
+        }
+
+        // Exact centered LOO (IidUnits) or LOCO (OneWayCluster, G >= 3) jackknife deltas
+        // computed in working (shifted) space so constant shifts cancel identically.
+        let jackknife_deltas = match scheme {
+            ResamplingScheme::IidUnits => compute_ols_loo_jackknife_deltas(x, y_work, &full_factor),
+            ResamplingScheme::OneWayCluster => {
+                if let Some(g) = plan.jackknife_units() {
+                    compute_ols_loco_jackknife_deltas(x, y_work, plan, g, &full_factor.beta)
+                } else {
+                    None
+                }
+            }
+            ResamplingScheme::TimeBlock(_) => None,
+        };
+
+        BootstrapJointEstimate::from_replicates_with_deltas(
+            plan.clone(),
+            estimates,
+            reps_flat,
+            jackknife_deltas,
+            None,
+        )
+    }
+}
+
+struct EquilibratedOlsFactor {
+    qr: ColPivQrSolver,
+    scales: Vec<f64>,
+    beta: Vec<f64>,
+    beta_eq: Vec<f64>,
+    y_scale: f64,
+}
+
+/// Full-rank column-equilibrated QR OLS solve built directly on `factor_equilibrated_qr`
+/// and `solve_equilibrated_qr_rhs_parts` (0-ULP power-of-two column equilibration +
+/// extreme-response rescaling).
+fn solve_ols_full_rank_equilibrated_parts(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    rel_tol_rows: usize,
+    context: &str,
+) -> SoResult<EquilibratedOlsFactor> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n < p {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: need at least {p} active row(s), got {n}"
+        )));
+    }
+    let (qr, scales, is_zero) = factor_equilibrated_qr(x, rel_tol_rows)?;
+    if let Some(j) = is_zero.iter().position(|&z| z) {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: predictor column {j} has zero or non-finite norm"
+        )));
+    }
+    if qr.rank() < p {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: design matrix is rank-deficient (rank {} < {p})",
+            qr.rank()
+        )));
+    }
+    let (beta, beta_eq, y_scale) = solve_equilibrated_qr_rhs_parts(&qr, &scales, &is_zero, y)?;
+    Ok(EquilibratedOlsFactor {
+        qr,
+        scales,
+        beta,
+        beta_eq,
+        y_scale,
+    })
+}
+
+fn solve_ols_full_rank_equilibrated(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    rel_tol_rows: usize,
+    context: &str,
+) -> SoResult<Vec<f64>> {
+    solve_ols_full_rank_equilibrated_parts(x, y, rel_tol_rows, context).map(|f| f.beta)
+}
+
+/// Exact $O(m p^2)$ centered leave-one-out OLS jackknife deltas via Sherman–Morrison
+/// over equilibrated/rescaled QR, falling back to direct refit on any high-leverage
+/// ($h_{ii} > 0.99$) or non-finite row.
+fn compute_ols_loo_jackknife_deltas(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    factor: &EquilibratedOlsFactor,
+) -> Option<Vec<f64>> {
+    let m = x.nrows();
+    let p = x.ncols();
+    if m <= p {
+        return None;
+    }
+    let hat = factor.qr.hat_diag();
+    let eye = Mat::from_fn(p, p, |r, c| if r == c { 1.0 } else { 0.0 });
+    let mut proj = Mat::<f64>::zeros(m, p);
+    factor
+        .qr
+        .solve_x_xtx_inv_contrasts(eye.as_ref(), proj.as_mut())
+        .ok()?;
+
+    let mut deltas = Vec::with_capacity(m * p);
+    let mut row_deltas = Vec::with_capacity(p);
+    for i in 0..m {
+        let y_scaled_i = y_work[i] / factor.y_scale;
+        let mut yhat_scaled = NeumaierSum::new();
+        for j in 0..p {
+            yhat_scaled.add((x[(i, j)] / factor.scales[j]) * factor.beta_eq[j]);
+        }
+        let ei_scaled = y_scaled_i - yhat_scaled.sum();
+        let hii = hat[i];
+        let one_minus_h = 1.0 - hii;
+
+        let mut need_direct =
+            !ei_scaled.is_finite() || !hii.is_finite() || hii > 0.99 || one_minus_h <= 0.0;
+        row_deltas.clear();
+        if !need_direct {
+            let factor_scaled = ei_scaled / one_minus_h;
+            if !factor_scaled.is_finite() {
+                need_direct = true;
+            } else {
+                for j in 0..p {
+                    let delta_eq = -(factor_scaled * proj[(i, j)]);
+                    if !delta_eq.is_finite() {
+                        need_direct = true;
+                        break;
+                    }
+                    match unscale_coef(delta_eq, factor.scales[j], factor.y_scale) {
+                        Ok(d) => row_deltas.push(d),
+                        Err(_) => {
+                            need_direct = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_direct {
+            let mut x_sub = Mat::<f64>::zeros(m - 1, p);
+            let mut y_sub = Vec::with_capacity(m - 1);
+            let mut dst = 0usize;
+            for src in 0..m {
+                if src == i {
+                    continue;
+                }
+                y_sub.push(y_work[src]);
+                for j in 0..p {
+                    x_sub[(dst, j)] = x[(src, j)];
+                }
+                dst += 1;
+            }
+            let Ok(direct_beta) = solve_ols_full_rank_equilibrated(
+                x_sub.as_ref(),
+                &y_sub,
+                m - 1,
+                "OlsModel LOO jackknife",
+            ) else {
+                return None;
+            };
+            for j in 0..p {
+                let d = direct_beta[j] - factor.beta[j];
+                if !d.is_finite() {
+                    return None;
+                }
+                deltas.push(d);
+            }
+        } else {
+            deltas.extend_from_slice(&row_deltas);
+        }
+    }
+    Some(deltas)
+}
+
+/// Parallel centered leave-one-cluster-out (LOCO) OLS jackknife deltas for
+/// `OneWayCluster` ($G \ge 3$).
+fn compute_ols_loco_jackknife_deltas(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    g: usize,
+    beta_work: &[f64],
+) -> Option<Vec<f64>> {
+    let m = x.nrows();
+    let p = x.ncols();
+    let per_cluster: Vec<Option<Vec<f64>>> = (0..g)
+        .into_par_iter()
+        .map(|drop_g| {
+            let members = plan.cluster_members(drop_g)?;
+            let n_kept = m.checked_sub(members.len())?;
+            if n_kept < p {
+                return None;
+            }
+            let mut dropped = vec![false; m];
+            for &idx in members {
+                dropped[idx] = true;
+            }
+            let mut x_sub = Mat::<f64>::zeros(n_kept, p);
+            let mut y_sub = Vec::with_capacity(n_kept);
+            let mut dst = 0usize;
+            for src in 0..m {
+                if dropped[src] {
+                    continue;
+                }
+                y_sub.push(y_work[src]);
+                for j in 0..p {
+                    x_sub[(dst, j)] = x[(src, j)];
+                }
+                dst += 1;
+            }
+            let beta = solve_ols_full_rank_equilibrated(
+                x_sub.as_ref(),
+                &y_sub,
+                n_kept,
+                "OlsModel LOCO jackknife",
+            )
+            .ok()?;
+            let mut delta = Vec::with_capacity(p);
+            for j in 0..p {
+                let d = beta[j] - beta_work[j];
+                if !d.is_finite() {
+                    return None;
+                }
+                delta.push(d);
+            }
+            Some(delta)
+        })
+        .collect();
+
+    let mut flat = Vec::with_capacity(g * p);
+    for maybe_delta in per_cluster {
+        let delta = maybe_delta?;
+        flat.extend_from_slice(&delta);
+    }
+    Some(flat)
 }
 
 /// Validate that `parsed` stays strictly within the first-slice raw-numeric OLS subset

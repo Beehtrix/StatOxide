@@ -7,8 +7,15 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use so_core::{Alternative, ConfInt, HypothesisTest, SoError, SoResult, SoRng};
-use so_special::{NeumaierSum, norm_cdf, norm_ppf};
+use so_core::{
+    Alternative, ConfInt, HypothesisTest, SoError, SoResult, SoRng, validate_finite_slice,
+};
+use so_infer::{
+    BootstrapEstimate, ResamplingPlan, ResamplingScheme, Rows, bca_ci_endpoints,
+    collect_bootstrap_outcomes,
+};
+use so_linalg::accurate_mean;
+use so_special::NeumaierSum;
 
 use crate::correlation::pearson_r_raw;
 use crate::descriptive::{
@@ -165,97 +172,6 @@ where
     Ok((sse / ((M_INNER - 1) as f64)).sqrt())
 }
 
-/// Compute Efron (1987) BCa confidence interval endpoints using exact mid-rank `p0`,
-/// scale-normalized leave-one-out jackknife acceleration `a`, and explicit pole guards.
-fn bca_endpoints(
-    estimate: f64,
-    replicates: &[f64],
-    sorted: &[f64],
-    leave_one_out: &[f64],
-    half_alpha: f64,
-) -> SoResult<(f64, f64)> {
-    let mut below = 0usize;
-    let mut equal = 0usize;
-    for &v in replicates {
-        if v < estimate {
-            below += 1;
-        } else if v == estimate {
-            equal += 1;
-        }
-    }
-    let p0 = ((below as f64) + 0.5 * (equal as f64)) / (replicates.len() as f64);
-    if !p0.is_finite() || p0 <= 0.0 || p0 >= 1.0 {
-        return Err(SoError::NumericalInstability(
-            "BCa bias-correction z0 is infinite because point estimate lies outside bootstrap replicate support"
-                .to_owned(),
-        ));
-    }
-    let z0 = norm_ppf(p0);
-    if !z0.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "BCa bias-correction z0 is non-finite".to_owned(),
-        ));
-    }
-
-    let loo_mean = mean_unchecked(leave_one_out);
-    let mut max_abs = 0.0_f64;
-    for &v in leave_one_out {
-        let d = (loo_mean - v).abs();
-        if !d.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "BCa jackknife influence difference is non-finite".to_owned(),
-            ));
-        }
-        if d > max_abs {
-            max_abs = d;
-        }
-    }
-    if max_abs <= 0.0 {
-        return Err(SoError::NumericalInstability(
-            "BCa jackknife influence variance is zero".to_owned(),
-        ));
-    }
-    let mut sum2 = NeumaierSum::new();
-    let mut sum3 = NeumaierSum::new();
-    for &v in leave_one_out {
-        // Direct division avoids `1.0 / max_abs` overflow to +Inf on subnormal LOO scales.
-        let u = (loo_mean - v) / max_abs;
-        let u2 = u * u;
-        sum2.add(u2);
-        sum3.add(u2 * u);
-    }
-    let s2 = sum2.sum();
-    if !s2.is_finite() || s2 <= 0.0 {
-        return Err(SoError::NumericalInstability(
-            "BCa jackknife influence variance is zero".to_owned(),
-        ));
-    }
-    let acc = sum3.sum() / (6.0 * s2 * s2.sqrt());
-    if !acc.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "BCa jackknife acceleration is non-finite".to_owned(),
-        ));
-    }
-
-    let z_lo = norm_ppf(half_alpha);
-    let z_hi = norm_ppf(1.0 - half_alpha);
-    let num_lo = z0 + z_lo;
-    let num_hi = z0 + z_hi;
-    let den_lo = 1.0 - acc * num_lo;
-    let den_hi = 1.0 - acc * num_hi;
-    if !den_lo.is_finite() || !den_hi.is_finite() || den_lo <= 0.0 || den_hi <= 0.0 {
-        return Err(SoError::NumericalInstability(format!(
-            "BCa transformation pole crossed: 1 - a*(z0 + z_alpha) <= 0 (den_lo={den_lo:.4e}, den_hi={den_hi:.4e})"
-        )));
-    }
-    let p_lo = norm_cdf(z0 + num_lo / den_lo).clamp(0.0, 1.0);
-    let p_hi = norm_cdf(z0 + num_hi / den_hi).clamp(0.0, 1.0);
-    Ok((
-        quantile_sorted(sorted, p_lo, QuantileMethod::R7),
-        quantile_sorted(sorted, p_hi, QuantileMethod::R7),
-    ))
-}
-
 /// Deterministic Rayon-parallel nonparametric bootstrap confidence interval.
 ///
 /// Replicate `b` uses `SoRng::seed(seed).split_stream(b as u64)`, guaranteeing bitwise
@@ -369,12 +285,12 @@ where
             }
             BootstrapMethod::Bca => {
                 let jk = jackknife(data, &statistic)?;
-                bca_endpoints(
+                bca_ci_endpoints(
                     estimate,
                     &replicates,
                     &sorted,
                     &jk.leave_one_out,
-                    half_alpha,
+                    confidence_level,
                 )?
             }
             BootstrapMethod::Studentized => {
@@ -402,6 +318,503 @@ where
         n_boot,
         replicates,
     })
+}
+
+/// Evaluate a Rayon-parallel paired [`BootstrapEstimate`] for an arbitrary scalar
+/// `statistic` over `data` aligned 1-to-1 with `plan.rows()`.
+///
+/// Reuses $O(m)$ per-thread scratch buffers, preserves variable resampled observation
+/// counts $M^{*(b)}$ for unbalanced one-way clusters, computes frame-level LOO/LOCO
+/// jackknife vectors when supported by `plan.scheme()`, and deterministically reports the
+/// smallest failing replicate index $b_{\min}$ if any replicate fails (never silently
+/// dropping failed draws).
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `data.len() != plan.n_units()`,
+/// [`SoError::NonFiniteInput`] if `data` contains non-finite values, or propagates the
+/// deterministic first replicate failure.
+pub fn bootstrap_with_plan<F>(
+    plan: &ResamplingPlan,
+    data: &[f64],
+    statistic: F,
+) -> SoResult<BootstrapEstimate>
+where
+    F: Fn(&[f64]) -> SoResult<f64> + Sync,
+{
+    let m = plan.n_units();
+    if data.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_with_plan data".to_owned(),
+            expected: m,
+            actual: data.len(),
+        });
+    }
+    validate_finite_slice("data", data)?;
+
+    let estimate = statistic(data)?;
+    if !estimate.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_with_plan: statistic returned non-finite value on full sample".to_owned(),
+        ));
+    }
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || (Vec::<usize>::with_capacity(m), Vec::<f64>::with_capacity(m)),
+            |(idx_scratch, val_scratch), b| {
+                plan.draw_replicate_indices(b, idx_scratch)?;
+                val_scratch.clear();
+                val_scratch.reserve(idx_scratch.len());
+                for &i in idx_scratch.iter() {
+                    val_scratch.push(data[i]);
+                }
+                let val = statistic(val_scratch)?;
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "bootstrap_with_plan: statistic returned non-finite value".to_owned(),
+                    ));
+                }
+                Ok(val)
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_with_plan", outcomes)?;
+
+    let jackknife_loo = match plan.scheme() {
+        ResamplingScheme::IidUnits => {
+            let mut loo = Vec::with_capacity(m);
+            let mut sub = Vec::with_capacity(m - 1);
+            let mut ok = true;
+            for drop_u in 0..m {
+                sub.clear();
+                sub.extend_from_slice(&data[..drop_u]);
+                sub.extend_from_slice(&data[drop_u + 1..]);
+                match statistic(&sub) {
+                    Ok(v) if v.is_finite() => loo.push(v),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok { Some(loo) } else { None }
+        }
+        ResamplingScheme::OneWayCluster => {
+            if let Some(g) = plan.jackknife_units() {
+                let mut loo = Vec::with_capacity(g);
+                let mut dropped = vec![false; m];
+                let mut sub = Vec::with_capacity(m);
+                let mut ok = true;
+                for drop_g in 0..g {
+                    let Some(members) = plan.cluster_members(drop_g) else {
+                        ok = false;
+                        break;
+                    };
+                    for &idx in members {
+                        dropped[idx] = true;
+                    }
+                    sub.clear();
+                    for (idx, &val) in data.iter().enumerate() {
+                        if !dropped[idx] {
+                            sub.push(val);
+                        }
+                    }
+                    for &idx in members {
+                        dropped[idx] = false;
+                    }
+                    if sub.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    match statistic(&sub) {
+                        Ok(v) if v.is_finite() => loo.push(v),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok { Some(loo) } else { None }
+            } else {
+                None
+            }
+        }
+        ResamplingScheme::TimeBlock(_) => None,
+    };
+
+    BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, jackknife_loo)
+}
+
+/// Evaluate a Rayon-parallel paired [`BootstrapEstimate`] on a subgroup selection
+/// `subgroup_rows` ($\subseteq$ `plan.rows()`) induced from the shared frame `plan`.
+///
+/// Each replicate restricts the frame's resampled world to units in `subgroup_rows` (failing
+/// deterministically if any replicate leaves the subgroup empty or causes `statistic` to fail).
+/// Frame-level LOO/LOCO jackknife entries for deleted units/clusters disjoint from
+/// `subgroup_rows` reuse the full-subgroup `estimate` identically in $O(1)$ without refitting,
+/// guaranteeing 0-ULP paired BCa parity with joint cross-domain pipelines.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `subgroup_data.len() != subgroup_rows.len()`,
+/// [`SoError::NonFiniteInput`] on non-finite values, [`SoError::InvalidInput`] if
+/// `subgroup_rows` is not a subset of `plan.rows()` on the same root sample, or propagates
+/// the deterministic first replicate failure.
+pub fn bootstrap_subgroup_with_plan<F>(
+    plan: &ResamplingPlan,
+    subgroup_rows: &Rows,
+    subgroup_data: &[f64],
+    statistic: F,
+) -> SoResult<BootstrapEstimate>
+where
+    F: Fn(&[f64]) -> SoResult<f64> + Sync,
+{
+    let sub_len = subgroup_rows.len();
+    if subgroup_data.len() != sub_len {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_subgroup_with_plan subgroup_data".to_owned(),
+            expected: sub_len,
+            actual: subgroup_data.len(),
+        });
+    }
+    validate_finite_slice("subgroup_data", subgroup_data)?;
+    let sub_to_frame = plan.map_subgroup_rows(subgroup_rows)?;
+
+    let m = plan.n_units();
+    let mut frame_to_sub = vec![usize::MAX; m];
+    for (sub_k, &frame_i) in sub_to_frame.iter().enumerate() {
+        frame_to_sub[frame_i] = sub_k;
+    }
+
+    let estimate = statistic(subgroup_data)?;
+    if !estimate.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_subgroup_with_plan: statistic returned non-finite value on full subgroup"
+                .to_owned(),
+        ));
+    }
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || {
+                (
+                    Vec::<usize>::with_capacity(m),
+                    Vec::<f64>::with_capacity(sub_len),
+                )
+            },
+            |(idx_scratch, val_scratch), b| {
+                plan.draw_replicate_indices(b, idx_scratch)?;
+                val_scratch.clear();
+                for &frame_i in idx_scratch.iter() {
+                    let sub_k = frame_to_sub[frame_i];
+                    if sub_k != usize::MAX {
+                        val_scratch.push(subgroup_data[sub_k]);
+                    }
+                }
+                if val_scratch.is_empty() {
+                    return Err(SoError::InsufficientObservations {
+                        context: "bootstrap_subgroup_with_plan empty subgroup draw".to_owned(),
+                        required: 1,
+                        actual: 0,
+                    });
+                }
+                let val = statistic(val_scratch)?;
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "bootstrap_subgroup_with_plan: statistic returned non-finite value"
+                            .to_owned(),
+                    ));
+                }
+                Ok(val)
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_subgroup_with_plan", outcomes)?;
+
+    let jackknife_loo = match plan.scheme() {
+        ResamplingScheme::IidUnits => {
+            let mut loo = Vec::with_capacity(m);
+            let mut sub = Vec::with_capacity(sub_len.saturating_sub(1));
+            let mut ok = true;
+            for &sub_k in &frame_to_sub {
+                if sub_k == usize::MAX {
+                    // Deleted frame unit is outside the subgroup: exact O(1) invariance.
+                    loo.push(estimate);
+                    continue;
+                }
+                if sub_len <= 1 {
+                    ok = false;
+                    break;
+                }
+                sub.clear();
+                sub.extend_from_slice(&subgroup_data[..sub_k]);
+                sub.extend_from_slice(&subgroup_data[sub_k + 1..]);
+                match statistic(&sub) {
+                    Ok(v) if v.is_finite() => loo.push(v),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok { Some(loo) } else { None }
+        }
+        ResamplingScheme::OneWayCluster => {
+            if let Some(g) = plan.jackknife_units() {
+                let mut loo = Vec::with_capacity(g);
+                let mut dropped_sub = vec![false; sub_len];
+                let mut sub = Vec::with_capacity(sub_len);
+                let mut ok = true;
+                for drop_g in 0..g {
+                    let Some(members) = plan.cluster_members(drop_g) else {
+                        ok = false;
+                        break;
+                    };
+                    let mut touched = 0usize;
+                    for &frame_i in members {
+                        let sub_k = frame_to_sub[frame_i];
+                        if sub_k != usize::MAX {
+                            dropped_sub[sub_k] = true;
+                            touched += 1;
+                        }
+                    }
+                    if touched == 0 {
+                        // Deleted cluster has zero members in subgroup: exact O(1) invariance.
+                        loo.push(estimate);
+                        continue;
+                    }
+                    sub.clear();
+                    for (sub_k, &val) in subgroup_data.iter().enumerate() {
+                        if !dropped_sub[sub_k] {
+                            sub.push(val);
+                        }
+                    }
+                    for &frame_i in members {
+                        let sub_k = frame_to_sub[frame_i];
+                        if sub_k != usize::MAX {
+                            dropped_sub[sub_k] = false;
+                        }
+                    }
+                    if sub.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    match statistic(&sub) {
+                        Ok(v) if v.is_finite() => loo.push(v),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok { Some(loo) } else { None }
+            } else {
+                None
+            }
+        }
+        ResamplingScheme::TimeBlock(_) => None,
+    };
+
+    BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, jackknife_loo)
+}
+
+/// Fast $O(m)$-scratch Rayon-parallel paired sample-mean bootstrap backed by `plan`.
+///
+/// Uses frequency multiplicities (`4 * m` bytes per Rayon thread) with centered
+/// Neumaier summation $\hat{\mu} + \frac{1}{M^{*(b)}}\sum_i m_i^{*(b)}(y_i - \hat{\mu})$
+/// so unbalanced cluster draws remain strictly shift-equivariant without copying `data`,
+/// and computes exact LOO/LOCO jackknife values in $O(m)$ time with automatic
+/// cancellation-guarded exact fallback.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `data.len() != plan.n_units()`,
+/// [`SoError::NonFiniteInput`] if `data` contains non-finite values, or
+/// [`SoError::NumericalInstability`] on overflow.
+pub fn bootstrap_mean_with_plan(
+    plan: &ResamplingPlan,
+    data: &[f64],
+) -> SoResult<BootstrapEstimate> {
+    let m = plan.n_units();
+    if data.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_mean_with_plan data".to_owned(),
+            expected: m,
+            actual: data.len(),
+        });
+    }
+    validate_finite_slice("data", data)?;
+
+    let estimate = accurate_mean(data)?;
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; m],
+            |counts, b| {
+                let total = plan.draw_replicate_multiplicities(b, counts)?;
+                if total == 0 {
+                    return Err(SoError::InsufficientObservations {
+                        context: "bootstrap_mean_with_plan empty replicate".to_owned(),
+                        required: 1,
+                        actual: 0,
+                    });
+                }
+                let total_f = total as f64;
+                let mut acc = NeumaierSum::new();
+                for (&c, &y) in counts.iter().zip(data.iter()) {
+                    if c != 0 {
+                        acc.add(f64::from(c) * (y - estimate));
+                    }
+                }
+                let raw_sum = acc.sum();
+                let val = if raw_sum.is_finite() {
+                    estimate + raw_sum / total_f
+                } else {
+                    let mut scaled_acc = NeumaierSum::new();
+                    for (&c, &y) in counts.iter().zip(data.iter()) {
+                        if c != 0 {
+                            let w = f64::from(c) / total_f;
+                            scaled_acc.add(w * (y - estimate));
+                        }
+                    }
+                    let s = scaled_acc.sum();
+                    if s.is_finite() {
+                        estimate + s
+                    } else {
+                        let mut direct_acc = NeumaierSum::new();
+                        for (&c, &y) in counts.iter().zip(data.iter()) {
+                            if c != 0 {
+                                direct_acc.add((f64::from(c) / total_f) * y);
+                            }
+                        }
+                        direct_acc.sum()
+                    }
+                };
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "bootstrap_mean_with_plan replicate overflowed".to_owned(),
+                    ));
+                }
+                Ok(val)
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_mean_with_plan", outcomes)?;
+
+    let jackknife_deltas = match plan.scheme() {
+        ResamplingScheme::IidUnits => {
+            let mut total_res_acc = NeumaierSum::new();
+            for &y in data {
+                total_res_acc.add(y - estimate);
+            }
+            let total_res = total_res_acc.sum();
+            let denom = (m - 1) as f64;
+            let mut deltas = Vec::with_capacity(m);
+            let mut fallback_buf = Vec::new();
+            let mut ok = true;
+            for (u, &yu) in data.iter().enumerate() {
+                let delta = (total_res - (yu - estimate)) / denom;
+                let cand = estimate + delta;
+                let scale = estimate.abs() + delta.abs();
+                let d_val = if delta.is_finite()
+                    && cand.is_finite()
+                    && (scale == 0.0 || cand.abs() >= 1e-4 * scale)
+                {
+                    delta
+                } else {
+                    fallback_buf.clear();
+                    fallback_buf.reserve(m - 1);
+                    fallback_buf.extend_from_slice(&data[..u]);
+                    fallback_buf.extend_from_slice(&data[u + 1..]);
+                    match accurate_mean(&fallback_buf) {
+                        Ok(v) if v.is_finite() && (v - estimate).is_finite() => v - estimate,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                };
+                deltas.push(d_val);
+            }
+            if ok { Some(deltas) } else { None }
+        }
+        ResamplingScheme::OneWayCluster => {
+            if let Some(g) = plan.jackknife_units() {
+                let mut total_res_acc = NeumaierSum::new();
+                for &y in data {
+                    total_res_acc.add(y - estimate);
+                }
+                let total_res = total_res_acc.sum();
+                let mut deltas = Vec::with_capacity(g);
+                let mut dropped = vec![false; m];
+                let mut fallback_buf = Vec::new();
+                let mut ok = true;
+                for drop_g in 0..g {
+                    let Some(members) = plan.cluster_members(drop_g) else {
+                        ok = false;
+                        break;
+                    };
+                    let kept = m.saturating_sub(members.len());
+                    if kept == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let mut c_res = NeumaierSum::new();
+                    for &idx in members {
+                        c_res.add(data[idx] - estimate);
+                    }
+                    let delta = (total_res - c_res.sum()) / (kept as f64);
+                    let cand = estimate + delta;
+                    let scale = estimate.abs() + delta.abs();
+                    let d_val = if delta.is_finite()
+                        && cand.is_finite()
+                        && (scale == 0.0 || cand.abs() >= 1e-4 * scale)
+                    {
+                        delta
+                    } else {
+                        for &idx in members {
+                            dropped[idx] = true;
+                        }
+                        fallback_buf.clear();
+                        fallback_buf.reserve(kept);
+                        for (idx, &y) in data.iter().enumerate() {
+                            if !dropped[idx] {
+                                fallback_buf.push(y);
+                            }
+                        }
+                        for &idx in members {
+                            dropped[idx] = false;
+                        }
+                        match accurate_mean(&fallback_buf) {
+                            Ok(v) if v.is_finite() && (v - estimate).is_finite() => v - estimate,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    };
+                    deltas.push(d_val);
+                }
+                if ok { Some(deltas) } else { None }
+            } else {
+                None
+            }
+        }
+        ResamplingScheme::TimeBlock(_) => None,
+    };
+
+    BootstrapEstimate::from_replicates_with_deltas(
+        plan.clone(),
+        estimate,
+        replicates,
+        jackknife_deltas,
+    )
 }
 
 /// Deterministic Rayon-parallel permutation test supporting independent two-sample,
@@ -537,6 +950,8 @@ pub fn permutation_test(
 
 #[cfg(test)]
 mod tests {
+    use so_special::{norm_cdf, norm_ppf};
+
     use super::*;
 
     #[test]

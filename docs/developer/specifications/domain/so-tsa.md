@@ -19,12 +19,12 @@
 5. **Multivariate VAR, SVAR, VECM, Johansen & Local Projections (`var`)** — QR-solved `VarModel::fit`, common-sample order selection (`select_var_order`: AIC, BIC, HQIC, FPE), Francis double-shift QR companion eigenvalues & stability check, exact Kronecker Wald & $F$ Granger causality (`granger_causality_test`), reduced-form & Cholesky-orthogonalized IRFs with Rayon-parallel deterministic residual-bootstrap CIs, FEVD, exact multi-step forecasting; `SvarModel::fit` supporting Cholesky short-run, general $A$/$B$ constraints, and Blanchard–Quah long-run identification; Johansen reduced-rank Trace & Max-Eigenvalue tests (`johansen_test`) with Osterwald-Lenum critical values and Phillips-normalized `VecmModel::fit`; and Jordà (2005) `LocalProjections::fit` with automatic Newey–West HAC standard errors at bandwidth $h$.
 6. **Markov Regime-Switching (`regime`)** — $K$-state Hamilton (1989) log-space forward filter, Kim (1994) backward smoother, Baum–Welch / EM weighted-QR estimation with optional L-BFGS polish, ergodic state probabilities, expected regime durations, and switching or pooled variances.
 7. **Financial Volatility, DCC-GARCH & Realized Volatility (`garch`)** — Mean specifications (`Zero`, `Constant`, `Arx`, `Harx`), volatility families (`Arch`, `Garch`, `GjrGarch`, `Tarch`, `Egarch`, `Aparch`, `Figarch`, `Ewma`), unit-variance innovation distributions (`Normal`, `StudentT`, `HansenSkewT`, `Ged`) powered by `so-dist`, `arch`-matching EWMA backcast, rescaled MLE, exact Bollerslev–Wooldridge (1992) QML robust sandwich covariance $H^{-1}(G^\top G)H^{-1}$, analytic / parametric-simulation / filtered-historical-bootstrap multi-step volatility forecasts, Engle (2002) two-step `DccGarch::fit`, and high-frequency `realized_variance`, `bipower_variation`, `bns_jump_test`, and non-negative Parzen `realized_kernel`.
-8. **Dependent Time-Series Bootstraps, SPA & MCS (`bootstrap_ts`)** — Rayon-parallel bit-deterministic Circular Block Bootstrap, Moving Block Bootstrap, and Politis–Romano Stationary Bootstrap via `SoRng::split_streams`; Hansen (2005) Superior Predictive Ability (`spa_test`) with guaranteed `p_lower <= p_consistent <= p_upper`; and Hansen–Lunde–Nason (2011) Model Confidence Set (`model_confidence_set`) with $T_R$ and $T_{\max}$ statistics.
+8. **Dependent Time-Series Bootstraps, SPA & MCS (`bootstrap_ts`)** — Rayon-parallel bit-deterministic Circular Block Bootstrap, Moving Block Bootstrap, and Politis–Romano Stationary Bootstrap routed through `so_infer::fill_time_block_indices`, plus cross-domain paired `bootstrap_ts_with_plan` returning `so_infer::BootstrapEstimate`; Hansen (2005) Superior Predictive Ability (`spa_test`) with guaranteed `p_lower <= p_consistent <= p_upper`; and Hansen–Lunde–Nason (2011) Model Confidence Set (`model_confidence_set`) with $T_R$ and $T_{\max}$ statistics.
 
 ### Explicit Non-Goals & Tier Boundaries
 
 - **No panel HDFE / IV / causal quasi-experiments:** Panel econometrics belong in sibling crate `so-panel`; `so-tsa` has **zero dependency on `so-panel`**.
-- **Strict workspace dependency boundary:** Depends strictly on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-reg`, `rayon`, and `serde`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict workspace dependency boundary:** Depends strictly on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-infer`, `so-reg`, `rayon`, and `serde`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 
@@ -41,7 +41,7 @@
 | `var` | `VarModel::fit`, `select_var_order`, `SvarModel::fit`, `johansen_test`, `VecmModel::fit`, `LocalProjections::fit` | `VarFit`, `VarOrderSelection`, `GrangerResult`, `IrfResult`, `VarForecast`, `SvarFit`, `JohansenResult`, `VecmFit`, `LocalProjectionsResult` |
 | `regime` | `MarkovSwitchingModel::fit` | `MarkovSwitchingFit`, `MarkovSwitchingConfig` |
 | `garch` | `GarchModel::{fit, fit_with_exog}`, `DccGarch::fit`, `realized_variance`, `bipower_variation`, `bns_jump_test`, `realized_kernel` | `GarchFit`, `GarchForecast`, `DccGarchFit`, `BnsJumpTestResult` |
-| `bootstrap_ts` | `circular_block_bootstrap`, `moving_block_bootstrap`, `stationary_bootstrap`, `spa_test`, `model_confidence_set` | `SpaResult`, `McsResult`, `SpaConfig`, `McsConfig` |
+| `bootstrap_ts` | `circular_block_bootstrap`, `moving_block_bootstrap`, `stationary_bootstrap`, `bootstrap_ts_with_plan`, `spa_test`, `model_confidence_set` | `BootstrapEstimate`, `SpaResult`, `McsResult`, `SpaConfig`, `McsConfig` |
 
 ### Error Taxonomy (`so_core::SoError`)
 

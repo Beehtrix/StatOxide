@@ -153,3 +153,47 @@ statoxide.infer (Python zero-math PyO3 surface)
 - **Same-fit multi-contrast reuse (`OlsStage` & `LogitStage`):**
   - `estimate_coef`, `estimate_term`, and `estimate_contrast` lower directly to composable `Estimate`s using `Estimate::from_stage_contributions_two_part` (keeping `LeafInfo.label == stage.label()` separate from `Estimate.label` so shared-stage deduplication is strictly commutative across operand orders and Stage-2 pullbacks). Linear combinations of coefficients from the **same** fitted stage under CR0 should prefer `stage.estimate_contrast(&c)` for exact direction-wise leave-one-cluster-out checking on $c$, while post-hoc `Estimate` arithmetic provides sound conservative CR0 propagation across arbitrary stages.
   - `infer_contrasts` and `infer_coefs` evaluate $K$ upfront known contrasts directly to `Vec<Inference>` over active rows $F$ using tiled multi-RHS projections (`ColPivQrSolver::solve_x_xtx_inv_contrasts` on QR/Logit, L2-resident BLAS-3 tiles on Cholesky), streaming `dlassq` HC0 / `Cr0TileAccumulator` (with sparse exact superaccumulator fallback) reducers, and `so_infer::finish_inference_from_se`, avoiding $O(N)$ root allocations and inactive-row scans while matching `Estimate::infer` error, `Degenerate`, and precision-bound semantics.
+
+## 7. Phase 4A cross-domain paired resampling (`ResamplingPlan` & `BootstrapEstimate`)
+
+To enable cross-domain paired resampling across `so-stats`, `so-reg`, and `so-tsa` while keeping `so-infer` strictly in the `kernel` tier (zero `rayon` dependency), `so-infer` exposes a nominal-identity resampling plan and paired bootstrap algebra (see [ADR-003 Phase 4A Amendment](../../decisions/ADR-003-composable-inference.md) and [influence-functions.md Section 8](../../algorithms/kernel/influence-functions.md)):
+
+```text
+so_infer
+  Sample::with_time_axis(self, timestamps: &[i64])               -> SoResult<Sample>
+  Sample::time_axis(&self)                                       -> Option<&[i64]>
+  enum TimeBlockKind { MovingBlock { block_len }, CircularBlock { block_len }, Stationary { avg_block_len } }
+  enum ResamplingScheme { IidUnits, OneWayCluster, TimeBlock(TimeBlockKind) }
+  enum BootstrapStatus { Ok, Degenerate, UnstableDenominator }
+  enum BootstrapCiMethod { Percentile, Basic, Normal, NormalBiasCorrected, Bca }
+  ResamplingPlan::{new, iid, one_way_cluster, time_block}        -> SoResult<ResamplingPlan>
+  ResamplingPlan::{is_same_plan, rows, scheme, n_units, n_replicates, seed,
+                   n_clusters, cluster_members, jackknife_units, map_subgroup_rows,
+                   draw_replicate_indices, draw_replicate_multiplicities}
+  BootstrapEstimate::{from_replicates, from_replicates_with_deltas, plan, estimate,
+                      replicates, jackknife_loo, status, replicate_mean, bias, std_error,
+                      ci, try_add, try_sub, try_mul, try_div, scale, shift,
+                      try_lincomb, try_zip_with}
+  BootstrapJointEstimate::{from_replicates, from_replicates_with_deltas, plan, n_params,
+                           estimates, replicates, jackknife_loo, col_names, vcov,
+                           std_errors, component, contrast}
+  fill_time_block_indices(kind, n, rng, scratch)                 -> SoResult<()>
+  bca_ci_endpoints(est, reps, sorted, loo, confidence_level)     -> SoResult<(f64, f64)>
+  collect_bootstrap_outcomes(context, outcomes)                  -> SoResult<Vec<T>>
+
+so_stats
+  bootstrap_with_plan(plan, data, statistic)                     -> SoResult<BootstrapEstimate>
+  bootstrap_subgroup_with_plan(plan, sub_rows, sub_data, stat)   -> SoResult<BootstrapEstimate>
+  bootstrap_mean_with_plan(plan, data)                           -> SoResult<BootstrapEstimate>
+
+so_reg
+  OlsModel::bootstrap_with_plan(x, y, plan)                      -> SoResult<BootstrapJointEstimate>
+
+so_tsa
+  bootstrap_ts_with_plan(plan, series, statistic)                -> SoResult<BootstrapEstimate>
+```
+
+- **Nominal plan identity (`Arc::ptr_eq`):** `ResamplingPlan::is_same_plan` compares allocation identity, rejecting independently constructed plans even with identical `(rows, scheme, n_replicates, seed)` so accidental default-seed collisions cannot be silently paired.
+- **TimeAxis validation:** `ResamplingPlan::time_block` requires an attached `Sample::time_axis()`, strict monotonicity ($\Delta t_k > 0$ in `i128`), and constant regular spacing ($\Delta t_k = \Delta t_1$) on the selected `Rows`, rejecting cross-sectional, scrambled, duplicate, or gapped selections with `SoError::InvalidInput`.
+- **Lazy $O(m)$ counter-keyed replay:** Each replicate $b \in 0..B$ derives its draws from `SoRng::replicate_stream(seed, scheme_domain_tag, b)` into caller-owned $O(m)$ scratch buffers, guaranteeing 100% Rayon thread-schedule invariance and avoiding $O(B m)$ materialized schedules.
+- **Exact failure & interval contracts:** Failed replicates never drop silently (`collect_bootstrap_outcomes` deterministically reports total failure count and smallest failing replicate $b_{\min}$). `BootstrapEstimate::ci` returns `Ok(None)` for `Degenerate` and `UnstableDenominator` (except `TimeBlock` + `Bca` always returns `UnsupportedOperation`, and `OneWayCluster` with $G < 3$ + `Bca` returns `InsufficientObservations`). `bca_ci_endpoints` uses tie-unbiased mid-rank $p_0$, subnormal-safe `(loo_mean - v) / max_abs` scaling, and rejects outside-hull $p_0 \in \{0, 1\}$, zero jackknife variance, and crossed poles $1 - \hat{a}(z_0 + z_\alpha) \le 0$ with `NumericalInstability`.

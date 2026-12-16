@@ -7,6 +7,10 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_positive};
+use so_infer::{
+    BootstrapEstimate, ResamplingPlan, ResamplingScheme, TimeBlockKind, collect_bootstrap_outcomes,
+    fill_time_block_indices,
+};
 use so_linalg::{MatRef, validate_finite_mat};
 use so_special::{NeumaierSum, autocovariance_fft};
 
@@ -45,18 +49,13 @@ pub fn circular_block_bootstrap(
         ));
     }
 
+    let kind = TimeBlockKind::CircularBlock { block_len };
     let streams = SoRng::seed(seed).split_streams(n_boot);
     let samples = streams
         .into_par_iter()
         .map(|mut rng| -> SoResult<Vec<usize>> {
             let mut idx = Vec::with_capacity(n);
-            while idx.len() < n {
-                let start = rng.gen_range_usize(n)?;
-                let take = block_len.min(n - idx.len());
-                for offset in 0..take {
-                    idx.push((start + offset) % n);
-                }
-            }
+            fill_time_block_indices(kind, n, &mut rng, &mut idx)?;
             Ok(idx)
         })
         .collect::<SoResult<Vec<_>>>()?;
@@ -95,19 +94,13 @@ pub fn moving_block_bootstrap(
         ));
     }
 
-    let n_blocks = n - block_len + 1;
+    let kind = TimeBlockKind::MovingBlock { block_len };
     let streams = SoRng::seed(seed).split_streams(n_boot);
     let samples = streams
         .into_par_iter()
         .map(|mut rng| -> SoResult<Vec<usize>> {
             let mut idx = Vec::with_capacity(n);
-            while idx.len() < n {
-                let start = rng.gen_range_usize(n_blocks)?;
-                let take = block_len.min(n - idx.len());
-                for offset in 0..take {
-                    idx.push(start + offset);
-                }
-            }
+            fill_time_block_indices(kind, n, &mut rng, &mut idx)?;
             Ok(idx)
         })
         .collect::<SoResult<Vec<_>>>()?;
@@ -148,26 +141,94 @@ pub fn stationary_bootstrap(
         ));
     }
 
-    let p_restart = 1.0 / avg_block_len;
+    let kind = TimeBlockKind::Stationary { avg_block_len };
     let streams = SoRng::seed(seed).split_streams(n_boot);
     let samples = streams
         .into_par_iter()
         .map(|mut rng| -> SoResult<Vec<usize>> {
             let mut idx = Vec::with_capacity(n);
-            let mut cur = rng.gen_range_usize(n)?;
-            idx.push(cur);
-            for _ in 1..n {
-                if rng.next_f64() < p_restart {
-                    cur = rng.gen_range_usize(n)?;
-                } else {
-                    cur = (cur + 1) % n;
-                }
-                idx.push(cur);
-            }
+            fill_time_block_indices(kind, n, &mut rng, &mut idx)?;
             Ok(idx)
         })
         .collect::<SoResult<Vec<_>>>()?;
     Ok(samples)
+}
+
+/// Evaluate a Rayon-parallel paired time-series [`BootstrapEstimate`] over `series`
+/// governed by a [`ResamplingScheme::TimeBlock`] [`ResamplingPlan`].
+///
+/// Shares the exact same `ResamplingPlan` draws as `so-stats` and `so-reg` producers so
+/// time-series statistics (e.g., lag-1 autocorrelation or AR parameters) can be combined
+/// directly with means or regression coefficients on the same resampled worlds via
+/// [`BootstrapEstimate::try_add`], [`BootstrapEstimate::try_sub`], and
+/// [`BootstrapEstimate::try_lincomb`].
+///
+/// Rejects non-`TimeBlock` plans (to prevent silently applying IID/cluster shuffling to
+/// serially dependent series) and deterministically reports the smallest failing replicate
+/// index $b_{\min}$ if any replicate fails.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `plan.scheme()` is not [`ResamplingScheme::TimeBlock`],
+/// [`SoError::DimensionMismatch`] if `series.len() != plan.n_units()`,
+/// [`SoError::NonFiniteInput`] if `series` contains non-finite values, or propagates the
+/// deterministic first replicate failure.
+pub fn bootstrap_ts_with_plan<F>(
+    plan: &ResamplingPlan,
+    series: &[f64],
+    statistic: F,
+) -> SoResult<BootstrapEstimate>
+where
+    F: Fn(&[f64]) -> SoResult<f64> + Sync,
+{
+    if !matches!(plan.scheme(), ResamplingScheme::TimeBlock(_)) {
+        return Err(SoError::InvalidInput(format!(
+            "bootstrap_ts_with_plan requires a TimeBlock ResamplingPlan, got {:?}",
+            plan.scheme()
+        )));
+    }
+    let m = plan.n_units();
+    if series.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_ts_with_plan series".to_owned(),
+            expected: m,
+            actual: series.len(),
+        });
+    }
+    validate_finite_slice("series", series)?;
+
+    let estimate = statistic(series)?;
+    if !estimate.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_ts_with_plan: statistic returned non-finite value on full series".to_owned(),
+        ));
+    }
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || (Vec::<usize>::with_capacity(m), Vec::<f64>::with_capacity(m)),
+            |(idx_scratch, val_scratch), b| {
+                plan.draw_replicate_indices(b, idx_scratch)?;
+                val_scratch.clear();
+                val_scratch.reserve(idx_scratch.len());
+                for &t in idx_scratch.iter() {
+                    val_scratch.push(series[t]);
+                }
+                let val = statistic(val_scratch)?;
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "bootstrap_ts_with_plan: statistic returned non-finite value".to_owned(),
+                    ));
+                }
+                Ok(val)
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_ts_with_plan", outcomes)?;
+
+    BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, None)
 }
 
 // ============================================================================

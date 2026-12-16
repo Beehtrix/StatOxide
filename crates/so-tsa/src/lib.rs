@@ -4,7 +4,7 @@
 //! bootstrap/SPA/MCS inference for StatOxide.
 //!
 //! `so-tsa` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates
-//! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) plus whitelisted `so-reg`,
+//! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-infer`) plus whitelisted `so-reg`,
 //! with `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero
 //! panics in non-test library code.
 
@@ -40,8 +40,9 @@ pub use arima::{
     SeasonalOrder, ThetaFit, ThetaModel,
 };
 pub use bootstrap_ts::{
-    McsConfig, McsResult, McsStat, SpaConfig, SpaResult, circular_block_bootstrap,
-    model_confidence_set, moving_block_bootstrap, spa_test, stationary_bootstrap,
+    McsConfig, McsResult, McsStat, SpaConfig, SpaResult, bootstrap_ts_with_plan,
+    circular_block_bootstrap, model_confidence_set, moving_block_bootstrap, spa_test,
+    stationary_bootstrap,
 };
 pub use coint::{
     CointRegConfig, CointRegFit, CointTrend, PhillipsOuliarisResult, PoTestType, andrews_bandwidth,

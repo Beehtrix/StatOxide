@@ -185,9 +185,11 @@ pub mod prelude {
 
     #[cfg(feature = "infer")]
     pub use so_infer::{
+        BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus,
         Cr0Restriction, Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation,
         GeneratedColumn, Inference, InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo,
-        Rows, RowsClusterCodes, Sample, StageIdentity, UpstreamPullback,
+        ResamplingPlan, ResamplingScheme, Rows, RowsClusterCodes, Sample, StageIdentity,
+        TimeBlockKind, UpstreamPullback,
     };
 
     #[cfg(feature = "stats")]
@@ -199,16 +201,16 @@ pub mod prelude {
         MultipleTestingMethod, MultipleTestingResult, OddsRatioResult, PermutationKind,
         PropCiMethod, QuantileMethod, RelativeRiskResult, TieMethod, TostResult,
         WilcoxonZeroMethod, adjust_pvalues, anderson_darling_test, anderson_ksamp, anova_oneway,
-        ansari_bradley_test, bootstrap_ci, boxcox_llf, boxcox_transform, bws_test, chatterjee_xi,
-        cohens_kappa, cqr_intervals, cupac_lin_ab_test, cuped_ab_test, describe,
-        differential_entropy, dunnett_test, epps_singleton_2samp, fleiss_kappa,
-        group_sequential_bounds, kendall_tau, kruskal_wallis, lilliefors_test, mann_whitney_u,
-        mean_estimate, mean_generated, meta_analysis, mood_scale_test, msprt_normal,
-        odds_ratio_2x2, pearson_r, permutation_test, proportion_confint, proportions_ztest,
-        relative_risk_2x2, residual_mean_estimate, residual_mean_table, shannon_entropy,
-        shapiro_wilk, somers_d, spearman_r, split_conformal_regression, t_test_1samp, t_test_ind,
-        t_test_rel, tost_ind, tukey_hsd, wilcoxon_signed_rank, yeojohnson_llf,
-        yeojohnson_transform,
+        ansari_bradley_test, bootstrap_ci, bootstrap_mean_with_plan, bootstrap_subgroup_with_plan,
+        bootstrap_with_plan, boxcox_llf, boxcox_transform, bws_test, chatterjee_xi, cohens_kappa,
+        cqr_intervals, cupac_lin_ab_test, cuped_ab_test, describe, differential_entropy,
+        dunnett_test, epps_singleton_2samp, fleiss_kappa, group_sequential_bounds, kendall_tau,
+        kruskal_wallis, lilliefors_test, mann_whitney_u, mean_estimate, mean_generated,
+        meta_analysis, mood_scale_test, msprt_normal, odds_ratio_2x2, pearson_r, permutation_test,
+        proportion_confint, proportions_ztest, relative_risk_2x2, residual_mean_estimate,
+        residual_mean_table, shannon_entropy, shapiro_wilk, somers_d, spearman_r,
+        split_conformal_regression, t_test_1samp, t_test_ind, t_test_rel, tost_ind, tukey_hsd,
+        wilcoxon_signed_rank, yeojohnson_llf, yeojohnson_transform,
     };
 
     #[cfg(feature = "reg")]
@@ -265,14 +267,14 @@ pub mod prelude {
         UnobservedComponentsModel, VarFit, VarForecast, VarLagScore, VarModel, VarOrderSelection,
         VarTrend, VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
         ZivotAndrewsResult, acf, adf_test, andrews_bandwidth, arch_lm_test, bds_test,
-        bipower_variation, bk_filter, bns_jump_test, box_pierce_test, burg, ccf, cf_filter,
-        circular_block_bootstrap, classical_decompose, df_gls_test, engle_granger_test, fit_ccr,
-        fit_dols, fit_fmols, hamilton_filter, hp_filter, johansen_test, kalman_filter,
-        kalman_smoother, kpss_test, ljung_box_test, model_confidence_set, moving_block_bootstrap,
-        mstl_decompose, pacf, periodogram, phillips_ouliaris_test, phillips_perron_test,
-        realized_kernel, realized_variance, select_var_order, simulation_smoother, spa_test,
-        stationary_bootstrap, stl_decompose, variance_ratio_test, welch_psd, yule_walker,
-        zivot_andrews_test,
+        bipower_variation, bk_filter, bns_jump_test, bootstrap_ts_with_plan, box_pierce_test, burg,
+        ccf, cf_filter, circular_block_bootstrap, classical_decompose, df_gls_test,
+        engle_granger_test, fit_ccr, fit_dols, fit_fmols, hamilton_filter, hp_filter,
+        johansen_test, kalman_filter, kalman_smoother, kpss_test, ljung_box_test,
+        model_confidence_set, moving_block_bootstrap, mstl_decompose, pacf, periodogram,
+        phillips_ouliaris_test, phillips_perron_test, realized_kernel, realized_variance,
+        select_var_order, simulation_smoother, spa_test, stationary_bootstrap, stl_decompose,
+        variance_ratio_test, welch_psd, yule_walker, zivot_andrews_test,
     };
 
     #[cfg(feature = "learners")]
