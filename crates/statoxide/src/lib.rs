@@ -187,9 +187,9 @@ pub mod prelude {
     pub use so_infer::{
         BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus,
         Cr0Restriction, Cr0RestrictionKind, DenominatorCheck, Estimate, Explanation,
-        GeneratedColumn, Inference, InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo,
-        ResamplingPlan, ResamplingScheme, Rows, RowsClusterCodes, Sample, StageIdentity,
-        TimeBlockKind, UpstreamPullback,
+        GeneratedColumn, HacBandwidth, HacSpec, Inference, InferenceRequest, InferenceStatus,
+        InferenceVcov, LeafInfo, ResamplingPlan, ResamplingScheme, Rows, RowsClusterCodes, Sample,
+        StageIdentity, TimeBlockKind, UpstreamPullback,
     };
 
     #[cfg(feature = "stats")]

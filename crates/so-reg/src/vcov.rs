@@ -4,13 +4,14 @@
 //! covariance and inference engine.
 
 use std::collections::BTreeMap;
-use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::f64::consts::FRAC_1_SQRT_2;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
     HacKernel, SoError, SoResult, SoRng, VcovKind, validate_finite_slice, validate_non_empty,
 };
+use so_infer::hac_kernel_weight;
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
     group_sum_rows, validate_finite_mat,
@@ -107,40 +108,65 @@ impl<'a> VcovRequest<'a> {
     }
 }
 
-/// Evaluate HAC lag kernel weight $k(z)$ at normalized lag ratio $z = \ell / b \ge 0$.
-fn hac_kernel_weight(kernel: HacKernel, z: f64) -> f64 {
-    let az = z.abs();
-    match kernel {
-        HacKernel::Bartlett => {
-            if az < 1.0 {
-                1.0 - az
-            } else {
-                0.0
-            }
-        }
-        HacKernel::Parzen => {
-            if az <= 0.5 {
-                1.0 - 6.0 * az * az + 6.0 * az * az * az
-            } else if az <= 1.0 {
-                let om = 1.0 - az;
-                2.0 * om * om * om
-            } else {
-                0.0
-            }
-        }
-        HacKernel::QuadraticSpectral => {
-            if az <= 1e-12 {
-                1.0
-            } else {
-                let x = 1.2 * PI * az;
-                let term = x.sin() / x - x.cos();
-                3.0 * term / (x * x)
-            }
-        }
+/// Exact 0-ULP decomposition of finite nonzero `v` into `(mantissa, exp)` with
+/// `|mantissa| in [1.0, 2.0)` and `v == mantissa * 2^exp` (handles normal and subnormal values).
+#[inline]
+fn split_pow2(v: f64) -> (f64, i32) {
+    debug_assert!(v.is_finite() && v != 0.0);
+    if v.abs() >= f64::MIN_POSITIVE {
+        let bits = v.to_bits();
+        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
+        let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52);
+        (f64::from_bits(mant_bits), exp)
+    } else {
+        let v_norm = v * ((1_u64 << 54) as f64);
+        let bits = v_norm.to_bits();
+        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 - 54;
+        let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52);
+        (f64::from_bits(mant_bits), exp)
     }
 }
 
-/// Andrews (1991) AR(1) plug-in automatic bandwidth $b^*$ for Bartlett, Parzen, and QS kernels.
+/// Exact power-of-two scale `(2^e, e)` for finite positive `v` (normal or subnormal)
+/// so that `v / 2^e` lies in `[1.0, 2.0)` with 0-ULP mantissa shift.
+#[inline]
+fn exact_pow2_scale_exp(v: f64) -> (f64, i32) {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        let bits = v.to_bits();
+        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
+        (f64::from_bits(bits & 0x7ff0_0000_0000_0000), exp)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        let exp = (highest_bit as i32) - 1074;
+        (f64::from_bits(1_u64 << highest_bit), exp)
+    }
+}
+
+/// Multiply finite `x` by `2^exp` (`exp <= 0`), saturating cleanly to `0.0` below `2^-1074`.
+#[inline]
+fn scale_pow2_down(x: f64, exp: i32) -> f64 {
+    debug_assert!(exp <= 0);
+    if x == 0.0 || exp == 0 {
+        return x;
+    }
+    let (m, e) = split_pow2(x);
+    let total = e + exp;
+    if total >= -1022 {
+        let bits = (m.to_bits() & 0x800f_ffff_ffff_ffff) | (((total + 1023) as u64) << 52);
+        f64::from_bits(bits)
+    } else if total >= -1074 {
+        let shift = (total + 1074) as u32;
+        m * f64::from_bits(1_u64 << shift)
+    } else {
+        0.0_f64.copysign(m)
+    }
+}
+
+/// Scale-equivariant Andrews (1991) AR(1) plug-in automatic bandwidth $b^*$ for Bartlett,
+/// Parzen, and QS kernels using exact power-of-two column equilibration so scores across
+/// the full binary64 range (`1e-250..1e250`) never underflow `sigma^4` or hit scale floors.
 fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
     let n = scores.nrows();
     let p = scores.ncols();
@@ -148,28 +174,63 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
         return 0.0;
     }
 
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
+    let mut col_stats: Vec<(f64, f64, i32)> = Vec::with_capacity(p);
+    let mut max_sigma_exp = i32::MIN;
 
     for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for t in 0..n {
+            max_abs = max_abs.max(scores[(t, j)].abs());
+        }
+        if max_abs == 0.0 || !max_abs.is_finite() {
+            continue;
+        }
+        let (col_scale, col_exp) = exact_pow2_scale_exp(max_abs);
+
         let mut s_xy = 0.0_f64;
         let mut s_xx = 0.0_f64;
         for t in 1..n {
-            let prev = scores[(t - 1, j)];
-            let curr = scores[(t, j)];
+            let prev = scores[(t - 1, j)] / col_scale;
+            let curr = scores[(t, j)] / col_scale;
             s_xy += prev * curr;
             s_xx += prev * prev;
         }
-        if s_xx <= 1e-24 {
+        if s_xx <= 0.0 || !s_xx.is_finite() || !s_xy.is_finite() {
             continue;
         }
         let rho = (s_xy / s_xx).clamp(-0.97, 0.97);
-        let mut rss = 0.0_f64;
+        let mut rss_norm = 0.0_f64;
         for t in 1..n {
-            let err = scores[(t, j)] - rho * scores[(t - 1, j)];
-            rss += err * err;
+            let prev = scores[(t - 1, j)] / col_scale;
+            let curr = scores[(t, j)] / col_scale;
+            let err = curr - rho * prev;
+            rss_norm += err * err;
         }
-        let sigma2 = rss / ((n - 1) as f64);
+        let sigma2_norm = rss_norm / ((n - 1) as f64);
+        if sigma2_norm <= 0.0 || !sigma2_norm.is_finite() {
+            continue;
+        }
+        let (sig_m, sig_e_rel) = split_pow2(sigma2_norm.sqrt());
+        let total_exp = col_exp + sig_e_rel;
+        if total_exp > max_sigma_exp {
+            max_sigma_exp = total_exp;
+        }
+        col_stats.push((rho, sig_m, total_exp));
+    }
+
+    if col_stats.is_empty() {
+        return 0.0;
+    }
+
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for &(rho, sig_m, total_exp) in &col_stats {
+        let delta_exp = total_exp - max_sigma_exp;
+        if delta_exp < -270 {
+            continue;
+        }
+        let sig_rel = scale_pow2_down(sig_m, delta_exp);
+        let sigma2 = sig_rel * sig_rel;
         let sigma4 = sigma2 * sigma2;
         let om_rho = 1.0 - rho;
         let op_rho = 1.0 + rho;
@@ -214,11 +275,11 @@ fn compute_hac_meat(scores: MatRef<'_, f64>, kernel: HacKernel, lags: Option<usi
         Some(0) => return meat,
         Some(l) => {
             let l_eff = l.min(n.saturating_sub(1));
-            let b = match kernel {
-                HacKernel::QuadraticSpectral => l_eff as f64,
-                HacKernel::Bartlett | HacKernel::Parzen => (l_eff + 1) as f64,
-            };
-            (b, l_eff)
+            match kernel {
+                // Full-series summation 1..=n-1 preserves Bochner PSD & matches R `sandwich::kernHAC`.
+                HacKernel::QuadraticSpectral => (l_eff as f64, n.saturating_sub(1)),
+                HacKernel::Bartlett | HacKernel::Parzen => ((l_eff + 1) as f64, l_eff),
+            }
         }
         None => {
             let b = andrews_ar1_bandwidth(scores, kernel);
@@ -239,7 +300,7 @@ fn compute_hac_meat(scores: MatRef<'_, f64>, kernel: HacKernel, lags: Option<usi
 
     for lag in 1..=max_lag {
         let w = hac_kernel_weight(kernel, (lag as f64) / bw);
-        if w.abs() <= 1e-15 {
+        if w == 0.0 {
             continue;
         }
         for i in 0..p {
@@ -1151,4 +1212,119 @@ pub fn wild_cluster_bootstrap(
         n_boot: config.n_boot,
         n_clusters,
     })
+}
+
+#[cfg(test)]
+mod hac_regression_tests {
+    use super::*;
+
+    #[test]
+    fn bug_hac1_quadratic_spectral_fixed_lags_sums_full_series_and_stays_psd() {
+        let n = 60usize;
+        let mut rng = SoRng::seed(202_604);
+        let mut s = Mat::<f64>::zeros(n, 2);
+        let mut a = 0.0_f64;
+        let mut b = 0.0_f64;
+        for t in 0..n {
+            a = 0.7 * a + rng.standard_normal();
+            b = -0.6 * b + 0.4 * a + rng.standard_normal();
+            s[(t, 0)] = a;
+            s[(t, 1)] = b;
+        }
+
+        let meat = compute_hac_meat(s.as_ref(), HacKernel::QuadraticSpectral, Some(4));
+
+        // Independently accumulate full-series 1..=n-1 QS meat with bw = 4.0.
+        let mut expected = gram_xtx(s.as_ref());
+        for lag in 1..n {
+            let w = hac_kernel_weight(HacKernel::QuadraticSpectral, (lag as f64) / 4.0);
+            for i in 0..2 {
+                for j in i..2 {
+                    let mut g_ij = 0.0;
+                    let mut g_ji = 0.0;
+                    for t in lag..n {
+                        g_ij += s[(t, i)] * s[(t - lag, j)];
+                        g_ji += s[(t, j)] * s[(t - lag, i)];
+                    }
+                    let c = w * (g_ij + g_ji);
+                    expected[(i, j)] += c;
+                    if i != j {
+                        expected[(j, i)] += c;
+                    }
+                }
+            }
+        }
+        // Verify truncated L=4 sum would disagree noticeably while fixed meat matches full 1..=n-1!
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(
+                    (meat[(i, j)] - expected[(i, j)]).abs() < 1e-12,
+                    "QS fixed-lags meat({i},{j}) mismatch: got {}, expected {}",
+                    meat[(i, j)],
+                    expected[(i, j)]
+                );
+            }
+        }
+        // Bochner PSD check: all eigenvalues non-negative.
+        let eig = SymEigSolver::factor(meat.as_ref()).expect("symeig");
+        assert!(eig.eigenvalues().iter().all(|&lam| lam >= -1e-12));
+    }
+
+    #[test]
+    fn bug_hac2_andrews_ar1_bandwidth_scale_equivariant_across_binary64_range() {
+        let n = 60usize;
+        let mut rng = SoRng::seed(202_605);
+        let mut base = Mat::<f64>::zeros(n, 2);
+        let mut u0 = 0.0_f64;
+        let mut u1 = 0.0_f64;
+        for t in 0..n {
+            u0 = 0.65 * u0 + rng.standard_normal();
+            u1 = 0.50 * u1 + rng.standard_normal();
+            base[(t, 0)] = u0;
+            base[(t, 1)] = 0.5 * u1;
+        }
+
+        for kernel in [
+            HacKernel::Bartlett,
+            HacKernel::Parzen,
+            HacKernel::QuadraticSpectral,
+        ] {
+            let bw_ref = andrews_ar1_bandwidth(base.as_ref(), kernel);
+            assert!(bw_ref > 0.5, "expected positive reference bw, got {bw_ref}");
+
+            for scale in [1e-200_f64, 1e-90, 1e-15, 1e15, 1e90, 1e200] {
+                let scaled = Mat::from_fn(n, 2, |i, j| base[(i, j)] * scale);
+                let bw_sc = andrews_ar1_bandwidth(scaled.as_ref(), kernel);
+                assert!(
+                    (bw_sc - bw_ref).abs() <= 1e-12 * bw_ref,
+                    "kernel={kernel:?}, scale={scale:e}: bw_sc={bw_sc} != bw_ref={bw_ref}"
+                );
+            }
+        }
+
+        // End-to-end compute_sandwich_vcov with auto QS across 1e-90..1e90 (where variance fits f64).
+        let bread = Mat::from_fn(2, 2, |i, j| if i == j { 1.0 } else { 0.0 });
+        let req = VcovRequest::new(
+            VcovKind::HAC {
+                kernel: HacKernel::QuadraticSpectral,
+                lags: None,
+            },
+            (n - 2) as f64,
+        );
+        let v_ref = compute_sandwich_vcov(bread.as_ref(), base.as_ref(), &req).expect("v_ref");
+        for scale in [1e-90_f64, 1e-15, 1e15, 1e90] {
+            let scaled = Mat::from_fn(n, 2, |i, j| base[(i, j)] * scale);
+            let v_sc = compute_sandwich_vcov(bread.as_ref(), scaled.as_ref(), &req).expect("v_sc");
+            for i in 0..2 {
+                for j in 0..2 {
+                    let unscaled = (v_sc[(i, j)] / scale) / scale;
+                    assert!(
+                        (unscaled - v_ref[(i, j)]).abs() <= 1e-12 * v_ref[(i, j)].abs().max(1.0),
+                        "scale={scale:e} vcov({i},{j}): got {unscaled}, expected {}",
+                        v_ref[(i, j)]
+                    );
+                }
+            }
+        }
+    }
 }

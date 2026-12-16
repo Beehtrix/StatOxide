@@ -54,6 +54,8 @@ fn vcov_str(vcov: InferenceVcov) -> &'static str {
     match vcov {
         InferenceVcov::Hc0 => "hc0",
         InferenceVcov::Cr0 => "cr0",
+        InferenceVcov::Hac(_) => "hac",
+        InferenceVcov::DriscollKraay(_) => "driscoll_kraay",
     }
 }
 

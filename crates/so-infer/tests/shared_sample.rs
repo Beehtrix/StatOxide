@@ -393,10 +393,6 @@ fn invalid_sample() {
             groups: 4,
             small_sample_correction: true,
         },
-        VcovKind::HAC {
-            kernel: HacKernel::Bartlett,
-            lags: None,
-        },
         VcovKind::Bootstrap {
             n_boot: 99,
             seed: 1,
@@ -421,6 +417,36 @@ fn invalid_sample() {
         .unwrap()
         .vcov,
         InferenceVcov::Cr0
+    );
+    assert_eq!(
+        InferenceRequest::from_vcov_kind(VcovKind::HAC {
+            kernel: HacKernel::Bartlett,
+            lags: Some(4),
+        })
+        .unwrap()
+        .vcov,
+        InferenceVcov::Hac(so_infer::HacSpec::newey_west(4))
+    );
+    assert_eq!(
+        InferenceRequest::from_vcov_kind(VcovKind::HAC {
+            kernel: HacKernel::QuadraticSpectral,
+            lags: None,
+        })
+        .unwrap()
+        .vcov,
+        InferenceVcov::Hac(so_infer::HacSpec::andrews(HacKernel::QuadraticSpectral))
+    );
+    assert_eq!(
+        InferenceRequest::from_vcov_kind(VcovKind::DriscollKraay { lags: Some(3) })
+            .unwrap()
+            .vcov,
+        InferenceVcov::DriscollKraay(so_infer::HacSpec::newey_west(3))
+    );
+    assert_eq!(
+        InferenceRequest::from_vcov_kind(VcovKind::DriscollKraay { lags: None })
+            .unwrap()
+            .vcov,
+        InferenceVcov::DriscollKraay(so_infer::HacSpec::andrews(HacKernel::Bartlett))
     );
 
     let hc0 = InferenceRequest::new(InferenceVcov::Hc0);

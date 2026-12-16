@@ -2,24 +2,107 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
 
-use so_core::{ConfInt, SoError, SoResult, VcovKind};
+use so_core::{ConfInt, HacKernel, SoError, SoResult, VcovKind};
 use so_linalg::dd_add_with_err;
 use so_special::{erfc, log_norm_sf, ndtri_exp, norm_isf};
 
 use crate::estimate::{EstimateInner, LeafInfo};
-use crate::reduce::{ClusterScratch, reduce_se_inner, validate_design_inner};
+use crate::reduce::{
+    ClusterScratch, HacReductionMeta, reduce_se_inner, reduce_se_with_meta, validate_design_inner,
+};
 
 const REFERENCE_LAW: &str = "asymptotic normal (pointwise, two-sided, first-order)";
 const CORRECTION_HC0: &str = "none (raw HC0; no finite-sample adjustment)";
 const CORRECTION_CR0: &str = "none (raw one-way CR0; no finite-sample adjustment)";
+const CORRECTION_HAC: &str = "none (raw HAC; no finite-sample adjustment)";
+const CORRECTION_DRISCOLL_KRAAY: &str = "none (raw Driscoll-Kraay; no finite-sample adjustment)";
+
+/// Bandwidth / lag-truncation rule for composable HAC and Driscoll–Kraay inference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HacBandwidth {
+    /// Integer lag cutoff `0 <= L < T`.
+    ///
+    /// - `Bartlett` / `Parzen`: sums lags `1..=L` with bandwidth `b = (L + 1) as f64`
+    ///   (matching `statsmodels` `maxlags=L` and R `sandwich::NeweyWest(lag=L, prewhite=FALSE, adjust=FALSE)`).
+    /// - `QuadraticSpectral`: uses bandwidth `b = L as f64` (`L == 0` reduces to `HC0`/`CR0`)
+    ///   and sums across all observable lags `1..=T-1` so Bochner positive-semidefiniteness is preserved.
+    FixedLags(usize),
+    /// Real positive bandwidth `b > 0.0` (`k(l / b)` summed across `1..=min(floor(b), T-1)` for
+    /// `Bartlett`/`Parzen` and `1..=T-1` for `QuadraticSpectral`; matches R `sandwich::kernHAC(bw=b)`).
+    FixedBandwidth(f64),
+    /// Newey & West (1994) plug-in nonparametric lag selection on the 1D target contribution series
+    /// (`prewhite = false`; matches R `sandwich::NeweyWest(..., lag=NULL, prewhite=FALSE, adjust=FALSE)`).
+    AutoNeweyWest1994,
+    /// Andrews (1991) AR(1) plug-in optimal bandwidth on the 1D target contribution series
+    /// (`prewhite = false`; matches R `sandwich::bwAndrews(..., approx="AR(1)", prewhite=0)`).
+    AutoAndrews1991,
+}
+
+/// Kernel and bandwidth specification for composable HAC and Driscoll–Kraay variance estimation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HacSpec {
+    /// Lag weighting kernel (`Bartlett`, `Parzen`, or `QuadraticSpectral`).
+    pub kernel: HacKernel,
+    /// Lag truncation cutoff or automatic bandwidth selection rule.
+    pub bandwidth: HacBandwidth,
+}
+
+impl HacSpec {
+    /// Construct a fixed-lag Newey–West (`Bartlett`) specification (`0 <= lags < T`).
+    #[inline]
+    #[must_use]
+    pub const fn newey_west(lags: usize) -> Self {
+        Self {
+            kernel: HacKernel::Bartlett,
+            bandwidth: HacBandwidth::FixedLags(lags),
+        }
+    }
+
+    /// Construct a Newey–West (1994) automatic (`Bartlett`) specification.
+    #[inline]
+    #[must_use]
+    pub const fn newey_west_auto() -> Self {
+        Self {
+            kernel: HacKernel::Bartlett,
+            bandwidth: HacBandwidth::AutoNeweyWest1994,
+        }
+    }
+
+    /// Construct an Andrews (1991) AR(1) automatic bandwidth specification for `kernel`.
+    #[inline]
+    #[must_use]
+    pub const fn andrews(kernel: HacKernel) -> Self {
+        Self {
+            kernel,
+            bandwidth: HacBandwidth::AutoAndrews1991,
+        }
+    }
+
+    /// Construct a fixed continuous bandwidth specification (`bandwidth > 0.0`) for `kernel`.
+    #[inline]
+    #[must_use]
+    pub const fn with_bandwidth(kernel: HacKernel, bandwidth: f64) -> Self {
+        Self {
+            kernel,
+            bandwidth: HacBandwidth::FixedBandwidth(bandwidth),
+        }
+    }
+}
 
 /// Supported variance designs for first-order inference on an [`crate::Estimate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InferenceVcov {
     /// White (1980) heteroskedasticity-consistent variance (`HC0`), no small-sample scaling.
     Hc0,
     /// One-way cluster-robust variance (`CR0`), no small-sample scaling.
     Cr0,
+    /// Composable 1D heteroskedasticity- and autocorrelation-consistent variance (`HAC`)
+    /// over a regular contiguous root [`crate::Sample::with_time_axis`] with unique timestamps.
+    Hac(HacSpec),
+    /// Composable panel Driscoll–Kraay variance aggregating root contributions by calendar
+    /// period on a regular contiguous root [`crate::Sample::with_time_axis`] before applying
+    /// HAC kernel weighting across calendar lags.
+    DriscollKraay(HacSpec),
 }
 
 impl InferenceVcov {
@@ -30,6 +113,8 @@ impl InferenceVcov {
         match self {
             Self::Hc0 => "HC0",
             Self::Cr0 => "CR0",
+            Self::Hac(_) => "HAC",
+            Self::DriscollKraay(_) => "Driscoll-Kraay",
         }
     }
 }
@@ -38,7 +123,7 @@ impl InferenceVcov {
 /// for [`crate::Estimate::infer`] and [`crate::Estimate::explain`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InferenceRequest {
-    /// Requested variance estimator (`Hc0` or `Cr0`).
+    /// Requested variance estimator (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`).
     pub vcov: InferenceVcov,
     /// Two-sided significance level in `(0, 1)` (default `0.05`).
     pub alpha: f64,
@@ -62,11 +147,14 @@ impl InferenceRequest {
     /// unsupported covariance modes (including finite-sample corrected clustering).
     ///
     /// Never interprets `VcovKind::Clustered.groups` as a cluster membership vector.
+    /// Maps `VcovKind::HAC { kernel, lags }` and `VcovKind::DriscollKraay { lags }` (`Bartlett`)
+    /// using `FixedLags(l)` for `Some(l)` and `AutoAndrews1991` for `None`.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::UnsupportedOperation`] for any variant other than `VcovKind::HC0`
-    /// or `VcovKind::Clustered { small_sample_correction: false, .. }`.
+    /// Returns [`SoError::UnsupportedOperation`] for any variant other than `VcovKind::HC0`,
+    /// `VcovKind::Clustered { small_sample_correction: false, .. }`, `VcovKind::HAC`, or
+    /// `VcovKind::DriscollKraay`.
     pub fn from_vcov_kind(kind: VcovKind) -> SoResult<Self> {
         match kind {
             VcovKind::HC0 => Ok(Self::new(InferenceVcov::Hc0)),
@@ -74,8 +162,25 @@ impl InferenceRequest {
                 small_sample_correction: false,
                 ..
             } => Ok(Self::new(InferenceVcov::Cr0)),
+            VcovKind::HAC { kernel, lags } => {
+                let bandwidth = match lags {
+                    Some(l) => HacBandwidth::FixedLags(l),
+                    None => HacBandwidth::AutoAndrews1991,
+                };
+                Ok(Self::new(InferenceVcov::Hac(HacSpec { kernel, bandwidth })))
+            }
+            VcovKind::DriscollKraay { lags } => {
+                let bandwidth = match lags {
+                    Some(l) => HacBandwidth::FixedLags(l),
+                    None => HacBandwidth::AutoAndrews1991,
+                };
+                Ok(Self::new(InferenceVcov::DriscollKraay(HacSpec {
+                    kernel: HacKernel::Bartlett,
+                    bandwidth,
+                })))
+            }
             other => Err(SoError::UnsupportedOperation(format!(
-                "so-infer supports only raw HC0 and uncorrected one-way CR0; got {other}"
+                "so-infer supports raw HC0, uncorrected one-way CR0, HAC, and Driscoll-Kraay; got {other}"
             ))),
         }
     }
@@ -157,7 +262,7 @@ pub struct Inference {
     pub alpha: f64,
     /// Requested point null $h_0$.
     pub null: f64,
-    /// Requested variance design (`Hc0` or `Cr0`).
+    /// Requested variance design (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`).
     pub vcov: InferenceVcov,
     /// Reference asymptotic law string.
     pub reference_law: &'static str,
@@ -191,7 +296,7 @@ pub struct Explanation {
     pub union_support_len: usize,
     /// Number of distinct root clusters represented on the union support, when clusters exist.
     pub union_active_clusters: Option<usize>,
-    /// Finite-sample correction policy applied (`none` for raw HC0 and raw CR0).
+    /// Finite-sample correction policy applied (`none` for raw HC0, CR0, HAC, and Driscoll–Kraay).
     pub correction_policy: &'static str,
     /// Reference asymptotic law string.
     pub reference_law: &'static str,
@@ -332,6 +437,7 @@ fn compute_z_statistic(
 struct EvaluatedInference {
     inference: Inference,
     union_active_clusters: Option<usize>,
+    hac_meta: Option<HacReductionMeta>,
 }
 
 fn evaluate_inference(
@@ -377,10 +483,11 @@ fn evaluate_inference(
                 diagnostics,
             },
             union_active_clusters,
+            hac_meta: None,
         });
     }
 
-    let se = reduce_se_inner(inner, req.vcov, &mut scratch)?;
+    let (se, hac_meta) = reduce_se_with_meta(inner, req.vcov, &mut scratch)?;
     let inference = finish_inference_from_se_validated(
         inner.value(),
         inner.value_lo(),
@@ -395,6 +502,7 @@ fn evaluate_inference(
     Ok(EvaluatedInference {
         inference,
         union_active_clusters,
+        hac_meta,
     })
 }
 
@@ -628,6 +736,8 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
     let correction_policy = match req.vcov {
         InferenceVcov::Hc0 => CORRECTION_HC0,
         InferenceVcov::Cr0 => CORRECTION_CR0,
+        InferenceVcov::Hac(_) => CORRECTION_HAC,
+        InferenceVcov::DriscollKraay(_) => CORRECTION_DRISCOLL_KRAAY,
     };
 
     let mut checked_inputs = vec![
@@ -645,11 +755,55 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
             req.null
         ),
     ];
-    if req.vcov == InferenceVcov::Cr0 {
-        checked_inputs.push(format!(
-            "one-way cluster labels verified: >= 2 active clusters per participating leaf and {} active clusters on union support",
-            union_active_clusters.unwrap_or(0)
-        ));
+    match req.vcov {
+        InferenceVcov::Hc0 => {}
+        InferenceVcov::Cr0 => {
+            checked_inputs.push(format!(
+                "one-way cluster labels verified: >= 2 active clusters per participating leaf and {} active clusters on union support",
+                union_active_clusters.unwrap_or(0)
+            ));
+        }
+        InferenceVcov::Hac(spec) => {
+            if let Some(meta) = evaluated.hac_meta {
+                checked_inputs.push(format!(
+                    "regular contiguous root TimeAxis verified: T = {} distinct periods (unique timestamps); HAC kernel = {}, bandwidth = {:?} (resolved bw = {:.6}, max_lag = {})",
+                    meta.time_periods, spec.kernel, spec.bandwidth, meta.resolved_bandwidth, meta.resolved_max_lag
+                ));
+            } else {
+                let t_periods = inner
+                    .sample()
+                    .time_axis_index()
+                    .map_or(0, |ta| ta.n_periods);
+                checked_inputs.push(format!(
+                    "regular contiguous root TimeAxis verified: T = {t_periods} distinct periods (unique timestamps); HAC kernel = {}, bandwidth = {:?}",
+                    spec.kernel, spec.bandwidth
+                ));
+            }
+        }
+        InferenceVcov::DriscollKraay(spec) => {
+            if let Some(meta) = evaluated.hac_meta {
+                checked_inputs.push(format!(
+                    "regular contiguous root TimeAxis verified: T = {} distinct calendar periods aggregated from N = {} panel rows; Driscoll-Kraay kernel = {}, bandwidth = {:?} (resolved bw = {:.6}, max_lag = {})",
+                    meta.time_periods,
+                    inner.sample().n_units(),
+                    spec.kernel,
+                    spec.bandwidth,
+                    meta.resolved_bandwidth,
+                    meta.resolved_max_lag
+                ));
+            } else {
+                let t_periods = inner
+                    .sample()
+                    .time_axis_index()
+                    .map_or(0, |ta| ta.n_periods);
+                checked_inputs.push(format!(
+                    "regular contiguous root TimeAxis verified: T = {t_periods} distinct calendar periods aggregated from N = {} panel rows; Driscoll-Kraay kernel = {}, bandwidth = {:?}",
+                    inner.sample().n_units(),
+                    spec.kernel,
+                    spec.bandwidth
+                ));
+            }
+        }
     }
     if !denominator_checks.is_empty() {
         checked_inputs.push(format!(
@@ -666,12 +820,22 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
     match req.vcov {
         InferenceVcov::Hc0 => {
             assumptions.push(
-                "independent sampling units with finite second moments (HC0 ignores any within-cluster correlation)".to_owned(),
+                "independent sampling units with finite second moments (HC0 ignores any within-cluster or serial correlation)".to_owned(),
             );
         }
         InferenceVcov::Cr0 => {
             assumptions.push(
                 "independent clusters with arbitrary within-cluster dependence, many-cluster CLT approximation, and no single dominant cluster".to_owned(),
+            );
+        }
+        InferenceVcov::Hac(_) => {
+            assumptions.push(
+                "weakly stationary time-series contributions with summable mixing decay and adequate sample length T for kernel lag weighting".to_owned(),
+            );
+        }
+        InferenceVcov::DriscollKraay(_) => {
+            assumptions.push(
+                "large-T panel asymptotics with arbitrary cross-sectional dependence within calendar periods and weakly dependent serial dynamics across periods".to_owned(),
             );
         }
     }

@@ -13,13 +13,87 @@ pub(crate) struct ClusterIndex {
     pub(crate) n_clusters: usize,
 }
 
+/// Cached chronological time-axis index aligned to root sample order.
+#[derive(Clone)]
+pub(crate) struct TimeAxisIndex {
+    pub(crate) timestamps: Box<[i64]>,
+    /// Stable chronological permutation `t -> root_idx` sorting by `timestamps[root_idx]`.
+    pub(crate) sorted_root_order: Box<[usize]>,
+    /// `true` iff at least two root units share the same timestamp.
+    pub(crate) has_duplicates: bool,
+    /// `true` iff there are `n_periods >= 2` distinct timestamps with constant positive step.
+    pub(crate) is_regular_distinct_grid: bool,
+    /// Dense chronological period code `0..n_periods` aligned to root unit order.
+    pub(crate) period_codes: Box<[usize]>,
+    /// Number of distinct calendar timestamps $T_{\text{distinct}}$.
+    pub(crate) n_periods: usize,
+}
+
+impl TimeAxisIndex {
+    fn build(timestamps: &[i64]) -> Self {
+        let n = timestamps.len();
+        let mut sorted_root_order: Vec<usize> = (0..n).collect();
+        sorted_root_order.sort_by_key(|&r| timestamps[r]);
+
+        let mut period_codes = vec![0usize; n];
+        let mut has_duplicates = false;
+        let mut n_periods = 0usize;
+        let mut first_step: Option<i128> = None;
+        let mut all_steps_equal = true;
+
+        if let Some(&first_root) = sorted_root_order.first() {
+            let mut prev_ts = timestamps[first_root];
+            period_codes[first_root] = 0;
+            n_periods = 1;
+
+            for &root_idx in &sorted_root_order[1..] {
+                let ts = timestamps[root_idx];
+                if ts == prev_ts {
+                    has_duplicates = true;
+                    period_codes[root_idx] = n_periods - 1;
+                } else {
+                    let step = i128::from(ts) - i128::from(prev_ts);
+                    match first_step {
+                        None => {
+                            if step <= 0 {
+                                all_steps_equal = false;
+                            }
+                            first_step = Some(step);
+                        }
+                        Some(expected) => {
+                            if step != expected {
+                                all_steps_equal = false;
+                            }
+                        }
+                    }
+                    period_codes[root_idx] = n_periods;
+                    n_periods += 1;
+                    prev_ts = ts;
+                }
+            }
+        }
+
+        let is_regular_distinct_grid =
+            n_periods >= 2 && all_steps_equal && first_step.is_some_and(|s| s > 0);
+
+        Self {
+            timestamps: timestamps.to_vec().into_boxed_slice(),
+            sorted_root_order: sorted_root_order.into_boxed_slice(),
+            has_duplicates,
+            is_regular_distinct_grid,
+            period_codes: period_codes.into_boxed_slice(),
+            n_periods,
+        }
+    }
+}
+
 /// Immutable root sample backing storage; allocation address defines private root identity.
 #[derive(Clone)]
 pub(crate) struct SampleInner {
     unit_ids: Box<[i64]>,
     id_to_root: HashMap<i64, usize>,
     clusters: Option<ClusterIndex>,
-    time_axis: Option<Box<[i64]>>,
+    time_axis: Option<TimeAxisIndex>,
 }
 
 impl SampleInner {
@@ -40,7 +114,12 @@ impl SampleInner {
 
     #[inline]
     pub(crate) fn time_axis(&self) -> Option<&[i64]> {
-        self.time_axis.as_deref()
+        self.time_axis.as_ref().map(|ta| ta.timestamps.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn time_axis_index(&self) -> Option<&TimeAxisIndex> {
+        self.time_axis.as_ref()
     }
 
     /// Count the number of distinct root clusters represented among `root_indices`.
@@ -188,7 +267,7 @@ impl Sample {
             Ok(owned) => owned,
             Err(shared) => (*shared).clone(),
         };
-        inner.time_axis = Some(timestamps.to_vec().into_boxed_slice());
+        inner.time_axis = Some(TimeAxisIndex::build(timestamps));
         Ok(Self {
             inner: Arc::new(inner),
         })

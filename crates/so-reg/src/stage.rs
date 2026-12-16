@@ -577,12 +577,18 @@ impl Cr0TileAccumulator {
 
 /// Shared multi-RHS QR streaming HC0/CR0 standard-error reduction used by both
 /// `OlsStageFactor::Qr` and `LogitStageInner`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchTileVcov {
+    Hc0,
+    Cr0,
+}
+
 fn qr_batch_se(
     qr: &ColPivQrSolver,
     directions: MatRef<'_, f64>,
     residuals: &[f64],
     fit_rows: &Rows,
-    vcov: InferenceVcov,
+    vcov: BatchTileVcov,
     n_clusters: usize,
     caller: &str,
 ) -> SoResult<Vec<f64>> {
@@ -591,7 +597,7 @@ fn qr_batch_se(
     let max_tile = k_total.min(QR_TILE_COLS);
     let mut z_buf = Mat::<f64>::zeros(m, max_tile);
     let mut cr0_acc =
-        (vcov == InferenceVcov::Cr0).then(|| Cr0TileAccumulator::new(n_clusters, max_tile));
+        (vcov == BatchTileVcov::Cr0).then(|| Cr0TileAccumulator::new(n_clusters, max_tile));
     let mut se_out = vec![0.0_f64; k_total];
 
     let mut k0 = 0;
@@ -600,7 +606,7 @@ fn qr_batch_se(
         let tile_dirs = directions.subcols(k0, k_tile);
         qr.solve_x_xtx_inv_contrasts(tile_dirs, z_buf.as_mut().subcols_mut(0, k_tile))?;
         match vcov {
-            InferenceVcov::Hc0 => {
+            BatchTileVcov::Hc0 => {
                 for k in 0..k_tile {
                     let z_col = z_buf.col(k);
                     let mut hypot = OnlineScaledHypot::default();
@@ -611,7 +617,7 @@ fn qr_batch_se(
                     se_out[k0 + k] = hypot.finish()?;
                 }
             }
-            InferenceVcov::Cr0 => {
+            BatchTileVcov::Cr0 => {
                 let acc = cr0_acc.as_mut().ok_or_else(|| {
                     SoError::InvalidInput(
                         "CR0 variance requires cluster labels on the root Sample".to_owned(),
@@ -1332,7 +1338,7 @@ impl OlsStageInner {
     fn batch_se_contrasts(
         &self,
         contrasts: MatRef<'_, f64>,
-        vcov: InferenceVcov,
+        vcov: BatchTileVcov,
         n_clusters: usize,
         caller: &str,
     ) -> SoResult<Vec<f64>> {
@@ -1341,11 +1347,11 @@ impl OlsStageInner {
         let k_total = contrasts.ncols();
         let mut se_out = vec![0.0_f64; k_total];
         let k_step = match vcov {
-            InferenceVcov::Hc0 => HC0_TILE_COLS,
-            InferenceVcov::Cr0 => CR0_TILE_COLS,
+            BatchTileVcov::Hc0 => HC0_TILE_COLS,
+            BatchTileVcov::Cr0 => CR0_TILE_COLS,
         };
         let mut cr0_acc =
-            if !matches!(self.factor, OlsStageFactor::Qr { .. }) && vcov == InferenceVcov::Cr0 {
+            if !matches!(self.factor, OlsStageFactor::Qr { .. }) && vcov == BatchTileVcov::Cr0 {
                 Some(Cr0TileAccumulator::new(n_clusters, k_total.min(k_step)))
             } else {
                 None
@@ -1359,7 +1365,7 @@ impl OlsStageInner {
                     let k_tile = (k_total - k0).min(k_step);
                     let scales: Vec<f64> = (0..k_tile).map(|k| contrasts[(0, k0 + k)]).collect();
                     match vcov {
-                        InferenceVcov::Hc0 => {
+                        BatchTileVcov::Hc0 => {
                             let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
                             for (&scale, hypot) in scales.iter().zip(hypots.iter_mut()) {
                                 for (i, &ri) in self.residuals.iter().enumerate() {
@@ -1371,7 +1377,7 @@ impl OlsStageInner {
                                 se_out[k0 + k] = hypot.finish()?;
                             }
                         }
-                        InferenceVcov::Cr0 => {
+                        BatchTileVcov::Cr0 => {
                             let acc = cr0_acc.as_mut().ok_or_else(|| {
                                 SoError::InvalidInput(
                                     "CR0 variance requires cluster labels on the root Sample"
@@ -1432,7 +1438,7 @@ impl OlsStageInner {
                         a1s.push(a1);
                     }
                     match vcov {
-                        InferenceVcov::Hc0 => {
+                        BatchTileVcov::Hc0 => {
                             let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
                             for k in 0..k_tile {
                                 let a0 = a0s[k];
@@ -1453,7 +1459,7 @@ impl OlsStageInner {
                                 se_out[k0 + k] = hypot.finish()?;
                             }
                         }
-                        InferenceVcov::Cr0 => {
+                        BatchTileVcov::Cr0 => {
                             let acc = cr0_acc.as_mut().ok_or_else(|| {
                                 SoError::InvalidInput(
                                     "CR0 variance requires cluster labels on the root Sample"
@@ -1502,8 +1508,8 @@ impl OlsStageInner {
             }
             OlsStageFactor::Cholesky { x, xtx_inv } => {
                 let tile_rows = match vcov {
-                    InferenceVcov::Hc0 => CHOL_TILE_ROWS_HC0,
-                    InferenceVcov::Cr0 => CHOL_TILE_ROWS_CR0,
+                    BatchTileVcov::Hc0 => CHOL_TILE_ROWS_HC0,
+                    BatchTileVcov::Cr0 => CHOL_TILE_ROWS_CR0,
                 };
                 let mut tile_codes = [0_usize; CHOL_TILE_ROWS_CR0];
 
@@ -1523,7 +1529,7 @@ impl OlsStageInner {
                     }
 
                     match vcov {
-                        InferenceVcov::Hc0 => {
+                        BatchTileVcov::Hc0 => {
                             let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
                             let mut r0 = 0;
                             while r0 < m {
@@ -1544,7 +1550,7 @@ impl OlsStageInner {
                                 se_out[k0 + k] = hypot.finish()?;
                             }
                         }
-                        InferenceVcov::Cr0 => {
+                        BatchTileVcov::Cr0 => {
                             let acc = cr0_acc.as_mut().ok_or_else(|| {
                                 SoError::InvalidInput(
                                     "CR0 variance requires cluster labels on the root Sample"
@@ -1854,9 +1860,10 @@ impl OlsStage {
         )
     }
 
-    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $K$ contrast columns in
-    /// `contrasts` ($p \times K$) in a single row-tiled streaming pass over active stage rows
-    /// without allocating $O(N)$ root contribution vectors.
+    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`) for all $K$
+    /// contrast columns in `contrasts` ($p \times K$). Uses a single row-tiled streaming pass
+    /// without allocating $O(N)$ root contribution vectors for `Hc0`/`Cr0`, and routes
+    /// `Hac`/`DriscollKraay` directly through [`Self::estimate_contrast`].
     ///
     /// # Errors
     ///
@@ -1876,7 +1883,28 @@ impl OlsStage {
         validate_contrast_matrix("OlsStage::infer_contrasts", contrasts, p)?;
         let _ = finish_inference_from_se(0.0, 0.0, 0.0, 0.0, req, Vec::new(), Vec::new())?;
 
-        let n_clusters = if req.vcov == InferenceVcov::Cr0 {
+        let tile_vcov = match req.vcov {
+            InferenceVcov::Hc0 => BatchTileVcov::Hc0,
+            InferenceVcov::Cr0 => BatchTileVcov::Cr0,
+            InferenceVcov::Hac(_) | InferenceVcov::DriscollKraay(_) => {
+                if k_total == 0 {
+                    let zeros = vec![0.0_f64; p];
+                    let _ = self.estimate_contrast(&zeros)?.infer(req)?;
+                    return Ok(Vec::new());
+                }
+                let mut col_buf = vec![0.0_f64; p];
+                let mut out = Vec::with_capacity(k_total);
+                for k in 0..k_total {
+                    for (j, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = contrasts[(j, k)];
+                    }
+                    out.push(self.estimate_contrast(&col_buf)?.infer(req)?);
+                }
+                return Ok(out);
+            }
+        };
+
+        let n_clusters = if tile_vcov == BatchTileVcov::Cr0 {
             let g = validate_batch_cr0_design(&self.inner.fit_rows, &self.inner.label)?;
             check_batch_cr0_contrasts(self.inner.cr0_state.as_ref(), &self.inner.label, contrasts)?;
             g
@@ -1901,7 +1929,7 @@ impl OlsStage {
 
         let ses = self.inner.batch_se_contrasts(
             contrasts,
-            req.vcov,
+            tile_vcov,
             n_clusters,
             "OlsStage::infer_contrasts",
         )?;
@@ -1921,8 +1949,8 @@ impl OlsStage {
         Ok(out)
     }
 
-    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $p$ fitted coefficients
-    /// $\hat{\beta}_0, \dots, \hat{\beta}_{p-1}$ in one tiled streaming pass with zero refitting.
+    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`) for all $p$
+    /// fitted coefficients $\hat{\beta}_0, \dots, \hat{\beta}_{p-1}$ with zero refitting.
     ///
     /// # Errors
     ///
@@ -2807,7 +2835,7 @@ impl LogitStageInner {
     fn batch_se_equilibrated(
         &self,
         g_eq_mat: MatRef<'_, f64>,
-        vcov: InferenceVcov,
+        vcov: BatchTileVcov,
         n_clusters: usize,
         caller: &str,
     ) -> SoResult<Vec<f64>> {
@@ -3044,9 +3072,10 @@ impl LogitStage {
         )
     }
 
-    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $K$ log-odds contrast
-    /// columns in `contrasts` ($p \times K$) using multi-RHS weighted QR projections without
-    /// allocating $O(N)$ root contribution vectors.
+    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`) for all $K$
+    /// log-odds contrast columns in `contrasts` ($p \times K$). Uses multi-RHS weighted QR
+    /// projections without allocating $O(N)$ root contribution vectors for `Hc0`/`Cr0`, and
+    /// routes `Hac`/`DriscollKraay` directly through [`Self::estimate_contrast`].
     ///
     /// # Errors
     ///
@@ -3065,6 +3094,27 @@ impl LogitStage {
         let k_total = contrasts.ncols();
         validate_contrast_matrix("LogitStage::infer_contrasts", contrasts, p)?;
         let _ = finish_inference_from_se(0.0, 0.0, 0.0, 0.0, req, Vec::new(), Vec::new())?;
+
+        let tile_vcov = match req.vcov {
+            InferenceVcov::Hc0 => BatchTileVcov::Hc0,
+            InferenceVcov::Cr0 => BatchTileVcov::Cr0,
+            InferenceVcov::Hac(_) | InferenceVcov::DriscollKraay(_) => {
+                if k_total == 0 {
+                    let zeros = vec![0.0_f64; p];
+                    let _ = self.estimate_contrast(&zeros)?.infer(req)?;
+                    return Ok(Vec::new());
+                }
+                let mut col_buf = vec![0.0_f64; p];
+                let mut out = Vec::with_capacity(k_total);
+                for k in 0..k_total {
+                    for (j, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = contrasts[(j, k)];
+                    }
+                    out.push(self.estimate_contrast(&col_buf)?.infer(req)?);
+                }
+                return Ok(out);
+            }
+        };
 
         let mut g_eq_mat = Mat::<f64>::zeros(p, k_total);
         let mut centers = Vec::with_capacity(k_total);
@@ -3085,7 +3135,7 @@ impl LogitStage {
             );
         }
 
-        let n_clusters = if req.vcov == InferenceVcov::Cr0 {
+        let n_clusters = if tile_vcov == BatchTileVcov::Cr0 {
             let g = validate_batch_cr0_design(&self.inner.fit_rows, &self.inner.label)?;
             check_batch_cr0_contrasts(
                 self.inner.cr0_state.as_ref(),
@@ -3102,7 +3152,7 @@ impl LogitStage {
 
         let ses = self.inner.batch_se_equilibrated(
             g_eq_mat.as_ref(),
-            req.vcov,
+            tile_vcov,
             n_clusters,
             "LogitStage::infer_contrasts",
         )?;
@@ -3122,9 +3172,8 @@ impl LogitStage {
         Ok(out)
     }
 
-    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $p$ fitted log-odds
-    /// coefficients $\hat{\beta}_0, \dots, \hat{\beta}_{p-1}$ in one multi-RHS weighted QR pass
-    /// with zero refitting.
+    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`) for all $p$
+    /// fitted log-odds coefficients $\hat{\beta}_0, \dots, \hat{\beta}_{p-1}$ with zero refitting.
     ///
     /// # Errors
     ///

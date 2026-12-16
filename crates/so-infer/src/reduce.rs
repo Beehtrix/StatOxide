@@ -1,16 +1,314 @@
-//! Internal raw HC0 and one-way CR0 variance/SE reductions over signed contributions.
+//! Internal raw HC0, one-way CR0, composable 1D HAC, and panel Driscoll–Kraay
+//! variance/SE reductions over signed contributions.
 
-use so_core::{SoError, SoResult};
-use so_linalg::{group_sum_slice_coded_into, l2_norm};
+use std::f64::consts::PI;
+
+use so_core::{HacKernel, SoError, SoResult};
+use so_linalg::{accurate_mean, group_sum_slice_coded_into, l2_norm};
+use so_special::NeumaierSum;
 
 use crate::estimate::{Cr0RestrictionKind, EstimateInner};
-use crate::infer::InferenceVcov;
+use crate::infer::{HacBandwidth, HacSpec, InferenceVcov};
 
-/// Reusable $O(G)$ scratch buffers for one-way CR0 cluster aggregation.
+/// Reusable $O(G)$ / $O(T)$ scratch buffers for CR0, HAC, and Driscoll–Kraay reductions.
 #[derive(Debug, Default)]
 pub(crate) struct ClusterScratch {
     sums: Vec<f64>,
     comp: Vec<f64>,
+    norm_buf: Vec<f64>,
+}
+
+/// Resolved HAC / Driscoll–Kraay metadata produced during reduction for audit explanations.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HacReductionMeta {
+    pub(crate) time_periods: usize,
+    pub(crate) resolved_bandwidth: f64,
+    pub(crate) resolved_max_lag: usize,
+}
+
+/// Exact power-of-two scale $s = 2^k$ for any finite positive `v` (normal or subnormal)
+/// so that `v / s` lies in `[1.0, 2.0)` with 0-ULP mantissa shift.
+#[inline]
+fn exact_pow2_scale(v: f64) -> f64 {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+#[inline]
+fn neumaier_dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = NeumaierSum::new();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc.add(x * y);
+    }
+    acc.sum()
+}
+
+/// Evaluate HAC lag kernel weight $k(z)$ at normalized lag ratio $z = \ell / b$.
+///
+/// Uses a 4-term Horner Taylor expansion for `QuadraticSpectral` when $x = 1.2\pi|z| \le 0.05$
+/// (remainder $< 3\times 10^{-17} < 0.15\text{ ULP}$, avoiding catastrophic cancellation in
+/// $\sin(x)/x - \cos(x)$), avoids `x * x` overflow for $x \ge 10^{153}$, returns `0.0` for
+/// $|z| \ge 10^{162}$ or $\pm\infty$ (where $|k_{\text{QS}}(z)| < 2^{-1075}$), and preserves `NaN`.
+///
+/// Shared by `so-infer` composable HAC / Driscoll–Kraay reductions and `so-reg` matrix HAC.
+#[inline]
+#[must_use]
+pub fn hac_kernel_weight(kernel: HacKernel, z: f64) -> f64 {
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    let az = z.abs();
+    match kernel {
+        HacKernel::Bartlett => {
+            if az < 1.0 {
+                1.0 - az
+            } else {
+                0.0
+            }
+        }
+        HacKernel::Parzen => {
+            if az <= 0.5 {
+                1.0 - 6.0 * az * az + 6.0 * az * az * az
+            } else if az <= 1.0 {
+                let om = 1.0 - az;
+                2.0 * om * om * om
+            } else {
+                0.0
+            }
+        }
+        HacKernel::QuadraticSpectral => {
+            if !az.is_finite() || az >= 1.0e162 {
+                return 0.0;
+            }
+            let x = 1.2 * PI * az;
+            if x <= 0.05 {
+                let x2 = x * x;
+                1.0 - x2 * (0.1 - x2 * ((1.0 / 280.0) - x2 * (1.0 / 15_120.0)))
+            } else if x >= 1.0e153 {
+                (3.0 * (x.sin() / x - x.cos()) / x) / x
+            } else {
+                3.0 * (x.sin() / x - x.cos()) / (x * x)
+            }
+        }
+    }
+}
+
+/// Scale-invariant 1D Andrews (1991) AR(1) automatic bandwidth matching R `sandwich::bwAndrews`.
+fn auto_bandwidth_andrews_1d(c_norm: &[f64], kernel: HacKernel) -> SoResult<f64> {
+    let t_len = c_norm.len();
+    if t_len < 3 {
+        return Err(SoError::InsufficientObservations {
+            context: "AutoAndrews1991 requires at least 3 time periods".to_owned(),
+            required: 3,
+            actual: t_len,
+        });
+    }
+    let prev_slice = &c_norm[..t_len - 1];
+    let curr_slice = &c_norm[1..];
+    let mean_prev = accurate_mean(prev_slice)?;
+    let mean_curr = accurate_mean(curr_slice)?;
+
+    let mut s_xx_acc = NeumaierSum::new();
+    let mut s_xy_acc = NeumaierSum::new();
+    for (&p, &c) in prev_slice.iter().zip(curr_slice.iter()) {
+        let dp = p - mean_prev;
+        let dc = c - mean_curr;
+        s_xx_acc.add(dp * dp);
+        s_xy_acc.add(dc * dp);
+    }
+    let s_xx = s_xx_acc.sum();
+    if s_xx == 0.0 {
+        return Ok(0.0);
+    }
+    let rho = s_xy_acc.sum() / s_xx;
+    if !rho.is_finite() || rho.abs() >= 1.0 - 1e-6 {
+        return Err(SoError::NumericalInstability(format!(
+            "Andrews AR(1) automatic HAC bandwidth encountered unit-root/explosive autocorrelation |rho|={:.6} >= 1; stationarity violated or specify FixedLags",
+            rho.abs()
+        )));
+    }
+    if rho == 0.0 {
+        return Ok(0.0);
+    }
+    let tf = t_len as f64;
+    let rho2 = rho * rho;
+    let bw = match kernel {
+        HacKernel::Bartlett => {
+            let om_r2 = 1.0 - rho2;
+            let alpha1 = (4.0 * rho2) / (om_r2 * om_r2);
+            1.1447 * (alpha1 * tf).cbrt()
+        }
+        HacKernel::Parzen => {
+            let om_r = 1.0 - rho;
+            let alpha2 = (4.0 * rho2) / om_r.powi(4);
+            2.6614 * (alpha2 * tf).powf(0.2)
+        }
+        HacKernel::QuadraticSpectral => {
+            let om_r = 1.0 - rho;
+            let alpha2 = (4.0 * rho2) / om_r.powi(4);
+            1.3221 * (alpha2 * tf).powf(0.2)
+        }
+    };
+    if !bw.is_finite() || bw < 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "Andrews AR(1) automatic HAC bandwidth produced invalid value {bw}"
+        )));
+    }
+    Ok(bw)
+}
+
+/// Scale-invariant 1D Newey–West (1994) nonparametric plug-in bandwidth matching R `sandwich::NeweyWest`.
+fn auto_bandwidth_newey_west_1d(c_norm: &[f64], kernel: HacKernel) -> SoResult<f64> {
+    let t_len = c_norm.len();
+    if t_len < 3 {
+        return Err(SoError::InsufficientObservations {
+            context: "AutoNeweyWest1994 requires at least 3 time periods".to_owned(),
+            required: 3,
+            actual: t_len,
+        });
+    }
+    let tf = t_len as f64;
+    let m_rate = match kernel {
+        HacKernel::Bartlett => 2.0 / 9.0,
+        HacKernel::Parzen => 4.0 / 25.0,
+        HacKernel::QuadraticSpectral => 2.0 / 25.0,
+    };
+    let m_prelim_f = (4.0 * (tf / 100.0).powf(m_rate)).floor();
+    let m_prelim = if m_prelim_f >= (t_len - 1) as f64 {
+        t_len - 1
+    } else {
+        m_prelim_f.max(0.0) as usize
+    };
+
+    let sig0 = neumaier_dot(c_norm, c_norm) / tf;
+    if !sig0.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "Newey-West (1994) preliminary variance sig0 overflowed".to_owned(),
+        ));
+    }
+    if sig0 == 0.0 {
+        return Ok(0.0);
+    }
+
+    let mut s0_acc = NeumaierSum::new();
+    s0_acc.add(sig0);
+    let mut sq_acc = NeumaierSum::new();
+    for lag in 1..=m_prelim {
+        let sig_j = neumaier_dot(&c_norm[lag..], &c_norm[..t_len - lag]) / tf;
+        s0_acc.add(2.0 * sig_j);
+        let j_f = lag as f64;
+        match kernel {
+            HacKernel::Bartlett => sq_acc.add(2.0 * j_f * sig_j),
+            HacKernel::Parzen | HacKernel::QuadraticSpectral => {
+                sq_acc.add(2.0 * j_f * j_f * sig_j);
+            }
+        }
+    }
+    let s0 = s0_acc.sum();
+    if !s0.is_finite() || s0.abs() <= 1e-15 * sig0 {
+        return Err(SoError::NumericalInstability(
+            "Newey-West (1994) preliminary spectral sum s0 collapsed near zero".to_owned(),
+        ));
+    }
+    let ratio = sq_acc.sum() / s0;
+    let bw = match kernel {
+        HacKernel::Bartlett => 1.1447 * (ratio * ratio * tf).cbrt(),
+        HacKernel::Parzen => 2.6614 * (ratio * ratio * tf).powf(0.2),
+        HacKernel::QuadraticSpectral => 1.3221 * (ratio * ratio * tf).powf(0.2),
+    };
+    if !bw.is_finite() || bw < 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "Newey-West (1994) automatic HAC bandwidth produced invalid value {bw}"
+        )));
+    }
+    Ok(bw)
+}
+
+#[inline]
+fn floor_cap_lag(bw: f64, max_possible: usize) -> usize {
+    if bw >= max_possible as f64 {
+        max_possible
+    } else if bw <= 0.0 {
+        0
+    } else {
+        bw.floor() as usize
+    }
+}
+
+fn validate_hac_design(
+    inner: &EstimateInner,
+    spec: HacSpec,
+    driscoll_kraay: bool,
+) -> SoResult<usize> {
+    let mode_name = if driscoll_kraay {
+        "DriscollKraay"
+    } else {
+        "HAC"
+    };
+    let Some(ta) = inner.sample().time_axis_index() else {
+        return Err(SoError::InvalidInput(format!(
+            "{mode_name} requires a root Sample with an attached TimeAxis"
+        )));
+    };
+    if !driscoll_kraay && ta.has_duplicates {
+        return Err(SoError::InvalidInput(
+            "1D HAC rejected: root Sample TimeAxis contains duplicate timestamps; use InferenceVcov::DriscollKraay for panel or repeated cross-section time aggregation"
+                .to_owned(),
+        ));
+    }
+    let t_periods = ta.n_periods;
+    if t_periods < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{mode_name} requires at least 2 distinct time periods"),
+            required: 2,
+            actual: t_periods,
+        });
+    }
+    if !ta.is_regular_distinct_grid {
+        return Err(SoError::InvalidInput(format!(
+            "{mode_name} requires a regular contiguous root TimeAxis with constant positive timestamp step"
+        )));
+    }
+    match spec.bandwidth {
+        HacBandwidth::FixedLags(l) => {
+            if l >= t_periods {
+                return Err(SoError::InvalidInput(format!(
+                    "{mode_name} FixedLags requires 0 <= L < T (got L={l}, T={t_periods})"
+                )));
+            }
+        }
+        HacBandwidth::FixedBandwidth(bw) => {
+            if !bw.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "bandwidth".to_owned(),
+                    index: 0,
+                });
+            }
+            if bw <= 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "{mode_name} FixedBandwidth requires finite bandwidth > 0, got {bw}"
+                )));
+            }
+        }
+        HacBandwidth::AutoAndrews1991 | HacBandwidth::AutoNeweyWest1994 => {
+            if t_periods < 3 {
+                return Err(SoError::InsufficientObservations {
+                    context: format!(
+                        "{mode_name} automatic bandwidth requires at least 3 distinct time periods"
+                    ),
+                    required: 3,
+                    actual: t_periods,
+                });
+            }
+        }
+    }
+    Ok(t_periods)
 }
 
 /// Compute the overflow- and underflow-checked Euclidean norm $\|x\|_2$ of `terms`.
@@ -47,79 +345,268 @@ pub(crate) fn validate_design_inner(
     }
 
     let union_clusters = inner.active_clusters();
-    if vcov == InferenceVcov::Cr0 {
-        if inner.sample().clusters().is_none() {
-            return Err(SoError::InvalidInput(
-                "CR0 variance requires cluster labels on the root Sample".to_owned(),
-            ));
-        }
+    match vcov {
+        InferenceVcov::Hc0 => {}
+        InferenceVcov::Cr0 => {
+            if inner.sample().clusters().is_none() {
+                return Err(SoError::InvalidInput(
+                    "CR0 variance requires cluster labels on the root Sample".to_owned(),
+                ));
+            }
 
-        let mut first_uncertainty: Option<(&str, &str)> = None;
-        for leaf_record in inner.leaves() {
-            let leaf = leaf_record.info();
-            if let Some(ref restriction) = leaf.cr0_restriction {
-                match restriction.kind {
-                    Cr0RestrictionKind::InsufficientIndependentClusters { effective_clusters } => {
-                        return Err(SoError::InsufficientObservations {
-                            context: format!(
-                                "CR0 rejected for participating leaf `{}`: {}",
-                                leaf.label, restriction.reason
-                            ),
-                            required: 2,
-                            actual: effective_clusters,
-                        });
-                    }
-                    Cr0RestrictionKind::NumericalUncertainty => {
-                        if first_uncertainty.is_none() {
-                            first_uncertainty =
-                                Some((leaf.label.as_str(), restriction.reason.as_str()));
+            let mut first_uncertainty: Option<(&str, &str)> = None;
+            for leaf_record in inner.leaves() {
+                let leaf = leaf_record.info();
+                if let Some(ref restriction) = leaf.cr0_restriction {
+                    match restriction.kind {
+                        Cr0RestrictionKind::InsufficientIndependentClusters {
+                            effective_clusters,
+                        } => {
+                            return Err(SoError::InsufficientObservations {
+                                context: format!(
+                                    "CR0 rejected for participating leaf `{}`: {}",
+                                    leaf.label, restriction.reason
+                                ),
+                                required: 2,
+                                actual: effective_clusters,
+                            });
+                        }
+                        Cr0RestrictionKind::NumericalUncertainty => {
+                            if first_uncertainty.is_none() {
+                                first_uncertainty =
+                                    Some((leaf.label.as_str(), restriction.reason.as_str()));
+                            }
                         }
                     }
                 }
+                let leaf_clusters = leaf.active_clusters.unwrap_or(0);
+                if leaf_clusters < 2 {
+                    return Err(SoError::InsufficientObservations {
+                        context: format!(
+                            "CR0 requires at least 2 active clusters for participating leaf `{}`",
+                            leaf.label
+                        ),
+                        required: 2,
+                        actual: leaf_clusters,
+                    });
+                }
             }
-            let leaf_clusters = leaf.active_clusters.unwrap_or(0);
-            if leaf_clusters < 2 {
+
+            let active = union_clusters.unwrap_or(0);
+            if active < 2 {
                 return Err(SoError::InsufficientObservations {
-                    context: format!(
-                        "CR0 requires at least 2 active clusters for participating leaf `{}`",
-                        leaf.label
-                    ),
+                    context: "CR0 requires at least 2 active clusters on active support".to_owned(),
                     required: 2,
-                    actual: leaf_clusters,
+                    actual: active,
                 });
             }
-        }
 
-        let active = union_clusters.unwrap_or(0);
-        if active < 2 {
-            return Err(SoError::InsufficientObservations {
-                context: "CR0 requires at least 2 active clusters on active support".to_owned(),
-                required: 2,
-                actual: active,
-            });
+            if let Some((leaf_label, reason)) = first_uncertainty {
+                return Err(SoError::NumericalInstability(format!(
+                    "CR0 rejected for participating leaf `{leaf_label}`: {reason}"
+                )));
+            }
         }
-
-        if let Some((leaf_label, reason)) = first_uncertainty {
-            return Err(SoError::NumericalInstability(format!(
-                "CR0 rejected for participating leaf `{leaf_label}`: {reason}"
-            )));
+        InferenceVcov::Hac(spec) => {
+            let _ = validate_hac_design(inner, spec, false)?;
+        }
+        InferenceVcov::DriscollKraay(spec) => {
+            let _ = validate_hac_design(inner, spec, true)?;
         }
     }
 
     Ok(union_clusters)
 }
 
-/// Compute the raw HC0 or one-way CR0 standard error of `inner` using reusable scratch.
+fn reduce_hac_se_with_meta(
+    inner: &EstimateInner,
+    spec: HacSpec,
+    driscoll_kraay: bool,
+    scratch: &mut ClusterScratch,
+) -> SoResult<(f64, HacReductionMeta)> {
+    let t_periods = validate_hac_design(inner, spec, driscoll_kraay)?;
+    let Some(ta) = inner.sample().time_axis_index() else {
+        return Err(SoError::InvalidInput(
+            "HAC requires a root Sample with an attached TimeAxis".to_owned(),
+        ));
+    };
+
+    let contrib = inner.contributions();
+    if scratch.sums.len() != t_periods {
+        scratch.sums.resize(t_periods, 0.0);
+    }
+    if driscoll_kraay && ta.has_duplicates {
+        if scratch.comp.len() != t_periods {
+            scratch.comp.resize(t_periods, 0.0);
+        }
+        group_sum_slice_coded_into(
+            contrib,
+            &ta.period_codes,
+            &mut scratch.sums,
+            &mut scratch.comp,
+        )?;
+    } else {
+        for (t, &root_idx) in ta.sorted_root_order.iter().enumerate() {
+            scratch.sums[t] = contrib[root_idx];
+        }
+    }
+
+    let mut max_abs = 0.0_f64;
+    for &v in &scratch.sums {
+        if !v.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "HAC calendar contribution series contains non-finite value".to_owned(),
+            ));
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0.0 {
+        return Ok((
+            0.0,
+            HacReductionMeta {
+                time_periods: t_periods,
+                resolved_bandwidth: 0.0,
+                resolved_max_lag: 0,
+            },
+        ));
+    }
+
+    // Fast 0-ULP path for FixedLags(0): matches HC0 (1D) and one-way time CR0 (panel) bit-for-bit.
+    if let HacBandwidth::FixedLags(0) = spec.bandwidth {
+        let se = scaled_se_checked(&scratch.sums)?;
+        return Ok((
+            se,
+            HacReductionMeta {
+                time_periods: t_periods,
+                resolved_bandwidth: 0.0,
+                resolved_max_lag: 0,
+            },
+        ));
+    }
+
+    // Exact 0-ULP power-of-two equilibration eliminates overflow/underflow across 2^-1074..f64::MAX.
+    let scale = exact_pow2_scale(max_abs);
+    if scratch.norm_buf.len() != t_periods {
+        scratch.norm_buf.resize(t_periods, 0.0);
+    }
+    for (dst, &src) in scratch.norm_buf.iter_mut().zip(scratch.sums.iter()) {
+        *dst = src / scale;
+    }
+
+    let (bw, max_lag) = match spec.bandwidth {
+        HacBandwidth::FixedLags(0) => (0.0, 0),
+        HacBandwidth::FixedLags(lags) => match spec.kernel {
+            HacKernel::Bartlett | HacKernel::Parzen => ((lags + 1) as f64, lags),
+            HacKernel::QuadraticSpectral => (lags as f64, t_periods - 1),
+        },
+        HacBandwidth::FixedBandwidth(bw) => {
+            let max_lag = match spec.kernel {
+                HacKernel::QuadraticSpectral => t_periods - 1,
+                HacKernel::Bartlett | HacKernel::Parzen => floor_cap_lag(bw, t_periods - 1),
+            };
+            (bw, max_lag)
+        }
+        HacBandwidth::AutoAndrews1991 => {
+            let bw = auto_bandwidth_andrews_1d(&scratch.norm_buf, spec.kernel)?;
+            if bw <= 0.0 {
+                (0.0, 0)
+            } else {
+                let max_lag = match spec.kernel {
+                    HacKernel::QuadraticSpectral => t_periods - 1,
+                    HacKernel::Bartlett | HacKernel::Parzen => floor_cap_lag(bw, t_periods - 1),
+                };
+                (bw, max_lag)
+            }
+        }
+        HacBandwidth::AutoNeweyWest1994 => {
+            let bw_raw = auto_bandwidth_newey_west_1d(&scratch.norm_buf, spec.kernel)?;
+            match spec.kernel {
+                HacKernel::Bartlett => {
+                    let lags_nw = floor_cap_lag(bw_raw, t_periods - 1);
+                    if lags_nw == 0 {
+                        (0.0, 0)
+                    } else {
+                        ((lags_nw + 1) as f64, lags_nw)
+                    }
+                }
+                HacKernel::Parzen => {
+                    if bw_raw <= 0.0 {
+                        (0.0, 0)
+                    } else {
+                        (bw_raw, floor_cap_lag(bw_raw, t_periods - 1))
+                    }
+                }
+                HacKernel::QuadraticSpectral => {
+                    if bw_raw <= 0.0 {
+                        (0.0, 0)
+                    } else {
+                        (bw_raw, t_periods - 1)
+                    }
+                }
+            }
+        }
+    };
+
+    if max_lag == 0 || bw <= 0.0 {
+        let se = scaled_se_checked(&scratch.sums)?;
+        return Ok((
+            se,
+            HacReductionMeta {
+                time_periods: t_periods,
+                resolved_bandwidth: bw,
+                resolved_max_lag: 0,
+            },
+        ));
+    }
+
+    let c_norm = &scratch.norm_buf;
+    let mut v_acc = NeumaierSum::new();
+    v_acc.add(neumaier_dot(c_norm, c_norm));
+    for lag in 1..=max_lag {
+        let w = hac_kernel_weight(spec.kernel, (lag as f64) / bw);
+        if w == 0.0 {
+            continue;
+        }
+        let gamma_l = neumaier_dot(&c_norm[lag..], &c_norm[..t_periods - lag]);
+        v_acc.add(2.0 * w * gamma_l);
+    }
+    let v_norm = v_acc.sum();
+    if !v_norm.is_finite() || v_norm <= 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "HAC long-run variance evaluated to non-positive value {v_norm:.6e} despite nonzero contributions"
+        )));
+    }
+    let se = scale * v_norm.sqrt();
+    if !se.is_finite() || se == 0.0 {
+        return Err(SoError::NumericalInstability(
+            "HAC standard error overflowed or underflowed to non-finite/zero value".to_owned(),
+        ));
+    }
+    Ok((
+        se,
+        HacReductionMeta {
+            time_periods: t_periods,
+            resolved_bandwidth: bw,
+            resolved_max_lag: max_lag,
+        },
+    ))
+}
+
+/// Compute the raw HC0, one-way CR0, HAC, or Driscoll–Kraay standard error of `inner`
+/// along with optional resolved HAC metadata using reusable scratch.
 ///
 /// Assumes [`validate_design_inner`] has already been checked for `inner` (or its parent
 /// expression containing all leaves of `inner`).
-pub(crate) fn reduce_se_inner(
+pub(crate) fn reduce_se_with_meta(
     inner: &EstimateInner,
     vcov: InferenceVcov,
     scratch: &mut ClusterScratch,
-) -> SoResult<f64> {
+) -> SoResult<(f64, Option<HacReductionMeta>)> {
     match vcov {
-        InferenceVcov::Hc0 => scaled_se_checked(inner.contributions()),
+        InferenceVcov::Hc0 => Ok((scaled_se_checked(inner.contributions())?, None)),
         InferenceVcov::Cr0 => {
             let Some(clusters) = inner.sample().clusters() else {
                 return Err(SoError::InvalidInput(
@@ -137,9 +624,26 @@ pub(crate) fn reduce_se_inner(
                 &mut scratch.sums,
                 &mut scratch.comp,
             )?;
-            scaled_se_checked(&scratch.sums)
+            Ok((scaled_se_checked(&scratch.sums)?, None))
+        }
+        InferenceVcov::Hac(spec) => {
+            let (se, meta) = reduce_hac_se_with_meta(inner, spec, false, scratch)?;
+            Ok((se, Some(meta)))
+        }
+        InferenceVcov::DriscollKraay(spec) => {
+            let (se, meta) = reduce_hac_se_with_meta(inner, spec, true, scratch)?;
+            Ok((se, Some(meta)))
         }
     }
+}
+
+/// Compute the raw HC0, CR0, HAC, or Driscoll–Kraay standard error of `inner`.
+pub(crate) fn reduce_se_inner(
+    inner: &EstimateInner,
+    vcov: InferenceVcov,
+    scratch: &mut ClusterScratch,
+) -> SoResult<f64> {
+    reduce_se_with_meta(inner, vcov, scratch).map(|(se, _)| se)
 }
 
 #[cfg(test)]

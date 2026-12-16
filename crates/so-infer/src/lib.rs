@@ -3,9 +3,10 @@
 //! `so-infer` owns root sample identity ([`Sample`], optional [`Sample::with_time_axis`]),
 //! explicit row selections and permutations ([`Rows`]), composable scalar estimates carrying
 //! root-aligned signed unit contributions ([`Estimate`], [`LeafInfo`], [`Cr0Restriction`]),
-//! pointwise first-order HC0 / one-way CR0 inference and explanations ([`InferenceRequest`],
-//! [`InferenceVcov`], [`Inference`], [`InferenceStatus`], [`DenominatorCheck`],
-//! [`Explanation`]), and cross-domain paired resampling ([`ResamplingPlan`],
+//! pointwise first-order HC0 / one-way CR0 / HAC / panel Driscoll–Kraay inference and
+//! explanations ([`InferenceRequest`], [`InferenceVcov`], [`HacSpec`], [`HacBandwidth`],
+//! [`Inference`], [`InferenceStatus`], [`DenominatorCheck`], [`Explanation`]), and
+//! cross-domain paired resampling ([`ResamplingPlan`],
 //! [`ResamplingScheme`], [`TimeBlockKind`], [`BootstrapEstimate`], [`BootstrapJointEstimate`],
 //! [`BootstrapCiMethod`], [`BootstrapStatus`]).
 //!
@@ -42,9 +43,10 @@ mod support;
 
 pub use estimate::{Cr0Restriction, Cr0RestrictionKind, Estimate, LeafInfo};
 pub use infer::{
-    DenominatorCheck, Explanation, Inference, InferenceRequest, InferenceStatus, InferenceVcov,
-    finish_inference_from_se,
+    DenominatorCheck, Explanation, HacBandwidth, HacSpec, Inference, InferenceRequest,
+    InferenceStatus, InferenceVcov, finish_inference_from_se,
 };
+pub use reduce::hac_kernel_weight;
 pub use resample::{
     BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus, ResamplingPlan,
     ResamplingScheme, TimeBlockKind, bca_ci_endpoints, collect_bootstrap_outcomes,

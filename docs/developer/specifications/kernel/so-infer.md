@@ -197,3 +197,22 @@ so_tsa
 - **TimeAxis validation:** `ResamplingPlan::time_block` requires an attached `Sample::time_axis()`, strict monotonicity ($\Delta t_k > 0$ in `i128`), and constant regular spacing ($\Delta t_k = \Delta t_1$) on the selected `Rows`, rejecting cross-sectional, scrambled, duplicate, or gapped selections with `SoError::InvalidInput`.
 - **Lazy $O(m)$ counter-keyed replay:** Each replicate $b \in 0..B$ derives its draws from `SoRng::replicate_stream(seed, scheme_domain_tag, b)` into caller-owned $O(m)$ scratch buffers, guaranteeing 100% Rayon thread-schedule invariance and avoiding $O(B m)$ materialized schedules.
 - **Exact failure & interval contracts:** Failed replicates never drop silently (`collect_bootstrap_outcomes` deterministically reports total failure count and smallest failing replicate $b_{\min}$). `BootstrapEstimate::ci` returns `Ok(None)` for `Degenerate` and `UnstableDenominator` (except `TimeBlock` + `Bca` always returns `UnsupportedOperation`, and `OneWayCluster` with $G < 3$ + `Bca` returns `InsufficientObservations`). `bca_ci_endpoints` uses tie-unbiased mid-rank $p_0$, subnormal-safe `(loo_mean - v) / max_abs` scaling, and rejects outside-hull $p_0 \in \{0, 1\}$, zero jackknife variance, and crossed poles $1 - \hat{a}(z_0 + z_\alpha) \le 0$ with `NumericalInstability`.
+
+## 8. Phase 4B composable HAC & panel Driscoll–Kraay (`InferenceVcov::{Hac, DriscollKraay}`)
+
+To support serial correlation and panel cross-sectional/serial dependence across arbitrary single-stage, two-stage pullback, subgroup (`where`), and paired ratio `Estimate` expressions without storing $K \times T$ score matrices (see [influence-functions.md Section 9](../../algorithms/kernel/influence-functions.md)):
+
+```text
+so_infer
+  enum HacBandwidth { FixedLags(usize), FixedBandwidth(f64), AutoNeweyWest1994, AutoAndrews1991 }
+  struct HacSpec { kernel: HacKernel, bandwidth: HacBandwidth }
+  HacSpec::{newey_west, newey_west_auto, andrews, with_bandwidth}
+  enum InferenceVcov { Hc0, Cr0, Hac(HacSpec), DriscollKraay(HacSpec) }
+  hac_kernel_weight(kernel: HacKernel, z: f64)                   -> f64
+  InferenceRequest::from_vcov_kind(VcovKind::{HC0, Clustered(ssc=false), HAC, DriscollKraay})
+```
+
+- **Cached chronological `TimeAxis` index:** `Sample::with_time_axis` precomputes `sorted_root_order`, `has_duplicates`, `is_regular_distinct_grid`, and dense chronological `period_codes` once on `SampleInner` (zero bytes when no `TimeAxis` is attached).
+- **Timestamp grid & subgroup contracts:** Both `Hac` and `DriscollKraay` require an attached root `TimeAxis` with $T \ge 2$ distinct regular-step timestamps ($T \ge 3$ for automatic bandwidths), rejecting missing or gapped axes (`InvalidInput`) and $L \ge T$ (`InvalidInput`). 1D `Hac` rejects duplicate timestamps (`InvalidInput`), directing panels to `DriscollKraay` (which aggregates root contributions by period via `so_linalg::group_sum_slice_coded_into`, matching one-way time `Cr0` at `FixedLags(0)` bit-for-bit). Subgroup (`Rows::filter` / `Sample::select`) contributions remain zero-padded on excluded calendar dates along the sorted root `TimeAxis`, guaranteeing exact physical lags and 0-ULP invariance to root row permutation.
+- **Scale-equivariant kernels & guards:** `QuadraticSpectral` always sums all observable lags `1..=T-1` (matching Bochner PSD and R `sandwich::kernHAC`). Calendar series are equilibrated by exact power-of-two scaling across the entire binary64 exponent range (`2^-1074..f64::MAX`) before automatic bandwidth selection (`AutoAndrews1991`, `AutoNeweyWest1994`) and Neumaier-compensated lag accumulation. Unit-root/explosive autocorrelation ($|\hat{\rho}| \ge 1 - 10^{-6}$ in `AutoAndrews1991`), collapsing preliminary spectral sums (`AutoNeweyWest1994`), and non-positive long-run variance despite nonzero contributions fail loudly with `SoError::NumericalInstability` (never silently clamped to `0.0`).
+- **Stage routing (`so-reg`):** `OlsStage::infer_contrasts` and `LogitStage::infer_contrasts` route `InferenceVcov::{Hac, DriscollKraay}` through `self.estimate_contrast(c)?.infer(req)` while leaving the streaming row-tiled fast path for `Hc0`/`Cr0` unchanged.
