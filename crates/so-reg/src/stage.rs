@@ -16,7 +16,10 @@ use std::sync::Arc;
 
 use so_core::{ColumnView, MissingPolicy, SoError, SoResult, TableView};
 use so_formula::{Factor, Formula};
-use so_infer::{Estimate, GeneratedColumn, Rows, StageIdentity, UpstreamPullback};
+use so_infer::{
+    Estimate, GeneratedColumn, Inference, InferenceRequest, InferenceVcov, Rows, StageIdentity,
+    UpstreamPullback, finish_inference_from_se,
+};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
     col_ref_from_slice, col_to_vec, dd_add_with_err, l2_norm, neumaier_sum, validate_finite_mat,
@@ -134,6 +137,513 @@ fn extract_predictor_columns(specs: Option<&[StageColumnSpec]>) -> Option<Vec<&s
         }
     }
     Some(cols)
+}
+
+/// Resolve a formula term name (including `"(Intercept)"`) to its unique column index on a
+/// formula-fitted stage.
+fn resolve_stage_term_index(
+    caller: &str,
+    specs: Option<&[StageColumnSpec]>,
+    term: &str,
+) -> SoResult<usize> {
+    let Some(specs) = specs else {
+        return Err(SoError::InvalidInput(format!(
+            "{caller} requires a stage fitted via `fit_stage_formula`"
+        )));
+    };
+    let mut matched_idx = None;
+    for (idx, spec) in specs.iter().enumerate() {
+        let col_name = match spec {
+            StageColumnSpec::Intercept => "(Intercept)",
+            StageColumnSpec::Column(name) => name.as_str(),
+        };
+        if col_name == term {
+            if matched_idx.is_some() {
+                return Err(SoError::InvalidInput(format!(
+                    "{caller}: term `{term}` matched multiple design columns"
+                )));
+            }
+            matched_idx = Some(idx);
+        }
+    }
+    matched_idx.ok_or_else(|| {
+        let names: Vec<&str> = specs
+            .iter()
+            .map(|spec| match spec {
+                StageColumnSpec::Intercept => "(Intercept)",
+                StageColumnSpec::Column(name) => name.as_str(),
+            })
+            .collect();
+        SoError::InvalidInput(format!(
+            "{caller}: term `{term}` not found in design columns {names:?}"
+        ))
+    })
+}
+
+/// Compute `(scale * resid) / denom` without introducing the 1-ULP `(1.0 / denom) * resid`
+/// reciprocal-multiply discrepancy on unit scales (`scale == ±1.0`), ensuring 0-ULP bit-exact
+/// contribution parity with `OlsModel::estimate` across non-dyadic sample sizes.
+#[inline]
+fn scaled_div_contrib(
+    scale: f64,
+    resid: f64,
+    denom: f64,
+    caller: &str,
+    idx: usize,
+) -> SoResult<f64> {
+    if scale == 0.0 || resid == 0.0 {
+        return Ok(0.0);
+    }
+    let ci = if scale == 1.0 {
+        resid / denom
+    } else if scale == -1.0 {
+        -resid / denom
+    } else {
+        let prod = scale * resid;
+        if prod.is_finite() && prod != 0.0 {
+            prod / denom
+        } else {
+            (scale / denom) * resid
+        }
+    };
+    if !ci.is_finite() || ci == 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "{caller}: nonzero contribution not representable at local index {idx}"
+        )));
+    }
+    Ok(ci)
+}
+
+#[inline]
+fn checked_contrib_product(z: f64, resid: f64, caller: &str, idx: usize) -> SoResult<f64> {
+    if !z.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{caller}: non-finite contrast projection at local index {idx}"
+        )));
+    }
+    let ci = z * resid;
+    if !ci.is_finite() || (z != 0.0 && resid != 0.0 && ci == 0.0) {
+        return Err(SoError::NumericalInstability(format!(
+            "{caller}: nonzero contribution not representable at local index {idx}"
+        )));
+    }
+    Ok(ci)
+}
+
+fn validate_contrast_slice(caller: &str, contrast: &[f64], p: usize) -> SoResult<()> {
+    if contrast.len() != p {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{caller} contrast"),
+            expected: p,
+            actual: contrast.len(),
+        });
+    }
+    for (index, &v) in contrast.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "contrast".to_owned(),
+                index,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_contrast_matrix(caller: &str, contrasts: MatRef<'_, f64>, p: usize) -> SoResult<()> {
+    if contrasts.nrows() != p {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{caller} contrasts rows"),
+            expected: p,
+            actual: contrasts.nrows(),
+        });
+    }
+    for k in 0..contrasts.ncols() {
+        for j in 0..p {
+            if !contrasts[(j, k)].is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "contrasts".to_owned(),
+                    index: k * p + j,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn attach_stage_cr0_restriction(
+    mut est: Estimate,
+    cr0_state: Option<&StageCr0State>,
+    direction: &[f64],
+) -> SoResult<Estimate> {
+    if let Some(cr0) = cr0_state {
+        match cr0.check_contrast(direction)? {
+            Cr0Estimability::Estimable => {}
+            Cr0Estimability::StructuralDependence(reason) => {
+                est = est.with_cr0_restriction(reason, 1)?;
+            }
+            Cr0Estimability::NumericalUncertainty(reason) => {
+                est = est.with_cr0_numerical_uncertainty(reason)?;
+            }
+        }
+    }
+    Ok(est)
+}
+
+/// Validate CR0 cluster availability and >= 2 active clusters on `fit_rows` with zero heap
+/// allocation, returning `root_n_clusters`.
+fn validate_batch_cr0_design(fit_rows: &Rows, stage_label: &str) -> SoResult<usize> {
+    let Some(n_clusters) = fit_rows.root_n_clusters() else {
+        return Err(SoError::InvalidInput(
+            "CR0 variance requires cluster labels on the root Sample".to_owned(),
+        ));
+    };
+    let Some(codes) = fit_rows.cluster_codes() else {
+        return Err(SoError::InvalidInput(
+            "CR0 variance requires cluster labels on the root Sample".to_owned(),
+        ));
+    };
+    let mut first: Option<usize> = None;
+    let mut has_second = false;
+    for code in codes {
+        match first {
+            None => first = Some(code),
+            Some(c0) if c0 != code => {
+                has_second = true;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    if !has_second {
+        return Err(SoError::InsufficientObservations {
+            context: format!(
+                "CR0 requires at least 2 active clusters for participating leaf `{stage_label}`"
+            ),
+            required: 2,
+            actual: usize::from(first.is_some()),
+        });
+    }
+    Ok(n_clusters)
+}
+
+/// Verify leave-one-cluster-out CR0 estimability across all contrast columns in index order,
+/// matching the exact error type of per-contrast `estimate_contrast(&c_k)?.infer(req)`.
+fn check_batch_cr0_contrasts(
+    cr0_state: Option<&StageCr0State>,
+    stage_label: &str,
+    directions: MatRef<'_, f64>,
+) -> SoResult<()> {
+    let Some(cr0) = cr0_state else {
+        return Ok(());
+    };
+    let p = directions.nrows();
+    let mut col_buf = vec![0.0_f64; p];
+    for k in 0..directions.ncols() {
+        for (j, slot) in col_buf.iter_mut().enumerate() {
+            *slot = directions[(j, k)];
+        }
+        match cr0.check_contrast(&col_buf)? {
+            Cr0Estimability::Estimable => {}
+            Cr0Estimability::StructuralDependence(reason) => {
+                return Err(SoError::InsufficientObservations {
+                    context: format!(
+                        "CR0 rejected for participating leaf `{stage_label}`: {reason}"
+                    ),
+                    required: 2,
+                    actual: 1,
+                });
+            }
+            Cr0Estimability::NumericalUncertainty(reason) => {
+                return Err(SoError::NumericalInstability(format!(
+                    "CR0 rejected for participating leaf `{stage_label}`: {reason}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streaming overflow- and subnormal-safe Euclidean norm (`dlassq`) matching `scaled_se_checked`.
+#[derive(Clone, Copy, Default)]
+struct OnlineScaledHypot {
+    scale: f64,
+    ssq: f64,
+    has_nonzero: bool,
+}
+
+impl OnlineScaledHypot {
+    #[inline]
+    fn add(&mut self, x: f64) {
+        let ax = x.abs();
+        if ax == 0.0 {
+            return;
+        }
+        self.has_nonzero = true;
+        if self.scale < ax {
+            let r = self.scale / ax;
+            self.ssq = 1.0 + self.ssq * (r * r);
+            self.scale = ax;
+        } else {
+            let r = ax / self.scale;
+            self.ssq += r * r;
+        }
+    }
+
+    fn finish(self) -> SoResult<f64> {
+        if !self.has_nonzero {
+            return Ok(0.0);
+        }
+        let se = self.scale * self.ssq.sqrt();
+        if !se.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "standard error overflowed to a non-finite value".to_owned(),
+            ));
+        }
+        if se == 0.0 {
+            return Err(SoError::NumericalInstability(
+                "standard error underflowed to zero despite nonzero contributions".to_owned(),
+            ));
+        }
+        Ok(se)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NeumaierBucket {
+    sum: f64,
+    comp: f64,
+    abs_sum: f64,
+}
+
+impl NeumaierBucket {
+    #[inline]
+    fn add(&mut self, x: f64) {
+        self.abs_sum += x.abs();
+        let t = self.sum + x;
+        if self.sum.abs() >= x.abs() {
+            self.comp += (self.sum - t) + x;
+        } else {
+            self.comp += (x - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    #[inline]
+    fn total(self) -> f64 {
+        self.sum + self.comp
+    }
+}
+
+/// Same cancellation/overflow exact-resum trigger as `so_linalg::group::needs_exact_resum`.
+#[inline]
+fn needs_exact_resum_local(total: f64, abs_sum: f64, count: usize) -> bool {
+    const MAX_FAST_CONDITION: f64 = 1e6;
+    if !total.is_finite() || !abs_sum.is_finite() {
+        return true;
+    }
+    if abs_sum == 0.0 {
+        return false;
+    }
+    let abs_total = total.abs();
+    if abs_total == 0.0 {
+        return true;
+    }
+    let gamma = (count as f64) * f64::EPSILON;
+    if gamma >= 0.5 {
+        return true;
+    }
+    abs_sum >= abs_total * MAX_FAST_CONDITION || (gamma * gamma) * abs_sum >= abs_total * 1e-15
+}
+
+const CHOL_TILE_ROWS_HC0: usize = 1024;
+const CHOL_TILE_ROWS_CR0: usize = 2048;
+const HC0_TILE_COLS: usize = 32;
+const CR0_TILE_COLS: usize = 8;
+const QR_TILE_COLS: usize = 8;
+
+/// Reusable $O(G \cdot K_{\text{tile}})$ one-way CR0 tile accumulator with sparse
+/// exact-accumulator fallback via `so_linalg::neumaier_sum` (2176-bit superaccumulator),
+/// avoiding any $O(N)$ or $O(m)$ cluster-code or contribution allocations even when individual
+/// clusters trigger exact re-summation.
+struct Cr0TileAccumulator {
+    n_clusters: usize,
+    buckets: Vec<NeumaierBucket>,
+    counts: Vec<usize>,
+    flagged_slots: Vec<usize>,
+}
+
+impl Cr0TileAccumulator {
+    fn new(n_clusters: usize, max_k_tile: usize) -> Self {
+        Self {
+            n_clusters,
+            buckets: vec![NeumaierBucket::default(); n_clusters * max_k_tile],
+            counts: vec![0_usize; n_clusters],
+            flagged_slots: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, k_tile: usize) {
+        let slice_len = self.n_clusters * k_tile;
+        self.buckets[..slice_len].fill(NeumaierBucket::default());
+        self.counts.fill(0);
+    }
+
+    #[inline]
+    fn row_mut(&mut self, g: usize, k_tile: usize) -> &mut [NeumaierBucket] {
+        self.counts[g] += 1;
+        &mut self.buckets[g * k_tile..(g + 1) * k_tile]
+    }
+
+    fn finalize_tile_with<F>(
+        &mut self,
+        k_tile: usize,
+        k_offset: usize,
+        se_out: &mut [f64],
+        mut collect_flagged: F,
+    ) -> SoResult<()>
+    where
+        F: FnMut(usize, &[usize], &mut [Vec<f64>]) -> SoResult<()>,
+    {
+        let n_clusters = self.n_clusters;
+        for k in 0..k_tile {
+            let mut n_flagged = 0usize;
+            for (g, &cnt) in self.counts.iter().enumerate().take(n_clusters) {
+                let b = self.buckets[g * k_tile + k];
+                if needs_exact_resum_local(b.total(), b.abs_sum, cnt) {
+                    if n_flagged == 0 {
+                        self.flagged_slots.resize(n_clusters, usize::MAX);
+                        self.flagged_slots.fill(usize::MAX);
+                    }
+                    self.flagged_slots[g] = n_flagged;
+                    n_flagged += 1;
+                }
+            }
+
+            let mut hypot = OnlineScaledHypot::default();
+            if n_flagged == 0 {
+                for g in 0..n_clusters {
+                    hypot.add(self.buckets[g * k_tile + k].total());
+                }
+            } else {
+                let mut flagged_vals: Vec<Vec<f64>> = vec![Vec::new(); n_flagged];
+                collect_flagged(k, &self.flagged_slots, &mut flagged_vals)?;
+                for g in 0..n_clusters {
+                    let slot = self.flagged_slots[g];
+                    let val = if slot == usize::MAX {
+                        self.buckets[g * k_tile + k].total()
+                    } else {
+                        neumaier_sum(&flagged_vals[slot])?
+                    };
+                    hypot.add(val);
+                }
+            }
+            se_out[k_offset + k] = hypot.finish()?;
+        }
+        Ok(())
+    }
+
+    fn finalize_tile<F>(
+        &mut self,
+        k_tile: usize,
+        k_offset: usize,
+        fit_rows: &Rows,
+        se_out: &mut [f64],
+        mut eval_row_contrib: F,
+    ) -> SoResult<()>
+    where
+        F: FnMut(usize, usize) -> SoResult<f64>,
+    {
+        self.finalize_tile_with(
+            k_tile,
+            k_offset,
+            se_out,
+            |k, flagged_slots, flagged_vals| {
+                let code_iter = fit_rows.cluster_codes().ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "CR0 variance requires cluster labels on the root Sample".to_owned(),
+                    )
+                })?;
+                for (i, g) in code_iter.enumerate() {
+                    let slot = flagged_slots[g];
+                    if slot != usize::MAX {
+                        flagged_vals[slot].push(eval_row_contrib(i, k)?);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+/// Shared multi-RHS QR streaming HC0/CR0 standard-error reduction used by both
+/// `OlsStageFactor::Qr` and `LogitStageInner`.
+fn qr_batch_se(
+    qr: &ColPivQrSolver,
+    directions: MatRef<'_, f64>,
+    residuals: &[f64],
+    fit_rows: &Rows,
+    vcov: InferenceVcov,
+    n_clusters: usize,
+    caller: &str,
+) -> SoResult<Vec<f64>> {
+    let m = residuals.len();
+    let k_total = directions.ncols();
+    let max_tile = k_total.min(QR_TILE_COLS);
+    let mut z_buf = Mat::<f64>::zeros(m, max_tile);
+    let mut cr0_acc =
+        (vcov == InferenceVcov::Cr0).then(|| Cr0TileAccumulator::new(n_clusters, max_tile));
+    let mut se_out = vec![0.0_f64; k_total];
+
+    let mut k0 = 0;
+    while k0 < k_total {
+        let k_tile = (k_total - k0).min(QR_TILE_COLS);
+        let tile_dirs = directions.subcols(k0, k_tile);
+        qr.solve_x_xtx_inv_contrasts(tile_dirs, z_buf.as_mut().subcols_mut(0, k_tile))?;
+        match vcov {
+            InferenceVcov::Hc0 => {
+                for k in 0..k_tile {
+                    let z_col = z_buf.col(k);
+                    let mut hypot = OnlineScaledHypot::default();
+                    for (i, &ri) in residuals.iter().enumerate() {
+                        let ci = checked_contrib_product(z_col[i], ri, caller, i)?;
+                        hypot.add(ci);
+                    }
+                    se_out[k0 + k] = hypot.finish()?;
+                }
+            }
+            InferenceVcov::Cr0 => {
+                let acc = cr0_acc.as_mut().ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "CR0 variance requires cluster labels on the root Sample".to_owned(),
+                    )
+                })?;
+                acc.reset(k_tile);
+                let mut code_iter = fit_rows.cluster_codes().ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "CR0 variance requires cluster labels on the root Sample".to_owned(),
+                    )
+                })?;
+                for (i, &ri) in residuals.iter().enumerate() {
+                    let g = code_iter.next().ok_or_else(|| {
+                        SoError::InvalidInput(
+                            "CR0 cluster code iterator ended prematurely".to_owned(),
+                        )
+                    })?;
+                    let row_b = acc.row_mut(g, k_tile);
+                    for (k, bucket) in row_b.iter_mut().enumerate() {
+                        let ci = checked_contrib_product(z_buf[(i, k)], ri, caller, i)?;
+                        bucket.add(ci);
+                    }
+                }
+                acc.finalize_tile(k_tile, k0, fit_rows, &mut se_out, |i, k| {
+                    checked_contrib_product(z_buf[(i, k)], residuals[i], caller, i)
+                })?;
+            }
+        }
+        k0 += k_tile;
+    }
+
+    Ok(se_out)
 }
 
 /// Shared predictor extraction for formula-fitted Stage-1 models (`OlsStage` & `LogitStage`).
@@ -281,17 +791,24 @@ enum OlsStageFactor {
 }
 
 impl OlsStageFactor {
-    /// Compute $z = X_F (X_F^\top X_F)^{-1} g \in \mathbb{R}^{|F|}$ along contrast `g`.
-    fn project_contrast(&self, g: &[f64]) -> SoResult<Vec<f64>> {
+    /// Compute active-row signed OLS contributions $u_i(c) = (X_F(X_F^\top X_F)^{-1} c)_i r_i$
+    /// with 0-ULP parity against `OlsModel::estimate` across all four factorization branches.
+    fn contrast_contributions(
+        &self,
+        c: &[f64],
+        residuals: &[f64],
+        caller: &str,
+    ) -> SoResult<Vec<f64>> {
+        let m = residuals.len();
         match self {
             Self::InterceptOnly { n } => {
-                let z0 = g[0] / (*n as f64);
-                if !z0.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "OlsStage::pullback: intercept contrast projection overflowed".to_owned(),
-                    ));
+                let denom = *n as f64;
+                let scale = c[0];
+                let mut signed = Vec::with_capacity(m);
+                for (i, &ri) in residuals.iter().enumerate() {
+                    signed.push(scaled_div_contrib(scale, ri, denom, caller, i)?);
                 }
-                Ok(vec![z0; *n])
+                Ok(signed)
             }
             Self::BinaryTreatment {
                 intercept_col,
@@ -300,37 +817,53 @@ impl OlsStageFactor {
                 n0,
                 n1,
             } => {
-                let g0 = g[*intercept_col];
-                let g1 = g[*treat_col];
-                let z0 = (g0 - g1) / (*n0 as f64);
-                let z1 = g1 / (*n1 as f64);
-                if !z0.is_finite() || !z1.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "OlsStage::pullback: binary-treatment contrast projection overflowed"
-                            .to_owned(),
-                    ));
+                let a0 = c[*intercept_col] - c[*treat_col];
+                let a1 = c[*treat_col];
+                if !a0.is_finite() || !a1.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{caller}: binary-treatment contrast scale overflowed"
+                    )));
                 }
-                Ok(treat_flags
-                    .iter()
-                    .map(|&is_t1| if is_t1 { z1 } else { z0 })
-                    .collect())
+                let n0_f = *n0 as f64;
+                let n1_f = *n1 as f64;
+                let mut signed = Vec::with_capacity(m);
+                for (i, (&is_t1, &ri)) in treat_flags.iter().zip(residuals.iter()).enumerate() {
+                    let ci = if is_t1 {
+                        scaled_div_contrib(a1, ri, n1_f, caller, i)?
+                    } else {
+                        scaled_div_contrib(a0, ri, n0_f, caller, i)?
+                    };
+                    signed.push(ci);
+                }
+                Ok(signed)
             }
             Self::Cholesky { x, xtx_inv } => {
-                let dir = mat_vec_mul(xtx_inv.as_ref(), g);
+                let dir = mat_vec_mul(xtx_inv.as_ref(), c);
                 if !dir.iter().all(|v| v.is_finite()) {
-                    return Err(SoError::NumericalInstability(
-                        "OlsStage::pullback: non-finite (X^T X)^{-1} g solve".to_owned(),
-                    ));
+                    return Err(SoError::NumericalInstability(format!(
+                        "{caller}: non-finite (X^T X)^-1 c solve"
+                    )));
                 }
-                let z = mat_vec_mul(x.as_ref(), &dir);
-                if !z.iter().all(|v| v.is_finite()) {
-                    return Err(SoError::NumericalInstability(
-                        "OlsStage::pullback: non-finite X (X^T X)^{-1} g projection".to_owned(),
-                    ));
+                let proj = mat_vec_mul(x.as_ref(), &dir);
+                if !proj.iter().all(|v| v.is_finite()) {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{caller}: non-finite X (X^T X)^-1 c projection"
+                    )));
                 }
-                Ok(z)
+                let mut signed = Vec::with_capacity(m);
+                for (i, (&zi, &ri)) in proj.iter().zip(residuals.iter()).enumerate() {
+                    signed.push(checked_contrib_product(zi, ri, caller, i)?);
+                }
+                Ok(signed)
             }
-            Self::Qr { qr } => qr.solve_x_xtx_inv_contrast(g),
+            Self::Qr { qr } => {
+                let proj = qr.solve_x_xtx_inv_contrast(c)?;
+                let mut signed = Vec::with_capacity(m);
+                for (i, (&zi, &ri)) in proj.iter().zip(residuals.iter()).enumerate() {
+                    signed.push(checked_contrib_product(zi, ri, caller, i)?);
+                }
+                Ok(signed)
+            }
         }
     }
 }
@@ -678,32 +1211,455 @@ impl OlsStageInner {
     /// Project an upstream parameter sensitivity direction `g` ($p_1$-vector) onto root-aligned
     /// Stage-1 signed unit contributions $g^\top u_i = \mathbf{1}\{i\in F\}(X_F (X_F^\top X_F)^{-1} g)_i r_i$.
     fn pullback_contrast(&self, g: &[f64]) -> SoResult<Estimate> {
-        let proj = self.factor.project_contrast(g)?;
-        let m = self.residuals.len();
-        let mut signed = Vec::with_capacity(m);
-        for (i, (&zi, &ri)) in proj.iter().zip(self.residuals.iter()).enumerate() {
-            let ci = zi * ri;
-            if !ci.is_finite() || (zi != 0.0 && ri != 0.0 && ci == 0.0) {
+        let signed =
+            self.factor
+                .contrast_contributions(g, &self.residuals, "OlsStage::pullback")?;
+        let est =
+            Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
+        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), g)
+    }
+
+    /// Exact two-part scalar center `(val_hi, val_lo, val_err)` for a single coordinate `j`.
+    fn coef_center(&self, j: usize, caller: &str) -> SoResult<(f64, f64, f64)> {
+        let cw_hi = self.coefficients_work[j];
+        let cw_lo = self.coefficients_work_lo[j];
+        let cw_err = self.coefficients_err[j];
+        if let Some((j0, shift)) = self.exact_shift
+            && j == j0
+        {
+            let ((hi, lo), step_err) = dd_add_with_err(shift, 0.0, cw_hi, cw_lo)?;
+            let err = cw_err + step_err;
+            if !hi.is_finite() || !lo.is_finite() || !err.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
-                    "OlsStage::pullback: nonzero upstream contribution not representable at local index {i}"
+                    "{caller}: non-finite shifted coefficient center at index {j}"
                 )));
             }
-            signed.push(ci);
+            return Ok((hi, lo, err));
         }
-        let mut est =
-            Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
-        if let Some(ref cr0) = self.cr0_state {
-            match cr0.check_contrast(g)? {
-                Cr0Estimability::Estimable => {}
-                Cr0Estimability::StructuralDependence(reason) => {
-                    est = est.with_cr0_restriction(reason, 1)?;
+        Ok((cw_hi, cw_lo, cw_err))
+    }
+
+    /// Exact two-part scalar center `(val_hi, val_lo, val_err)` for linear contrast $c^\top \hat{\beta}$
+    /// using FMA + `dd_add_with_err` and unshifted `exact_shift` merging.
+    fn contrast_center(&self, c: &[f64], caller: &str) -> SoResult<(f64, f64, f64)> {
+        let mut acc_hi = 0.0_f64;
+        let mut acc_lo = 0.0_f64;
+        let mut val_err = 0.0_f64;
+        for (j, &cj) in c.iter().enumerate() {
+            if cj == 0.0 {
+                continue;
+            }
+            let cw_hi = self.coefficients_work[j];
+            let cw_lo = self.coefficients_work_lo[j];
+            let cw_err = self.coefficients_err[j];
+            if cw_hi != 0.0 || cw_lo != 0.0 {
+                let p_hi = cj * cw_hi;
+                let p_lo1 = cj.mul_add(cw_hi, -p_hi);
+                if !p_hi.is_finite() || !p_lo1.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{caller}: non-finite two-part contrast product at index {j}"
+                    )));
                 }
-                Cr0Estimability::NumericalUncertainty(reason) => {
-                    est = est.with_cr0_numerical_uncertainty(reason)?;
-                }
+                let ((t_hi, t_lo), e_t) = if cw_lo != 0.0 {
+                    let p_lo2 = cj * cw_lo;
+                    if !p_lo2.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "{caller}: non-finite two-part low contrast product at index {j}"
+                        )));
+                    }
+                    dd_add_with_err(p_hi, p_lo1, p_lo2, 0.0)?
+                } else {
+                    ((p_hi, p_lo1), 0.0)
+                };
+                let ((n_hi, n_lo), e_a) = dd_add_with_err(acc_hi, acc_lo, t_hi, t_lo)?;
+                acc_hi = n_hi;
+                acc_lo = n_lo;
+                val_err += e_t + e_a;
+            }
+            if cw_err > 0.0 {
+                val_err += cj.abs() * cw_err;
             }
         }
-        Ok(est)
+        if let Some((j0, shift)) = self.exact_shift {
+            let c0 = c[j0];
+            if c0 != 0.0 {
+                let s_hi = c0 * shift;
+                let s_lo = c0.mul_add(shift, -s_hi);
+                if !s_hi.is_finite() || !s_lo.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{caller}: non-finite shifted contrast term"
+                    )));
+                }
+                let ((n_hi, n_lo), e_s) = dd_add_with_err(acc_hi, acc_lo, s_hi, s_lo)?;
+                acc_hi = n_hi;
+                acc_lo = n_lo;
+                val_err += e_s;
+            }
+        }
+        if !acc_hi.is_finite() || !acc_lo.is_finite() || !val_err.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{caller}: non-finite two-part contrast center"
+            )));
+        }
+        Ok((acc_hi, acc_lo, val_err))
+    }
+
+    fn estimate_contrast_labeled(
+        &self,
+        c: &[f64],
+        center: (f64, f64, f64),
+        estimate_label: String,
+        caller: &str,
+    ) -> SoResult<Estimate> {
+        let signed = self
+            .factor
+            .contrast_contributions(c, &self.residuals, caller)?;
+        let est = Estimate::from_stage_contributions_two_part(
+            &self.fit_rows,
+            &self.stage_id,
+            &self.label,
+            center.0,
+            center.1,
+            center.2,
+            &signed,
+            estimate_label,
+        )?;
+        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), c)
+    }
+
+    /// Streaming row-tiled multi-RHS HC0/CR0 standard-error reduction over active rows $F$
+    /// without allocating root-length $O(N)$ buffers.
+    fn batch_se_contrasts(
+        &self,
+        contrasts: MatRef<'_, f64>,
+        vcov: InferenceVcov,
+        n_clusters: usize,
+        caller: &str,
+    ) -> SoResult<Vec<f64>> {
+        let m = self.residuals.len();
+        let p = self.n_features;
+        let k_total = contrasts.ncols();
+        let mut se_out = vec![0.0_f64; k_total];
+        let k_step = match vcov {
+            InferenceVcov::Hc0 => HC0_TILE_COLS,
+            InferenceVcov::Cr0 => CR0_TILE_COLS,
+        };
+        let mut cr0_acc =
+            if !matches!(self.factor, OlsStageFactor::Qr { .. }) && vcov == InferenceVcov::Cr0 {
+                Some(Cr0TileAccumulator::new(n_clusters, k_total.min(k_step)))
+            } else {
+                None
+            };
+
+        match &self.factor {
+            OlsStageFactor::InterceptOnly { n } => {
+                let denom = *n as f64;
+                let mut k0 = 0;
+                while k0 < k_total {
+                    let k_tile = (k_total - k0).min(k_step);
+                    let scales: Vec<f64> = (0..k_tile).map(|k| contrasts[(0, k0 + k)]).collect();
+                    match vcov {
+                        InferenceVcov::Hc0 => {
+                            let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
+                            for (&scale, hypot) in scales.iter().zip(hypots.iter_mut()) {
+                                for (i, &ri) in self.residuals.iter().enumerate() {
+                                    let ci = scaled_div_contrib(scale, ri, denom, caller, i)?;
+                                    hypot.add(ci);
+                                }
+                            }
+                            for (k, hypot) in hypots.into_iter().enumerate() {
+                                se_out[k0 + k] = hypot.finish()?;
+                            }
+                        }
+                        InferenceVcov::Cr0 => {
+                            let acc = cr0_acc.as_mut().ok_or_else(|| {
+                                SoError::InvalidInput(
+                                    "CR0 variance requires cluster labels on the root Sample"
+                                        .to_owned(),
+                                )
+                            })?;
+                            acc.reset(k_tile);
+                            let mut code_iter = self.fit_rows.cluster_codes().ok_or_else(|| {
+                                SoError::InvalidInput(
+                                    "CR0 variance requires cluster labels on the root Sample"
+                                        .to_owned(),
+                                )
+                            })?;
+                            for (i, &ri) in self.residuals.iter().enumerate() {
+                                let g = code_iter.next().ok_or_else(|| {
+                                    SoError::InvalidInput(
+                                        "CR0 cluster code iterator ended prematurely".to_owned(),
+                                    )
+                                })?;
+                                let row_b = acc.row_mut(g, k_tile);
+                                for (k, &scale) in scales.iter().enumerate() {
+                                    let ci = scaled_div_contrib(scale, ri, denom, caller, i)?;
+                                    row_b[k].add(ci);
+                                }
+                            }
+                            acc.finalize_tile(k_tile, k0, &self.fit_rows, &mut se_out, |i, k| {
+                                scaled_div_contrib(scales[k], self.residuals[i], denom, caller, i)
+                            })?;
+                        }
+                    }
+                    k0 += k_tile;
+                }
+            }
+            OlsStageFactor::BinaryTreatment {
+                intercept_col,
+                treat_col,
+                treat_flags,
+                n0,
+                n1,
+            } => {
+                let n0_f = *n0 as f64;
+                let n1_f = *n1 as f64;
+                let mut k0 = 0;
+                while k0 < k_total {
+                    let k_tile = (k_total - k0).min(k_step);
+                    let mut a0s = Vec::with_capacity(k_tile);
+                    let mut a1s = Vec::with_capacity(k_tile);
+                    for k in 0..k_tile {
+                        let a0 =
+                            contrasts[(*intercept_col, k0 + k)] - contrasts[(*treat_col, k0 + k)];
+                        let a1 = contrasts[(*treat_col, k0 + k)];
+                        if !a0.is_finite() || !a1.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "{caller}: binary-treatment contrast scale overflowed"
+                            )));
+                        }
+                        a0s.push(a0);
+                        a1s.push(a1);
+                    }
+                    match vcov {
+                        InferenceVcov::Hc0 => {
+                            let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
+                            for k in 0..k_tile {
+                                let a0 = a0s[k];
+                                let a1 = a1s[k];
+                                let hypot = &mut hypots[k];
+                                for (i, (&is_t1, &ri)) in
+                                    treat_flags.iter().zip(self.residuals.iter()).enumerate()
+                                {
+                                    let ci = if is_t1 {
+                                        scaled_div_contrib(a1, ri, n1_f, caller, i)?
+                                    } else {
+                                        scaled_div_contrib(a0, ri, n0_f, caller, i)?
+                                    };
+                                    hypot.add(ci);
+                                }
+                            }
+                            for (k, hypot) in hypots.into_iter().enumerate() {
+                                se_out[k0 + k] = hypot.finish()?;
+                            }
+                        }
+                        InferenceVcov::Cr0 => {
+                            let acc = cr0_acc.as_mut().ok_or_else(|| {
+                                SoError::InvalidInput(
+                                    "CR0 variance requires cluster labels on the root Sample"
+                                        .to_owned(),
+                                )
+                            })?;
+                            acc.reset(k_tile);
+                            let mut code_iter = self.fit_rows.cluster_codes().ok_or_else(|| {
+                                SoError::InvalidInput(
+                                    "CR0 variance requires cluster labels on the root Sample"
+                                        .to_owned(),
+                                )
+                            })?;
+                            for (i, (&is_t1, &ri)) in
+                                treat_flags.iter().zip(self.residuals.iter()).enumerate()
+                            {
+                                let g = code_iter.next().ok_or_else(|| {
+                                    SoError::InvalidInput(
+                                        "CR0 cluster code iterator ended prematurely".to_owned(),
+                                    )
+                                })?;
+                                let row_b = acc.row_mut(g, k_tile);
+                                if is_t1 {
+                                    for (k, &a1) in a1s.iter().enumerate() {
+                                        let ci = scaled_div_contrib(a1, ri, n1_f, caller, i)?;
+                                        row_b[k].add(ci);
+                                    }
+                                } else {
+                                    for (k, &a0) in a0s.iter().enumerate() {
+                                        let ci = scaled_div_contrib(a0, ri, n0_f, caller, i)?;
+                                        row_b[k].add(ci);
+                                    }
+                                }
+                            }
+                            acc.finalize_tile(k_tile, k0, &self.fit_rows, &mut se_out, |i, k| {
+                                if treat_flags[i] {
+                                    scaled_div_contrib(a1s[k], self.residuals[i], n1_f, caller, i)
+                                } else {
+                                    scaled_div_contrib(a0s[k], self.residuals[i], n0_f, caller, i)
+                                }
+                            })?;
+                        }
+                    }
+                    k0 += k_tile;
+                }
+            }
+            OlsStageFactor::Cholesky { x, xtx_inv } => {
+                let tile_rows = match vcov {
+                    InferenceVcov::Hc0 => CHOL_TILE_ROWS_HC0,
+                    InferenceVcov::Cr0 => CHOL_TILE_ROWS_CR0,
+                };
+                let mut tile_codes = [0_usize; CHOL_TILE_ROWS_CR0];
+
+                let mut k0 = 0;
+                while k0 < k_total {
+                    let k_tile = (k_total - k0).min(k_step);
+                    let l_tile = contrasts.subcols(k0, k_tile);
+                    let d_tile = xtx_inv.as_ref() * l_tile;
+                    for k in 0..k_tile {
+                        for j in 0..p {
+                            if !d_tile[(j, k)].is_finite() {
+                                return Err(SoError::NumericalInstability(format!(
+                                    "{caller}: non-finite (X^T X)^-1 L solve"
+                                )));
+                            }
+                        }
+                    }
+
+                    match vcov {
+                        InferenceVcov::Hc0 => {
+                            let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
+                            let mut r0 = 0;
+                            while r0 < m {
+                                let b = (m - r0).min(tile_rows);
+                                let z_tile = x.subrows(r0, b) * d_tile.as_ref();
+                                let r_slice = &self.residuals[r0..r0 + b];
+                                for (k, hypot) in hypots.iter_mut().enumerate() {
+                                    let z_col = z_tile.col(k);
+                                    for (i, &ri) in r_slice.iter().enumerate() {
+                                        let ci =
+                                            checked_contrib_product(z_col[i], ri, caller, r0 + i)?;
+                                        hypot.add(ci);
+                                    }
+                                }
+                                r0 += b;
+                            }
+                            for (k, hypot) in hypots.into_iter().enumerate() {
+                                se_out[k0 + k] = hypot.finish()?;
+                            }
+                        }
+                        InferenceVcov::Cr0 => {
+                            let acc = cr0_acc.as_mut().ok_or_else(|| {
+                                SoError::InvalidInput(
+                                    "CR0 variance requires cluster labels on the root Sample"
+                                        .to_owned(),
+                                )
+                            })?;
+                            acc.reset(k_tile);
+                            let mut code_iter = self.fit_rows.cluster_codes().ok_or_else(|| {
+                                SoError::InvalidInput(
+                                    "CR0 variance requires cluster labels on the root Sample"
+                                        .to_owned(),
+                                )
+                            })?;
+                            let mut r0 = 0;
+                            while r0 < m {
+                                let b = (m - r0).min(tile_rows);
+                                let z_tile = x.subrows(r0, b) * d_tile.as_ref();
+                                for slot in tile_codes.iter_mut().take(b) {
+                                    *slot = code_iter.next().ok_or_else(|| {
+                                        SoError::InvalidInput(
+                                            "CR0 cluster code iterator ended prematurely"
+                                                .to_owned(),
+                                        )
+                                    })?;
+                                }
+                                let r_slice = &self.residuals[r0..r0 + b];
+                                for (i, &ri) in r_slice.iter().enumerate() {
+                                    let g = tile_codes[i];
+                                    let row_b = acc.row_mut(g, k_tile);
+                                    for (k, bucket) in row_b.iter_mut().enumerate() {
+                                        let ci = checked_contrib_product(
+                                            z_tile[(i, k)],
+                                            ri,
+                                            caller,
+                                            r0 + i,
+                                        )?;
+                                        bucket.add(ci);
+                                    }
+                                }
+                                r0 += b;
+                            }
+                            acc.finalize_tile_with(
+                                k_tile,
+                                k0,
+                                &mut se_out,
+                                |k, flagged_slots, flagged_vals| {
+                                    let mut code_iter =
+                                        self.fit_rows.cluster_codes().ok_or_else(|| {
+                                            SoError::InvalidInput(
+                                                "CR0 variance requires cluster labels on the root Sample"
+                                                    .to_owned(),
+                                            )
+                                        })?;
+                                    let mut r0 = 0;
+                                    while r0 < m {
+                                        let b = (m - r0).min(tile_rows);
+                                        let mut tile_has_flagged = false;
+                                        for slot in tile_codes.iter_mut().take(b) {
+                                            let g = code_iter.next().ok_or_else(|| {
+                                                SoError::InvalidInput(
+                                                    "CR0 cluster code iterator ended prematurely"
+                                                        .to_owned(),
+                                                )
+                                            })?;
+                                            *slot = g;
+                                            if flagged_slots[g] != usize::MAX {
+                                                tile_has_flagged = true;
+                                            }
+                                        }
+                                        if tile_has_flagged {
+                                            let z_tile = x.subrows(r0, b) * d_tile.as_ref();
+                                            let r_slice = &self.residuals[r0..r0 + b];
+                                            for (i, (&g, &ri)) in tile_codes
+                                                .iter()
+                                                .take(b)
+                                                .zip(r_slice.iter())
+                                                .enumerate()
+                                            {
+                                                let slot = flagged_slots[g];
+                                                if slot != usize::MAX {
+                                                    flagged_vals[slot].push(
+                                                        checked_contrib_product(
+                                                            z_tile[(i, k)],
+                                                            ri,
+                                                            caller,
+                                                            r0 + i,
+                                                        )?,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        r0 += b;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                    }
+                    k0 += k_tile;
+                }
+            }
+            OlsStageFactor::Qr { qr } => {
+                return qr_batch_se(
+                    qr,
+                    contrasts,
+                    &self.residuals,
+                    &self.fit_rows,
+                    vcov,
+                    n_clusters,
+                    caller,
+                );
+            }
+        }
+
+        Ok(se_out)
     }
 }
 
@@ -811,6 +1767,173 @@ impl OlsStage {
     #[must_use]
     pub fn predictor_columns(&self) -> Option<Vec<&str>> {
         extract_predictor_columns(self.inner.formula_spec.as_deref())
+    }
+
+    /// Extract a composable first-order [`Estimate`] for the `col_index`-th fitted coefficient
+    /// $\hat{\beta}_j$ from this already-fitted stage with zero refitting and 0-ULP parity
+    /// against [`OlsModel::estimate`].
+    ///
+    /// For linear combinations of coefficients from the **same** fitted stage under CR0,
+    /// prefer [`Self::estimate_contrast`] (which evaluates exact direction-wise CR0
+    /// identifiability before lowering to an opaque `Estimate`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `col_index >= self.n_features()`, or
+    /// [`SoError::NumericalInstability`] if projecting contributions overflows or underflows.
+    pub fn estimate_coef(&self, col_index: usize) -> SoResult<Estimate> {
+        let p = self.inner.n_features;
+        if col_index >= p {
+            return Err(SoError::InvalidInput(format!(
+                "OlsStage::estimate_coef: col_index {col_index} out of bounds for {p} feature(s)"
+            )));
+        }
+        let center = self
+            .inner
+            .coef_center(col_index, "OlsStage::estimate_coef")?;
+        let mut c = vec![0.0_f64; p];
+        c[col_index] = 1.0;
+        let est_label = format!("{}[{col_index}]", self.inner.label);
+        self.inner
+            .estimate_contrast_labeled(&c, center, est_label, "OlsStage::estimate_coef")
+    }
+
+    /// Extract a composable first-order [`Estimate`] for the named formula term `term`
+    /// (including `"(Intercept)"`) from a formula-fitted stage with zero refitting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if this stage was not fitted via
+    /// [`OlsModel::fit_stage_formula`], if `term` is missing or ambiguous, or
+    /// [`SoError::NumericalInstability`] if projecting contributions overflows or underflows.
+    pub fn estimate_term(&self, term: &str) -> SoResult<Estimate> {
+        let col_index = resolve_stage_term_index(
+            "OlsStage::estimate_term",
+            self.inner.formula_spec.as_deref(),
+            term,
+        )?;
+        let p = self.inner.n_features;
+        let center = self
+            .inner
+            .coef_center(col_index, "OlsStage::estimate_term")?;
+        let mut c = vec![0.0_f64; p];
+        c[col_index] = 1.0;
+        let est_label = format!("{}[{term}]", self.inner.label);
+        self.inner
+            .estimate_contrast_labeled(&c, center, est_label, "OlsStage::estimate_term")
+    }
+
+    /// Extract a composable first-order [`Estimate`] for an arbitrary deterministic linear
+    /// contrast $c^\top \hat{\beta}$ from this already-fitted stage with zero refitting,
+    /// preserving two-part scalar center precision and exact direction-wise CR0 checking.
+    ///
+    /// Prefer this method over post-hoc `Estimate` subtraction (`b1.try_sub(&b2)`) when
+    /// forming linear combinations of coefficients from the **same** stage under CR0 so
+    /// cancelling nuisance single-cluster terms are verified directly on $c_1 - c_2$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrast.len() != self.n_features()`,
+    /// [`SoError::NonFiniteInput`] if any entry of `contrast` is non-finite, or
+    /// [`SoError::NumericalInstability`] if contrast evaluation overflows or underflows.
+    pub fn estimate_contrast(&self, contrast: &[f64]) -> SoResult<Estimate> {
+        validate_contrast_slice(
+            "OlsStage::estimate_contrast",
+            contrast,
+            self.inner.n_features,
+        )?;
+        let center = self
+            .inner
+            .contrast_center(contrast, "OlsStage::estimate_contrast")?;
+        let est_label = format!("contrast({})", self.inner.label);
+        self.inner.estimate_contrast_labeled(
+            contrast,
+            center,
+            est_label,
+            "OlsStage::estimate_contrast",
+        )
+    }
+
+    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $K$ contrast columns in
+    /// `contrasts` ($p \times K$) in a single row-tiled streaming pass over active stage rows
+    /// without allocating $O(N)$ root contribution vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrasts.nrows() != self.n_features()`,
+    /// [`SoError::NonFiniteInput`] on non-finite contrasts or `req.null`,
+    /// [`SoError::InvalidInput`] on invalid `req.alpha` or missing CR0 cluster metadata,
+    /// [`SoError::InsufficientObservations`] if CR0 has `< 2` active clusters or any contrast
+    /// fails leave-one-cluster-out identifiability, or [`SoError::NumericalInstability`] on
+    /// overflow, underflow, ambiguous CR0 rank drop, or scalar center precision failure.
+    pub fn infer_contrasts(
+        &self,
+        contrasts: MatRef<'_, f64>,
+        req: &InferenceRequest,
+    ) -> SoResult<Vec<Inference>> {
+        let p = self.inner.n_features;
+        let k_total = contrasts.ncols();
+        validate_contrast_matrix("OlsStage::infer_contrasts", contrasts, p)?;
+        let _ = finish_inference_from_se(0.0, 0.0, 0.0, 0.0, req, Vec::new(), Vec::new())?;
+
+        let n_clusters = if req.vcov == InferenceVcov::Cr0 {
+            let g = validate_batch_cr0_design(&self.inner.fit_rows, &self.inner.label)?;
+            check_batch_cr0_contrasts(self.inner.cr0_state.as_ref(), &self.inner.label, contrasts)?;
+            g
+        } else {
+            0
+        };
+        if k_total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut centers = Vec::with_capacity(k_total);
+        let mut col_buf = vec![0.0_f64; p];
+        for k in 0..k_total {
+            for (j, slot) in col_buf.iter_mut().enumerate() {
+                *slot = contrasts[(j, k)];
+            }
+            centers.push(
+                self.inner
+                    .contrast_center(&col_buf, "OlsStage::infer_contrasts")?,
+            );
+        }
+
+        let ses = self.inner.batch_se_contrasts(
+            contrasts,
+            req.vcov,
+            n_clusters,
+            "OlsStage::infer_contrasts",
+        )?;
+
+        let mut out = Vec::with_capacity(k_total);
+        for (&(hi, lo, err), &se) in centers.iter().zip(ses.iter()) {
+            out.push(finish_inference_from_se(
+                hi,
+                lo,
+                err,
+                se,
+                req,
+                Vec::new(),
+                Vec::new(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $p$ fitted coefficients
+    /// $\hat{\beta}_0, \dots, \hat{\beta}_{p-1}$ in one tiled streaming pass with zero refitting.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the exact validation, CR0, and numerical errors of [`Self::infer_contrasts`].
+    pub fn infer_coefs(&self, req: &InferenceRequest) -> SoResult<Vec<Inference>> {
+        let p = self.inner.n_features;
+        let mut eye = Mat::<f64>::zeros(p, p);
+        for j in 0..p {
+            eye[(j, j)] = 1.0;
+        }
+        self.infer_contrasts(eye.as_ref(), req)
     }
 
     /// Generate linear predictions $p_i = x_i^\top \hat{\beta}$ on `eval_rows` (allowing
@@ -1586,37 +2709,117 @@ struct LogitStageInner {
 }
 
 impl LogitStageInner {
+    /// Map raw parameter contrast $c \in \mathbb{R}^p$ to equilibrated coordinates
+    /// $g_{\text{eq}} = D_{\text{rms}}^{-1} c$ checking overflow/underflow.
+    fn equilibrate_contrast(&self, c: &[f64], caller: &str) -> SoResult<Vec<f64>> {
+        let mut g_eq = Vec::with_capacity(self.n_features);
+        for (j, (&cj, &rms)) in c.iter().zip(self.col_rms.iter()).enumerate() {
+            if cj == 0.0 {
+                g_eq.push(0.0);
+                continue;
+            }
+            let scaled = cj / rms;
+            if !scaled.is_finite() || scaled == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "{caller}: contrast equilibration not representable at index {j}"
+                )));
+            }
+            g_eq.push(scaled);
+        }
+        Ok(g_eq)
+    }
+
+    /// Compute two-part scalar center `(val_hi, val_lo, val_err)` for $c^\top \hat{\beta}$ via
+    /// FMA + `dd_add_with_err`. Reduces identically to `(coefficients[j], 0.0, 0.0)` for $c = e_j$.
+    fn contrast_center(&self, c: &[f64], caller: &str) -> SoResult<(f64, f64, f64)> {
+        let mut acc_hi = 0.0_f64;
+        let mut acc_lo = 0.0_f64;
+        let mut val_err = 0.0_f64;
+        for (j, (&cj, &bj)) in c.iter().zip(self.coefficients.iter()).enumerate() {
+            if cj == 0.0 || bj == 0.0 {
+                continue;
+            }
+            let p_hi = cj * bj;
+            let p_lo = cj.mul_add(bj, -p_hi);
+            if !p_hi.is_finite() || !p_lo.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{caller}: non-finite contrast product at index {j}"
+                )));
+            }
+            let ((n_hi, n_lo), e_a) = dd_add_with_err(acc_hi, acc_lo, p_hi, p_lo)?;
+            acc_hi = n_hi;
+            acc_lo = n_lo;
+            val_err += e_a;
+        }
+        if !acc_hi.is_finite() || !acc_lo.is_finite() || !val_err.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{caller}: non-finite contrast center"
+            )));
+        }
+        Ok((acc_hi, acc_lo, val_err))
+    }
+
+    /// Project equilibrated contrast `g_scaled = D^{-1} c` via weighted QR into active-row
+    /// signed contributions $\widetilde{q}_k r_k^{\text{Pearson}}$.
+    fn scaled_contrast_contributions(&self, g_scaled: &[f64], caller: &str) -> SoResult<Vec<f64>> {
+        let q_tilde = self.qr_wx.solve_x_xtx_inv_contrast(g_scaled)?;
+        let m = self.pearson_resid.len();
+        let mut signed = Vec::with_capacity(m);
+        for (k, (&qk, &rk)) in q_tilde.iter().zip(self.pearson_resid.iter()).enumerate() {
+            signed.push(checked_contrib_product(qk, rk, caller, k)?);
+        }
+        Ok(signed)
+    }
+
     /// Project an equilibrated parameter contrast `g_scaled = D^{-1} g` ($p_1$-vector) onto
     /// root-aligned Stage-1 signed contributions via weighted QR without forming normal equations:
     /// $\widetilde{q} = W_F^{1/2}\check{X}_F(\check{X}_F^\top W_F \check{X}_F)^{-1} g_{\text{scaled}}$,
     /// $c_k^{\text{upstream}} = \widetilde{q}_k r_k^{\text{Pearson}}$.
     fn pullback_scaled_contrast(&self, g_scaled: &[f64]) -> SoResult<Estimate> {
-        let q_tilde = self.qr_wx.solve_x_xtx_inv_contrast(g_scaled)?;
-        let m = self.pearson_resid.len();
-        let mut signed = Vec::with_capacity(m);
-        for (k, (&qk, &rk)) in q_tilde.iter().zip(self.pearson_resid.iter()).enumerate() {
-            let ck = qk * rk;
-            if !ck.is_finite() || (qk != 0.0 && rk != 0.0 && ck == 0.0) {
-                return Err(SoError::NumericalInstability(format!(
-                    "LogitStage::pullback: nonzero upstream contribution not representable at local index {k}"
-                )));
-            }
-            signed.push(ck);
-        }
-        let mut est =
+        let signed = self.scaled_contrast_contributions(g_scaled, "LogitStage::pullback")?;
+        let est =
             Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
-        if let Some(ref cr0) = self.cr0_state {
-            match cr0.check_contrast(g_scaled)? {
-                Cr0Estimability::Estimable => {}
-                Cr0Estimability::StructuralDependence(reason) => {
-                    est = est.with_cr0_restriction(reason, 1)?;
-                }
-                Cr0Estimability::NumericalUncertainty(reason) => {
-                    est = est.with_cr0_numerical_uncertainty(reason)?;
-                }
-            }
-        }
-        Ok(est)
+        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), g_scaled)
+    }
+
+    fn estimate_contrast_labeled(
+        &self,
+        c: &[f64],
+        center: (f64, f64, f64),
+        estimate_label: String,
+        caller: &str,
+    ) -> SoResult<Estimate> {
+        let g_eq = self.equilibrate_contrast(c, caller)?;
+        let signed = self.scaled_contrast_contributions(&g_eq, caller)?;
+        let est = Estimate::from_stage_contributions_two_part(
+            &self.fit_rows,
+            &self.stage_id,
+            &self.label,
+            center.0,
+            center.1,
+            center.2,
+            &signed,
+            estimate_label,
+        )?;
+        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), &g_eq)
+    }
+
+    fn batch_se_equilibrated(
+        &self,
+        g_eq_mat: MatRef<'_, f64>,
+        vcov: InferenceVcov,
+        n_clusters: usize,
+        caller: &str,
+    ) -> SoResult<Vec<f64>> {
+        qr_batch_se(
+            &self.qr_wx,
+            g_eq_mat,
+            &self.pearson_resid,
+            &self.fit_rows,
+            vcov,
+            n_clusters,
+            caller,
+        )
     }
 }
 
@@ -1761,6 +2964,178 @@ impl LogitStage {
     #[must_use]
     pub fn predictor_columns(&self) -> Option<Vec<&str>> {
         extract_predictor_columns(self.inner.formula_spec.as_deref())
+    }
+
+    /// Extract a composable first-order [`Estimate`] for the `col_index`-th fitted log-odds
+    /// coefficient $\hat{\beta}_j$ from this already-fitted canonical Bernoulli Logit stage
+    /// with zero refitting and exact M-estimation Fisher-sandwich influence contributions.
+    ///
+    /// For linear combinations of log-odds coefficients from the **same** stage under CR0,
+    /// prefer [`Self::estimate_contrast`] so direction-wise CR0 identifiability is verified
+    /// directly on $c_1 - c_2$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `col_index >= self.n_features()`, or
+    /// [`SoError::NumericalInstability`] if equilibration or projection overflows or underflows.
+    pub fn estimate_coef(&self, col_index: usize) -> SoResult<Estimate> {
+        let p = self.inner.n_features;
+        if col_index >= p {
+            return Err(SoError::InvalidInput(format!(
+                "LogitStage::estimate_coef: col_index {col_index} out of bounds for {p} feature(s)"
+            )));
+        }
+        let center = (self.inner.coefficients[col_index], 0.0, 0.0);
+        let mut c = vec![0.0_f64; p];
+        c[col_index] = 1.0;
+        let est_label = format!("{}[{col_index}]", self.inner.label);
+        self.inner
+            .estimate_contrast_labeled(&c, center, est_label, "LogitStage::estimate_coef")
+    }
+
+    /// Extract a composable first-order [`Estimate`] for the named formula term `term`
+    /// (including `"(Intercept)"`) on the log-odds scale from a formula-fitted stage with zero
+    /// refitting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if this stage was not fitted via
+    /// [`LogitModel::fit_stage_formula`], if `term` is missing or ambiguous, or
+    /// [`SoError::NumericalInstability`] if equilibration or projection overflows or underflows.
+    pub fn estimate_term(&self, term: &str) -> SoResult<Estimate> {
+        let col_index = resolve_stage_term_index(
+            "LogitStage::estimate_term",
+            self.inner.formula_spec.as_deref(),
+            term,
+        )?;
+        let p = self.inner.n_features;
+        let center = (self.inner.coefficients[col_index], 0.0, 0.0);
+        let mut c = vec![0.0_f64; p];
+        c[col_index] = 1.0;
+        let est_label = format!("{}[{term}]", self.inner.label);
+        self.inner
+            .estimate_contrast_labeled(&c, center, est_label, "LogitStage::estimate_term")
+    }
+
+    /// Extract a composable first-order [`Estimate`] for an arbitrary deterministic linear
+    /// contrast $c^\top \hat{\beta}$ on the log-odds scale from this already-fitted stage
+    /// with zero refitting and exact direction-wise CR0 checking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrast.len() != self.n_features()`,
+    /// [`SoError::NonFiniteInput`] if any entry of `contrast` is non-finite, or
+    /// [`SoError::NumericalInstability`] if equilibration or projection overflows or underflows.
+    pub fn estimate_contrast(&self, contrast: &[f64]) -> SoResult<Estimate> {
+        validate_contrast_slice(
+            "LogitStage::estimate_contrast",
+            contrast,
+            self.inner.n_features,
+        )?;
+        let center = self
+            .inner
+            .contrast_center(contrast, "LogitStage::estimate_contrast")?;
+        let est_label = format!("contrast({})", self.inner.label);
+        self.inner.estimate_contrast_labeled(
+            contrast,
+            center,
+            est_label,
+            "LogitStage::estimate_contrast",
+        )
+    }
+
+    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $K$ log-odds contrast
+    /// columns in `contrasts` ($p \times K$) using multi-RHS weighted QR projections without
+    /// allocating $O(N)$ root contribution vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrasts.nrows() != self.n_features()`,
+    /// [`SoError::NonFiniteInput`] on non-finite contrasts or `req.null`,
+    /// [`SoError::InvalidInput`] on invalid `req.alpha` or missing CR0 cluster metadata,
+    /// [`SoError::InsufficientObservations`] if CR0 has `< 2` active clusters or any contrast
+    /// fails leave-one-cluster-out identifiability, or [`SoError::NumericalInstability`] on
+    /// equilibration, projection, precision, or CR0 rank-ambiguity failure.
+    pub fn infer_contrasts(
+        &self,
+        contrasts: MatRef<'_, f64>,
+        req: &InferenceRequest,
+    ) -> SoResult<Vec<Inference>> {
+        let p = self.inner.n_features;
+        let k_total = contrasts.ncols();
+        validate_contrast_matrix("LogitStage::infer_contrasts", contrasts, p)?;
+        let _ = finish_inference_from_se(0.0, 0.0, 0.0, 0.0, req, Vec::new(), Vec::new())?;
+
+        let mut g_eq_mat = Mat::<f64>::zeros(p, k_total);
+        let mut centers = Vec::with_capacity(k_total);
+        let mut col_buf = vec![0.0_f64; p];
+        for k in 0..k_total {
+            for (j, slot) in col_buf.iter_mut().enumerate() {
+                *slot = contrasts[(j, k)];
+            }
+            let g_eq = self
+                .inner
+                .equilibrate_contrast(&col_buf, "LogitStage::infer_contrasts")?;
+            for (j, &val) in g_eq.iter().enumerate() {
+                g_eq_mat[(j, k)] = val;
+            }
+            centers.push(
+                self.inner
+                    .contrast_center(&col_buf, "LogitStage::infer_contrasts")?,
+            );
+        }
+
+        let n_clusters = if req.vcov == InferenceVcov::Cr0 {
+            let g = validate_batch_cr0_design(&self.inner.fit_rows, &self.inner.label)?;
+            check_batch_cr0_contrasts(
+                self.inner.cr0_state.as_ref(),
+                &self.inner.label,
+                g_eq_mat.as_ref(),
+            )?;
+            g
+        } else {
+            0
+        };
+        if k_total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let ses = self.inner.batch_se_equilibrated(
+            g_eq_mat.as_ref(),
+            req.vcov,
+            n_clusters,
+            "LogitStage::infer_contrasts",
+        )?;
+
+        let mut out = Vec::with_capacity(k_total);
+        for (&(hi, lo, err), &se) in centers.iter().zip(ses.iter()) {
+            out.push(finish_inference_from_se(
+                hi,
+                lo,
+                err,
+                se,
+                req,
+                Vec::new(),
+                Vec::new(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Evaluate pointwise HC0 or one-way CR0 [`Inference`] for all $p$ fitted log-odds
+    /// coefficients $\hat{\beta}_0, \dots, \hat{\beta}_{p-1}$ in one multi-RHS weighted QR pass
+    /// with zero refitting.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the exact validation, CR0, and numerical errors of [`Self::infer_contrasts`].
+    pub fn infer_coefs(&self, req: &InferenceRequest) -> SoResult<Vec<Inference>> {
+        let p = self.inner.n_features;
+        let mut eye = Mat::<f64>::zeros(p, p);
+        for j in 0..p {
+            eye[(j, j)] = 1.0;
+        }
+        self.infer_contrasts(eye.as_ref(), req)
     }
 
     /// Generate predicted probabilities $p_j = \sigma((x_{E,j}^*)^\top \hat{\beta})$ on

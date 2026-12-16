@@ -3233,3 +3233,221 @@ fn phase2c_logit_stage_solver_counts_separation_outlier_convergence_and_cr0() {
         Err(SoError::NumericalInstability(_))
     ));
 }
+
+#[test]
+fn phase3a_single_fit_solver_counts_0ulp_parity_and_validation() {
+    use crate::linear::{OlsSolverCounts, ols_solver_counts, reset_ols_solver_counts};
+    use crate::stage::{logit_solver_counts, reset_logit_solver_counts};
+    use so_core::{OwnedColumn, Table};
+    use so_infer::{InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+
+    let hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+
+    // 1. OlsSolverCounts: S0 runs K=6 fits vs S1/S2/S3 run exactly 1 fit (0 refits!).
+    let n = 48usize;
+    let p = 6usize;
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) * 3 + 5).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i / 6) as i64).collect();
+    let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+    let rows = sample.rows();
+    let x = Mat::from_fn(n, p, |i, j| match j {
+        0 => 1.0,
+        1 => ((i % 7) as f64 - 3.0) * 0.4,
+        2 => (((i * 5 + 1) % 11) as f64 - 5.0) * 0.25,
+        3 => {
+            if i % 2 == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        4 => (((i * 3 + 2) % 9) as f64 - 4.0) * 0.3,
+        _ => (((i * 7 + 4) % 13) as f64 - 6.0) * 0.2,
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            1.5 + 0.8 * x[(i, 1)] - 0.5 * x[(i, 2)] + 1.2 * x[(i, 3)] + 0.3 * x[(i, 4)]
+                - 0.4 * x[(i, 5)]
+                + (((i * 11 + 3) % 7) as f64 - 3.0) * 0.15
+        })
+        .collect();
+
+    // Baseline S0: K=6 calls to OlsModel::estimate execute 6 scalar solves + 6 cholesky attempts.
+    reset_ols_solver_counts();
+    let mut base_hc0 = Vec::with_capacity(p);
+    let mut base_cr0 = Vec::with_capacity(p);
+    for j in 0..p {
+        let e = OlsModel::estimate(&rows, x.as_ref(), &y, j).unwrap();
+        base_hc0.push(e.infer(&hc0).unwrap());
+        base_cr0.push(e.infer(&cr0).unwrap());
+    }
+    assert_eq!(
+        ols_solver_counts(),
+        OlsSolverCounts {
+            full_fits: 0,
+            scalar_solves: p,
+            stage_fits: 0,
+            cholesky_attempts: p,
+            qr_fallbacks: 0,
+        }
+    );
+
+    // S1 / S2 / S3: single fit_stage + K estimate_coef + K estimate_contrast + infer_coefs = 1 fit!
+    reset_ols_solver_counts();
+    let stage = OlsModel::fit_stage(&rows, x.as_ref(), &y, "ols6").unwrap();
+    let after_fit = ols_solver_counts();
+    assert_eq!(after_fit.stage_fits, 1);
+    assert_eq!(after_fit.cholesky_attempts, 1);
+    assert_eq!(after_fit.scalar_solves, 0);
+
+    for j in 0..p {
+        let e_coef = stage.estimate_coef(j).unwrap();
+        let mut ej = vec![0.0; p];
+        ej[j] = 1.0;
+        let e_con = stage.estimate_contrast(&ej).unwrap();
+
+        // 0-ULP bit-exact parity against OlsModel::estimate on estimate, SE, CI, z, p!
+        for (req, base) in [(&hc0, &base_hc0[j]), (&cr0, &base_cr0[j])] {
+            let inf_c = e_coef.infer(req).unwrap();
+            let inf_g = e_con.infer(req).unwrap();
+            assert_eq!(inf_c.estimate.to_bits(), base.estimate.to_bits());
+            assert_eq!(inf_g.estimate.to_bits(), base.estimate.to_bits());
+            assert_eq!(
+                inf_c.std_error.unwrap().to_bits(),
+                base.std_error.unwrap().to_bits()
+            );
+            assert_eq!(
+                inf_g.std_error.unwrap().to_bits(),
+                base.std_error.unwrap().to_bits()
+            );
+            assert_eq!(
+                inf_c.statistic.unwrap().to_bits(),
+                base.statistic.unwrap().to_bits()
+            );
+        }
+    }
+    let batch_hc0 = stage.infer_coefs(&hc0).unwrap();
+    let batch_cr0 = stage.infer_coefs(&cr0).unwrap();
+    for j in 0..p {
+        assert_eq!(
+            batch_hc0[j].estimate.to_bits(),
+            base_hc0[j].estimate.to_bits()
+        );
+        assert_eq!(
+            batch_cr0[j].estimate.to_bits(),
+            base_cr0[j].estimate.to_bits()
+        );
+        let rel_h = (batch_hc0[j].std_error.unwrap() - base_hc0[j].std_error.unwrap()).abs()
+            / base_hc0[j].std_error.unwrap();
+        let rel_c = (batch_cr0[j].std_error.unwrap() - base_cr0[j].std_error.unwrap()).abs()
+            / base_cr0[j].std_error.unwrap();
+        assert!(rel_h <= 1e-14, "col {j} HC0 rel_err={rel_h:e}");
+        assert!(rel_c <= 1e-14, "col {j} CR0 rel_err={rel_c:e}");
+    }
+    assert_eq!(ols_solver_counts(), after_fit);
+
+    // 2. Formula estimate_term (including "(Intercept)") and array-stage rejection.
+    let mut tbl = Table::new();
+    tbl.insert("y".to_owned(), OwnedColumn::F64(y.clone()))
+        .unwrap();
+    tbl.insert(
+        "x1".to_owned(),
+        OwnedColumn::F64((0..n).map(|i| x[(i, 1)]).collect()),
+    )
+    .unwrap();
+    tbl.insert(
+        "x2".to_owned(),
+        OwnedColumn::F64((0..n).map(|i| x[(i, 2)]).collect()),
+    )
+    .unwrap();
+    let f_stage = OlsModel::fit_stage_formula(&rows, &tbl.as_view(), "y ~ x1 + x2").unwrap();
+    let b0_t = f_stage.estimate_term("(Intercept)").unwrap();
+    let b0_i = f_stage.estimate_coef(0).unwrap();
+    assert_eq!(b0_t.value().to_bits(), b0_i.value().to_bits());
+    assert_eq!(b0_t.label(), "ols_stage(y ~ x1 + x2)[(Intercept)]");
+    assert_eq!(b0_i.label(), "ols_stage(y ~ x1 + x2)[0]");
+    let b1_t = f_stage.estimate_term("x1").unwrap();
+    let b1_i = f_stage.estimate_coef(1).unwrap();
+    assert_eq!(b1_t.value().to_bits(), b1_i.value().to_bits());
+    assert!(matches!(
+        f_stage.estimate_term("missing"),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        stage.estimate_term("x1"),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        stage.estimate_coef(p),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // 3. LogitSolverCounts: 1 fit, 0 refits on estimate_coef/term/contrast + infer_coefs.
+    let y_bin: Vec<f64> = (0..n)
+        .map(|i| {
+            if -0.2 + 0.9 * x[(i, 1)] - 0.7 * x[(i, 2)] + (((i * 17 + 5) % 9) as f64 - 4.0) * 0.45
+                > 0.0
+            {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    tbl.insert("yb".to_owned(), OwnedColumn::F64(y_bin))
+        .unwrap();
+    reset_logit_solver_counts();
+    let l_stage = LogitModel::fit_stage_formula(&rows, &tbl.as_view(), "yb ~ x1 + x2").unwrap();
+    let after_logit = logit_solver_counts();
+    assert_eq!(after_logit.stage_fits, 1);
+    assert!(after_logit.newton_iters >= 3);
+    assert_eq!(after_logit.pullbacks, 0);
+
+    let lb0 = l_stage.estimate_term("(Intercept)").unwrap();
+    let lb1 = l_stage.estimate_term("x1").unwrap();
+    let ldiff = l_stage.estimate_contrast(&[0.0, 1.0, -1.0]).unwrap();
+    let l_batch_h = l_stage.infer_coefs(&hc0).unwrap();
+    let l_batch_c = l_stage.infer_coefs(&cr0).unwrap();
+    assert_eq!(l_batch_h.len(), 3);
+    assert_eq!(l_batch_c.len(), 3);
+    assert_eq!(lb0.infer(&hc0).unwrap().status, InferenceStatus::Ok);
+    assert_eq!(lb1.infer(&cr0).unwrap().status, InferenceStatus::Ok);
+    assert_eq!(ldiff.infer(&cr0).unwrap().status, InferenceStatus::Ok);
+    assert_eq!(logit_solver_counts(), after_logit);
+
+    // 4. Empty K=0 contrast matrix still validates req and CR0 cluster metadata.
+    let empty_c = Mat::<f64>::zeros(p, 0);
+    assert!(
+        stage
+            .infer_contrasts(empty_c.as_ref(), &hc0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        stage
+            .infer_contrasts(empty_c.as_ref(), &cr0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        stage.infer_contrasts(empty_c.as_ref(), &hc0.with_alpha(1.5)),
+        Err(SoError::InvalidInput(_))
+    ));
+    let no_cl_sample = Sample::new(&ids, None).unwrap();
+    let no_cl_stage = OlsModel::fit_stage(&no_cl_sample.rows(), x.as_ref(), &y, "nocl").unwrap();
+    assert!(matches!(
+        no_cl_stage.infer_contrasts(empty_c.as_ref(), &cr0),
+        Err(SoError::InvalidInput(_))
+    ));
+    let one_cl_sample = Sample::new(&ids, Some(&vec![7_i64; n])).unwrap();
+    let one_cl_stage = OlsModel::fit_stage(&one_cl_sample.rows(), x.as_ref(), &y, "onecl").unwrap();
+    assert!(matches!(
+        one_cl_stage.infer_contrasts(empty_c.as_ref(), &cr0),
+        Err(SoError::InsufficientObservations {
+            required: 2,
+            actual: 1,
+            ..
+        })
+    ));
+}

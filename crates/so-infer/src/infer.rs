@@ -381,36 +381,135 @@ fn evaluate_inference(
     }
 
     let se = reduce_se_inner(inner, req.vcov, &mut scratch)?;
+    let inference = finish_inference_from_se_validated(
+        inner.value(),
+        inner.value_lo(),
+        inner.value_err_bound(),
+        se,
+        z_crit,
+        req,
+        denominator_checks,
+        diagnostics,
+    )?;
+
+    Ok(EvaluatedInference {
+        inference,
+        union_active_clusters,
+    })
+}
+
+/// Assemble a complete pointwise [`Inference`] record from a two-part scalar center
+/// `(value_hi, value_lo, value_err_bound)` and an already-validated raw HC0/CR0 standard
+/// error `se`, applying identical `Degenerate`, precision-bound, two-part center,
+/// CI-resolution-loss, `1 - alpha` saturation, subnormal `erfc`, and `p_value_underflow`
+/// semantics as [`crate::Estimate::infer`].
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `req.alpha` is outside `(0, 1)`, `value_err_bound < 0.0`,
+/// or `se < 0.0`; [`SoError::NonFiniteInput`] if `req.null`, `value_hi`, `value_lo`,
+/// `value_err_bound`, or `se` is non-finite; or [`SoError::NumericalInstability`] if scalar
+/// normalization, precision-bound checks, CI endpoints, or the test statistic fail.
+pub fn finish_inference_from_se(
+    value_hi: f64,
+    value_lo: f64,
+    value_err_bound: f64,
+    se: f64,
+    req: &InferenceRequest,
+    denominator_checks: Vec<DenominatorCheck>,
+    diagnostics: Vec<String>,
+) -> SoResult<Inference> {
+    let z_crit = validate_request(req)?;
+    if !value_hi.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "value_hi".to_owned(),
+            index: 0,
+        });
+    }
+    if !value_lo.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "value_lo".to_owned(),
+            index: 0,
+        });
+    }
+    if !value_err_bound.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "value_err_bound".to_owned(),
+            index: 0,
+        });
+    }
+    if value_err_bound < 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "finish_inference_from_se: value_err_bound must be non-negative, got {value_err_bound}"
+        )));
+    }
+    if !se.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "se".to_owned(),
+            index: 0,
+        });
+    }
+    if se < 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "finish_inference_from_se: standard error must be non-negative, got {se}"
+        )));
+    }
+    let ((norm_hi, norm_lo), norm_err) = dd_add_with_err(value_hi, value_lo, 0.0, 0.0)?;
+    let total_err = value_err_bound + norm_err;
+    if !total_err.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "finish_inference_from_se: scalar error bound overflowed".to_owned(),
+        ));
+    }
+    finish_inference_from_se_validated(
+        norm_hi,
+        norm_lo,
+        total_err,
+        se,
+        z_crit,
+        req,
+        denominator_checks,
+        diagnostics,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal shared scalar-to-Inference tail matching Estimate::infer identically"
+)]
+fn finish_inference_from_se_validated(
+    est_hi: f64,
+    est_lo: f64,
+    est_err: f64,
+    se: f64,
+    z_crit: f64,
+    req: &InferenceRequest,
+    denominator_checks: Vec<DenominatorCheck>,
+    mut diagnostics: Vec<String>,
+) -> SoResult<Inference> {
     if se == 0.0 {
         diagnostics.push(
             "confirmed exact zero contribution norm under requested variance design; interval and test withheld".to_owned(),
         );
-        return Ok(EvaluatedInference {
-            inference: Inference {
-                estimate: inner.value(),
-                std_error: Some(0.0),
-                conf_int: None,
-                half_width: None,
-                ci_resolution_loss: false,
-                statistic: None,
-                p_value: None,
-                log_p_value: None,
-                p_value_underflow: false,
-                status: InferenceStatus::Degenerate,
-                alpha: req.alpha,
-                null: req.null,
-                vcov: req.vcov,
-                reference_law: REFERENCE_LAW,
-                denominator_checks,
-                diagnostics,
-            },
-            union_active_clusters,
+        return Ok(Inference {
+            estimate: est_hi,
+            std_error: Some(0.0),
+            conf_int: None,
+            half_width: None,
+            ci_resolution_loss: false,
+            statistic: None,
+            p_value: None,
+            log_p_value: None,
+            p_value_underflow: false,
+            status: InferenceStatus::Degenerate,
+            alpha: req.alpha,
+            null: req.null,
+            vcov: req.vcov,
+            reference_law: REFERENCE_LAW,
+            denominator_checks,
+            diagnostics,
         });
     }
-
-    let est_hi = inner.value();
-    let est_lo = inner.value_lo();
-    let est_err = inner.value_err_bound();
 
     let (diff_opt, sub_err) = match dd_add_with_err(est_hi, est_lo, -req.null, 0.0) {
         Ok(((d_hi, d_lo), step_err)) => (Some((d_hi, d_lo)), step_err),
@@ -492,26 +591,23 @@ fn evaluate_inference(
     };
     let log_p_value = log_p.is_finite().then_some(log_p);
 
-    Ok(EvaluatedInference {
-        inference: Inference {
-            estimate: inner.value(),
-            std_error: Some(se),
-            conf_int: Some(conf_int),
-            half_width: Some(half_width),
-            ci_resolution_loss,
-            statistic: Some(statistic),
-            p_value,
-            log_p_value,
-            p_value_underflow,
-            status: InferenceStatus::Ok,
-            alpha: req.alpha,
-            null: req.null,
-            vcov: req.vcov,
-            reference_law: REFERENCE_LAW,
-            denominator_checks,
-            diagnostics,
-        },
-        union_active_clusters,
+    Ok(Inference {
+        estimate: est_hi,
+        std_error: Some(se),
+        conf_int: Some(conf_int),
+        half_width: Some(half_width),
+        ci_resolution_loss,
+        statistic: Some(statistic),
+        p_value,
+        log_p_value,
+        p_value_underflow,
+        status: InferenceStatus::Ok,
+        alpha: req.alpha,
+        null: req.null,
+        vcov: req.vcov,
+        reference_law: REFERENCE_LAW,
+        denominator_checks,
+        diagnostics,
     })
 }
 

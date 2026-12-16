@@ -16,7 +16,7 @@ use faer::linalg::solvers::{ColPivQr, DenseSolveCore, Llt, PartialPivLu, Qr, Sol
 use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
-use faer::{Accum, Col, ColRef, Conj, Mat, MatRef, Side};
+use faer::{Accum, Col, ColRef, Conj, Mat, MatMut, MatRef, Side};
 use so_core::{SoError, SoResult};
 
 use crate::group::neumaier_sum;
@@ -580,6 +580,133 @@ impl ColPivQrSolver {
             out.push(val);
         }
         Ok(out)
+    }
+
+    /// Compute multi-RHS contrast score-projection columns
+    /// $Z = X (X^\top X)^{-1} L = Q (R^{-\top} \Pi^\top L) \in \mathbb{R}^{m \times k}$
+    /// into caller-supplied `out_z` using a single BLAS-3 lower-triangular solve and a
+    /// single block Householder apply across all $k$ columns without forming $X^\top X$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if `self.rank() < self.ncols()`,
+    /// [`SoError::DimensionMismatch`] if `contrasts.nrows() != self.ncols()`,
+    /// `out_z.nrows() != self.nrows()`, or `out_z.ncols() != contrasts.ncols()`,
+    /// [`SoError::NonFiniteInput`] if `contrasts` has non-finite entries, or
+    /// [`SoError::NumericalInstability`] if the triangular solve or Householder apply overflows.
+    pub fn solve_x_xtx_inv_contrasts(
+        &self,
+        contrasts: MatRef<'_, f64>,
+        mut out_z: MatMut<'_, f64>,
+    ) -> SoResult<()> {
+        let p = self.ncols;
+        let k = contrasts.ncols();
+        if contrasts.nrows() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "ColPivQrSolver::solve_x_xtx_inv_contrasts contrasts rows".to_owned(),
+                expected: p,
+                actual: contrasts.nrows(),
+            });
+        }
+        if out_z.nrows() != self.nrows {
+            return Err(SoError::DimensionMismatch {
+                context: "ColPivQrSolver::solve_x_xtx_inv_contrasts out_z rows".to_owned(),
+                expected: self.nrows,
+                actual: out_z.nrows(),
+            });
+        }
+        if out_z.ncols() != k {
+            return Err(SoError::DimensionMismatch {
+                context: "ColPivQrSolver::solve_x_xtx_inv_contrasts out_z cols".to_owned(),
+                expected: k,
+                actual: out_z.ncols(),
+            });
+        }
+        if self.rank < p {
+            return Err(SoError::SingularMatrix(format!(
+                "ColPivQrSolver::solve_x_xtx_inv_contrasts requires full column rank {p}, got {}",
+                self.rank
+            )));
+        }
+        for col in 0..k {
+            for row in 0..p {
+                if !contrasts[(row, col)].is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "contrasts".to_owned(),
+                        index: col * p + row,
+                    });
+                }
+            }
+        }
+        if k == 0 {
+            return Ok(());
+        }
+
+        let mut rhs = Mat::<f64>::zeros(p, k);
+        match &self.inner {
+            QrFactorInner::Blocked(_) => {
+                for col in 0..k {
+                    for row in 0..p {
+                        rhs[(row, col)] = contrasts[(row, col)];
+                    }
+                }
+            }
+            QrFactorInner::Pivoted(qr) => {
+                let fwd = qr.P().arrays().0;
+                for col in 0..k {
+                    for (j, &orig_idx) in fwd[..p].iter().enumerate() {
+                        rhs[(j, col)] = contrasts[(orig_idx, col)];
+                    }
+                }
+            }
+        }
+
+        let par = faer::get_global_parallelism();
+        let r_t = self.inner.thin_r().get(..p, ..p).transpose();
+        solve_lower_triangular_in_place(r_t, rhs.as_mut(), par);
+
+        out_z.fill(0.0);
+        for col in 0..k {
+            for row in 0..p {
+                let val = rhs[(row, col)];
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "ColPivQrSolver::solve_x_xtx_inv_contrasts: R^T triangular solve produced non-finite value"
+                            .to_owned(),
+                    ));
+                }
+                out_z[(row, col)] = val;
+            }
+        }
+
+        let q_basis = self.inner.q_basis().get(.., ..p);
+        let q_coeff = self.inner.q_coeff().get(.., ..p);
+        let block_size = q_coeff.nrows();
+        let mut mem = MemBuffer::new(
+            apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(
+                self.nrows, block_size, k,
+            ),
+        );
+        apply_block_householder_sequence_on_the_left_in_place_with_conj(
+            q_basis,
+            q_coeff,
+            Conj::No,
+            out_z.as_mut(),
+            par,
+            MemStack::new(&mut mem),
+        );
+
+        for col in 0..k {
+            for i in 0..self.nrows {
+                if !out_z[(i, col)].is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "ColPivQrSolver::solve_x_xtx_inv_contrasts produced non-finite value"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

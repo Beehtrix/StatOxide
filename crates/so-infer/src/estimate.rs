@@ -1015,14 +1015,60 @@ impl Estimate {
         signed: &[f64],
         label: impl Into<String>,
     ) -> SoResult<Self> {
+        let label_str = label.into();
         Self::build_leaf_estimate(
             rows,
             value_hi,
             value_lo,
             value_err_bound,
             signed,
-            label,
+            label_str.clone(),
+            label_str,
             Arc::new(()),
+        )
+    }
+
+    /// Construct a scalar [`Estimate`] carrying a two-part center `(value_hi, value_lo)` and
+    /// shared [`StageIdentity`] provenance while separating the participating stage label
+    /// (`stage_label` in [`LeafInfo::label`]) from the expression display label
+    /// (`estimate_label` in [`Estimate::label`]).
+    ///
+    /// Splitting `stage_label` from `estimate_label` guarantees that composing multiple
+    /// coefficients, contrasts, and downstream pullbacks from the same fitted stage
+    /// deduplicates [`Explanation::leaves`] commutatively to a single deterministic stage
+    /// leaf regardless of operand order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `value_hi`, `value_lo`, `value_err_bound`, or
+    /// any entry of `signed` is non-finite; [`SoError::InvalidInput`] if `value_err_bound < 0.0`;
+    /// [`SoError::DimensionMismatch`] if `signed.len() != rows.len()`;
+    /// [`SoError::InsufficientObservations`] if `rows.len() < 2`; or
+    /// [`SoError::NumericalInstability`] if normalizing `value_hi + value_lo` or summing
+    /// `signed` overflows.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "two-part center plus separate stage and expression labels avoid ambiguous parameter bundling"
+    )]
+    pub fn from_stage_contributions_two_part(
+        rows: &Rows,
+        stage: &StageIdentity,
+        stage_label: impl Into<String>,
+        value_hi: f64,
+        value_lo: f64,
+        value_err_bound: f64,
+        signed: &[f64],
+        estimate_label: impl Into<String>,
+    ) -> SoResult<Self> {
+        Self::build_leaf_estimate(
+            rows,
+            value_hi,
+            value_lo,
+            value_err_bound,
+            signed,
+            stage_label.into(),
+            estimate_label.into(),
+            Arc::clone(&stage.token),
         )
     }
 
@@ -1043,16 +1089,31 @@ impl Estimate {
         signed: &[f64],
         label: impl Into<String>,
     ) -> SoResult<Self> {
-        Self::build_leaf_estimate(rows, 0.0, 0.0, 0.0, signed, label, Arc::clone(&stage.token))
+        let label_str = label.into();
+        Self::build_leaf_estimate(
+            rows,
+            0.0,
+            0.0,
+            0.0,
+            signed,
+            label_str.clone(),
+            label_str,
+            Arc::clone(&stage.token),
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal shared leaf builder separating stage_label from estimate_label"
+    )]
     fn build_leaf_estimate(
         rows: &Rows,
         value_hi: f64,
         value_lo: f64,
         value_err_bound: f64,
         signed: &[f64],
-        label: impl Into<String>,
+        stage_label: String,
+        estimate_label: String,
         leaf_identity: Arc<()>,
     ) -> SoResult<Self> {
         if !value_hi.is_finite() {
@@ -1134,11 +1195,10 @@ impl Estimate {
         let centering_residual = neumaier_sum(&contributions)?;
         let (all_zero_contributions, relative_centering_residual) =
             compute_relative_centering(&contributions, centering_residual);
-        let label_str = label.into();
         let leaf = LeafRecord {
             identity: leaf_identity,
             info: Arc::new(LeafInfo {
-                label: label_str.clone(),
+                label: stage_label,
                 selected_count: m,
                 centering_residual,
                 relative_centering_residual,
@@ -1158,7 +1218,7 @@ impl Estimate {
                 support,
                 leaves: Arc::from([leaf]),
                 denominators: Arc::from([]),
-                label: Arc::from(label_str),
+                label: Arc::from(estimate_label),
             }),
         })
     }

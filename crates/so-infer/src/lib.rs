@@ -40,6 +40,7 @@ mod support;
 pub use estimate::{Cr0Restriction, Cr0RestrictionKind, Estimate, LeafInfo};
 pub use infer::{
     DenominatorCheck, Explanation, Inference, InferenceRequest, InferenceStatus, InferenceVcov,
+    finish_inference_from_se,
 };
 pub use sample::{Rows, RowsClusterCodes, Sample};
 pub use stage::{GeneratedColumn, StageIdentity, UpstreamPullback};

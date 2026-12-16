@@ -120,13 +120,21 @@ so_stats
   residual_mean_estimate(predicted: &GeneratedColumn, y: &[f64])     -> SoResult<Estimate>
   residual_mean_table(predicted: &GeneratedColumn, table, col)       -> SoResult<Estimate>
 
+so_infer
+  Estimate::from_stage_contributions_two_part(rows, stage, stage_label, hi, lo, err, signed, est_label) -> SoResult<Estimate>
+  finish_inference_from_se(hi, lo, err, se, req, denom_checks, diagnostics) -> SoResult<Inference>
+
 so_reg
   OlsModel::fit_stage(rows, x, y, label)                             -> SoResult<OlsStage>
   OlsModel::fit_stage_formula(rows, table, formula)                  -> SoResult<OlsStage>
-  OlsStage::{rows, coefficients, n_features, label, same_stage, predictor_columns, predict, predict_table}
+  OlsStage::{rows, coefficients, n_features, label, same_stage, predictor_columns,
+             estimate_coef, estimate_term, estimate_contrast, infer_contrasts, infer_coefs,
+             predict, predict_table}
   LogitModel::fit_stage(rows, x, y, label)                           -> SoResult<LogitStage>
   LogitModel::fit_stage_formula(rows, table, formula)                -> SoResult<LogitStage>
-  LogitStage::{rows, coefficients, n_features, label, same_stage, predictor_columns, predict, predict_table}
+  LogitStage::{rows, coefficients, n_features, label, same_stage, predictor_columns,
+               estimate_coef, estimate_term, estimate_contrast, infer_contrasts, infer_coefs,
+               predict, predict_table}
   enum DesignColumn<'a> { Fixed(&'a [f64]), Generated(&'a GeneratedColumn) }
   OlsModel::estimate_columns(rows, columns, y, column_index, label)  -> SoResult<Estimate>
 
@@ -142,3 +150,6 @@ statoxide.infer (Python zero-math PyO3 surface)
 - **Audit & deduplication:** Each upstream pullback attaches the Stage-1 fit's shared `StageIdentity` so multi-branch expressions (`delta = b - a`, `lift = delta / m`, counterfactual `mu1 - mu0` and `mu1 / mu0`) sum all numerical upstream paths while deduplicating Stage-1 provenance in `Explanation::leaves`. Shared-stage merges are strictly commutative: `Cr0Restriction` merges via the restriction lattice, `active_clusters` and `selected_count` take the conservative minimum, and equal-magnitude `centering_residual` ties break deterministically.
 - **Alignment, precision & failure guards:** `GeneratedColumn::pullback` validates adjoint length, finiteness, matching root sample, and zero upstream point shift. `GeneratedColumn::new_two_part` optionally carries normalized low-order prediction limbs and a scalar precision bound (collapsing all-zero limbs to `None` with zero extra allocation) for large-offset prediction fidelity. `OlsModel::estimate_columns` requires `same_selection` (identical root, subset, and local order) for every generated column, rejects generated-predictor low-order distortion exceeding the total whitened perturbation tolerance (`1e-3`), and rejects non-representable nonzero adjoint products (`NumericalInstability`). Predictor columns are validated in `predict_table` (supporting counterfactual tables on the same `Rows`); response columns are validated in `residual_mean_table`. Single active cluster in either stage restricts CR0 only (`InsufficientObservations`), preserving HC0.
 - **Canonical Bernoulli Logit contract (`LogitStage`):** Unpenalized column-equilibrated damped QR-Newton without probability/variance clamping. Rejects non-binary or constant `y` (`InvalidInput`), collinear raw predictors or weighted rank drops (`SingularMatrix`), complete/quasi-complete/rare-exposure separation ($\sigma_W \le 10^{-6}\sigma_0$ or $\|\check\beta\|_\infty > 50$) and pullback derivative/product underflow or overflow (`NumericalInstability`), and failure to meet both score ($\le 10^{-11}$) and step ($\le 10^{-9}$) tolerances within the iteration/Armijo budget (`ConvergenceFailure`). One-way CR0 verifies direction-wise Fisher-linearized leave-one-cluster-out estimability on $W_F^{1/2}\check{X}_F$ using the dynamic QR leverage pre-screen; moderate-leverage combinatorial cluster-drop outcome separation and small-$G$ normal-approximation corrections are outside first-order CR0 scope. Routine CI (`R = 250`, $G \in \{12, 60\}$) and extended `#[ignore]` (`R = 2000`, $G \in \{12, 30, 60\}$) seeded Monte Carlo tests verify empirical raw-CR0 95% coverage and frozen-Stage-1 / naive-HC0 negative controls across Phases 2A, 2B, and 2C.
+- **Same-fit multi-contrast reuse (`OlsStage` & `LogitStage`):**
+  - `estimate_coef`, `estimate_term`, and `estimate_contrast` lower directly to composable `Estimate`s using `Estimate::from_stage_contributions_two_part` (keeping `LeafInfo.label == stage.label()` separate from `Estimate.label` so shared-stage deduplication is strictly commutative across operand orders and Stage-2 pullbacks). Linear combinations of coefficients from the **same** fitted stage under CR0 should prefer `stage.estimate_contrast(&c)` for exact direction-wise leave-one-cluster-out checking on $c$, while post-hoc `Estimate` arithmetic provides sound conservative CR0 propagation across arbitrary stages.
+  - `infer_contrasts` and `infer_coefs` evaluate $K$ upfront known contrasts directly to `Vec<Inference>` over active rows $F$ using tiled multi-RHS projections (`ColPivQrSolver::solve_x_xtx_inv_contrasts` on QR/Logit, L2-resident BLAS-3 tiles on Cholesky), streaming `dlassq` HC0 / `Cr0TileAccumulator` (with sparse exact superaccumulator fallback) reducers, and `so_infer::finish_inference_from_se`, avoiding $O(N)$ root allocations and inactive-row scans while matching `Estimate::infer` error, `Degenerate`, and precision-bound semantics.
