@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-multivar` provides StatOxide's first-principles multivariate statistical modeling, latent-variable Structural Equation Modeling (`lavaan`-compatible), elliptical/Archimedean/vine dependence modeling, and Extreme Value Theory (EVT) engines in 100% pure Rust with `#![forbid(unsafe_code)]` and zero panics in production library code.
+`so-multivar` provides StatOxide's pure-Rust multivariate statistical modeling, latent-variable Structural Equation Modeling (`lavaan`-compatible), elliptical/Archimedean/vine dependence modeling, and Extreme Value Theory (EVT) engines in 100% pure Rust with `#![forbid(unsafe_code)]` and zero panics in production library code.
 
 ### In Scope
 

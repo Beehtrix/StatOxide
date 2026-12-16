@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-causal` delivers a comprehensive, first-principles causal inference ecosystem in 100% pure Rust + Rayon, unifying structural causal graph identification (`DoWhy`), simulation refutation & omitted-variable sensitivity analysis, classical observational estimators (Matching, IPW, AIPW, TMLE), Chernozhukov et al. (2018) Double/Debiased Machine Learning (`DoubleML`), heterogeneous CATE estimation (`EconML`), heterogeneity tests, and globally optimal doubly-robust policy trees (Athey & Wager 2021).
+`so-causal` delivers a pure-Rust causal inference library in 100% pure Rust + Rayon, unifying structural causal graph identification (`DoWhy`), simulation refutation & omitted-variable sensitivity analysis, classical observational estimators (Matching, IPW, AIPW, TMLE), Chernozhukov et al. (2018) Double/Debiased Machine Learning (`DoubleML`), heterogeneous CATE estimation (`EconML`), heterogeneity tests, and globally optimal doubly-robust policy trees (Athey & Wager 2021).
 
 ### In Scope
 

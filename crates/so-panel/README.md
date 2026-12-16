@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-panel.svg)](https://crates.io/crates/so-panel)
 [![docs.rs](https://docs.rs/so-panel/badge.svg)](https://docs.rs/so-panel)
 
-First-principles panel econometrics, instrumental variables, equation systems, and quasi-experimental causal inference for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust panel econometrics, instrumental variables, equation systems, and quasi-experimental causal inference for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

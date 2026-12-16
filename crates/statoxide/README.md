@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/statoxide/badge.svg)](https://docs.rs/statoxide)
 [![License](https://img.shields.io/crates/l/statoxide.svg)](https://github.com/EthanNOV56/StatOxide#license)
 
-**StatOxide** is a first-principles pure-Rust statistical computing ecosystem covering foundational numerical kernels, composable multi-paradigm inference, classical and modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and Bayesian probabilistic programming.
+**StatOxide** is a pure-Rust statistical computing library covering foundational numerical kernels, composable multi-paradigm inference, classical and modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and Bayesian probabilistic programming.
 
 `statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**807** symbols in `0.5.0`).
 

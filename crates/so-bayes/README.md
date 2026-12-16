@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-bayes.svg)](https://crates.io/crates/so-bayes)
 [![docs.rs](https://docs.rs/so-bayes/badge.svg)](https://docs.rs/so-bayes)
 
-First-principles pure-Rust probabilistic programming language (PPL), Hamiltonian & Sequential Monte Carlo, variational inference, and ArviZ-grade diagnostics for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust probabilistic programming language (PPL), Hamiltonian & Sequential Monte Carlo, variational inference, and ArviZ-grade diagnostics for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

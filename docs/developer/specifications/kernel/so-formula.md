@@ -2,7 +2,7 @@
 
 **Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
-`so-formula` is StatOxide's first-principles model formula compiler, categorical contrast generator, regression spline basis engine, and stateful design matrix materializer. It translates compact Wilkinson–Rogers, econometric (`fixest` / `linearmodels`), and mixed-effects (`lme4`) formula strings into zero-leakage, column-aligned `so-linalg` design matrices over zero-copy `so-core::TableView` inputs.
+`so-formula` is StatOxide's pure-Rust model formula compiler, categorical contrast generator, regression spline basis engine, and stateful design matrix materializer. It translates compact Wilkinson–Rogers, econometric (`fixest` / `linearmodels`), and mixed-effects (`lme4`) formula strings into zero-leakage, column-aligned `so-linalg` design matrices over zero-copy `so-core::TableView` inputs.
 
 ---
 

@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-bayes` is StatOxide's 18th and final crate: a first-principles pure-Rust Probabilistic Programming Language (PPL) and Bayesian inference engine (`PyMC` + `Stan`-grade NUTS/VI/SMC paired with `ArviZ`-grade diagnostics & PSIS-LOO). It runs with `#![forbid(unsafe_code)]`, zero panics in library code, zero per-leapfrog heap allocations on hot trajectories, and bit-reproducible multi-chain Rayon parallelism.
+`so-bayes` is StatOxide's 18th and final crate: a pure-Rust Probabilistic Programming Language (PPL) and Bayesian inference engine (`PyMC` + `Stan`-grade NUTS/VI/SMC paired with `ArviZ`-grade diagnostics & PSIS-LOO). It runs with `#![forbid(unsafe_code)]`, zero panics in library code, zero per-leapfrog heap allocations on hot trajectories, and bit-reproducible multi-chain Rayon parallelism.
 
 ### In Scope
 

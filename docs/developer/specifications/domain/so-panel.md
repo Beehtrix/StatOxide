@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-panel` delivers first-principles panel econometrics, high-dimensional fixed-effects regression, dynamic panel GMM, instrumental variables, multi-equation systems, empirical asset pricing, and modern quasi-experimental causal inference (staggered DiD, synthetic control / SDID, and regression discontinuity) as a pure-Rust library crate.
+`so-panel` delivers pure-Rust panel econometrics, high-dimensional fixed-effects regression, dynamic panel GMM, instrumental variables, multi-equation systems, empirical asset pricing, and modern quasi-experimental causal inference (staggered DiD, synthetic control / SDID, and regression discontinuity) as a pure-Rust library crate.
 
 ### In Scope
 

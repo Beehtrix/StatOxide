@@ -1,4 +1,4 @@
-//! First-principles causal inference for StatOxide (`DoWhy` + `DoubleML` + `EconML`):
+//! Pure-Rust causal inference for StatOxide (`DoWhy` + `DoubleML` + `EconML`):
 //!
 //! - [`scm`]: Acyclic Directed Mixed Graphs (ADMGs), exact $O(|V| + |E|)$ Bayes-Ball
 //!   $d$-separation, minimal Backdoor/Frontdoor/IV discovery, and the complete

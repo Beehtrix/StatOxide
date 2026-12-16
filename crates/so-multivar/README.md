@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-multivar.svg)](https://crates.io/crates/so-multivar)
 [![docs.rs](https://docs.rs/so-multivar/badge.svg)](https://docs.rs/so-multivar)
 
-First-principles multivariate statistics, dimension reduction, structural equation modeling (SEM), copulas, and extreme value theory for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust multivariate statistics, dimension reduction, structural equation modeling (SEM), copulas, and extreme value theory for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

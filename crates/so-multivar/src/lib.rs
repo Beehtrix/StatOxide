@@ -1,4 +1,4 @@
-//! First-principles multivariate analysis, dimension reduction, exploratory factor analysis,
+//! Pure-Rust multivariate analysis, dimension reduction, exploratory factor analysis,
 //! lavaan-style Structural Equation Modeling (SEM), multivariate inference, Gaussian mixture
 //! models, high-dimensional covariance/precision estimation, elliptical/Archimedean/vine copulas,
 //! and extreme value theory (EVT) for StatOxide.

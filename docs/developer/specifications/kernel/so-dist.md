@@ -2,7 +2,7 @@
 
 **Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
-`so-dist` is StatOxide's first-principles probability distribution, unconstrained parameter bijector, and differentiable log-density kernel. It provides SciPy/`arch`/`lifelines`/EVT/PyMC/Stan-grade continuous, discrete, and multivariate distributions alongside exact Jacobian bijectors and symbolic `so-autodiff` log-density lowering for downstream frequentist MLE, survival, volatility, causal, and Bayesian inference crates.
+`so-dist` is StatOxide's pure-Rust probability distribution, unconstrained parameter bijector, and differentiable log-density kernel. It provides SciPy/`arch`/`lifelines`/EVT/PyMC/Stan-grade continuous, discrete, and multivariate distributions alongside exact Jacobian bijectors and symbolic `so-autodiff` log-density lowering for downstream frequentist MLE, survival, volatility, causal, and Bayesian inference crates.
 
 ---
 

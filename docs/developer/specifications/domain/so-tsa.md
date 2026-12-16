@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-tsa` delivers a unified first-principles pure-Rust time-series, macroeconometrics, state-space modeling, and financial econometrics library covering the combined surface of Python `statsmodels.tsa`, `arch`, and R `forecast`/`vars`/`urca`/`rugarch`.
+`so-tsa` delivers a unified pure-Rust time-series, macroeconometrics, state-space modeling, and financial econometrics library covering the combined surface of Python `statsmodels.tsa`, `arch`, and R `forecast`/`vars`/`urca`/`rugarch`.
 
 ### In Scope
 

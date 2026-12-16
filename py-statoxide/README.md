@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>First-principles statistical computing in pure Rust, exposed through a zero-copy Python <code>abi3</code> surface.</strong>
+  <strong>Pure-Rust statistical computing, exposed through a zero-copy Python <code>abi3</code> surface.</strong>
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
 
 ---
 
-**StatOxide** (`statoxide`) brings a unified, oracle-verified statistical computing stack implemented from first principles in pure Rust to Python via a thin, typed `cp311-abi3` PyO3 extension:
+**StatOxide** (`statoxide`) brings a unified, oracle-verified pure-Rust statistical computing stack to Python via a thin, typed `cp311-abi3` PyO3 extension:
 
 - **Zero mandatory runtime dependencies** — ships self-contained native `abi3` wheels for Python 3.11–3.14 on Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x64`).
 - **Zero-copy data interchange** — borrows NumPy buffers directly and ingests **Polars**, **PyArrow**, and **Pandas** tables through the **Arrow PyCapsule** (`__arrow_c_array__` / `__arrow_c_stream__`) protocol.

@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-stats.svg)](https://crates.io/crates/so-stats)
 [![docs.rs](https://docs.rs/so-stats/badge.svg)](https://docs.rs/so-stats)
 
-First-principles descriptive statistics, correlation, hypothesis testing, multiple testing, FFT-accelerated KDE, deterministic resampling, A/B experimentation, and conformal prediction for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust descriptive statistics, correlation, hypothesis testing, multiple testing, FFT-accelerated KDE, deterministic resampling, A/B experimentation, and conformal prediction for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

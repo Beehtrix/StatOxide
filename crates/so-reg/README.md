@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-reg.svg)](https://crates.io/crates/so-reg)
 [![docs.rs](https://docs.rs/so-reg/badge.svg)](https://docs.rs/so-reg)
 
-First-principles regression, GLM/GEE, discrete choice, robust/quantile, mixed-effects, penalized/debiased, and nonparametric/GAM modeling for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust regression, GLM/GEE, discrete choice, robust/quantile, mixed-effects, penalized/debiased, and nonparametric/GAM modeling for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

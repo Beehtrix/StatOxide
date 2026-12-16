@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/statoxide"
 readme = "README.md"
-description = "First-principles pure-Rust statistical computing ecosystem covering econometrics, time series, causal inference, survival, multivariate, and Bayesian modeling."
+description = "Pure-Rust statistical computing library covering composable inference, econometrics, time series, causal inference, survival, multivariate, and Bayesian modeling."
 categories = ["science", "mathematics"]
 keywords = ["statistics", "econometrics", "causal-inference", "bayesian", "time-series"]
 

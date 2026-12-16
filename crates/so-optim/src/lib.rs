@@ -1,4 +1,4 @@
-//! First-principles numerical optimization kernel for StatOxide.
+//! Pure-Rust numerical optimization kernel for StatOxide.
 //!
 //! `so-optim` supplies the complete solver backbone shared across classical MLE,
 //! GLM/GEE, Robust & Quantile Regression, MixedLM, GARCH, State-Space/ARIMA,

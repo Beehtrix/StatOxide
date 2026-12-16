@@ -1,4 +1,4 @@
-//! First-principles continuous, discrete, and multivariate probability distributions,
+//! Pure-Rust continuous, discrete, and multivariate probability distributions,
 //! unconstrained parameter bijectors with exact log-determinant Jacobians, and
 //! differentiable `so-autodiff` log-density primitives for StatOxide.
 //!

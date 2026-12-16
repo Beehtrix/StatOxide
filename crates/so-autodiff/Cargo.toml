@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/so-autodiff"
 readme = "README.md"
-description = "First-principles forward-mode dual/hyper-dual numbers and compiled static reverse-mode autodiff graph for StatOxide."
+description = "Pure-Rust forward-mode dual/hyper-dual numbers and compiled static reverse-mode autodiff graph for StatOxide."
 categories = ["science", "mathematics"]
 keywords = ["autodiff", "dual-numbers", "gradient", "hessian", "mathematics"]
 

@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>So we know more. So we know sooner.</strong><br>
-  First-principles statistical computing in pure Rust, with zero-copy Python &amp; R surfaces and an R-to-Rust compiler.
+  Pure-Rust statistical computing with composable inference, zero-copy Python &amp; R surfaces, and an R-to-Rust compiler.
 </p>
 
 <p align="center">

@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-causal.svg)](https://crates.io/crates/so-causal)
 [![docs.rs](https://docs.rs/so-causal/badge.svg)](https://docs.rs/so-causal)
 
-First-principles pure-Rust causal inference for [StatOxide](https://github.com/EthanNOV56/StatOxide): graphical SCM identification, refutation & sensitivity analysis, observational estimators, DoubleML, heterogeneous treatment effects (CATE), and optimal policy learning.
+Pure-Rust causal inference for [StatOxide](https://github.com/EthanNOV56/StatOxide): graphical SCM identification, refutation & sensitivity analysis, observational estimators, DoubleML, heterogeneous treatment effects (CATE), and optimal policy learning.
 
 ## Capabilities
 

@@ -2,7 +2,7 @@
 
 **Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
-`so-optim` is the unified numerical optimization kernel for StatOxide. It provides first-principles, pure-Rust continuous, box-constrained, nonlinear least-squares, iteratively reweighted least-squares (IRLS), proximal/coordinate-descent, and primal-dual interior-point (LP/QP) solvers powering all higher-tier statistical estimation crates (`so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-causal`, `so-bayes`).
+`so-optim` is the unified numerical optimization kernel for StatOxide. It provides pure-Rust continuous, box-constrained, nonlinear least-squares, iteratively reweighted least-squares (IRLS), proximal/coordinate-descent, and primal-dual interior-point (LP/QP) solvers powering all higher-tier statistical estimation crates (`so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-causal`, `so-bayes`).
 
 ---
 

@@ -1,4 +1,4 @@
-//! First-principles forward-mode dual/hyper-dual numbers and compiled static
+//! Pure-Rust forward-mode dual/hyper-dual numbers and compiled static
 //! reverse-mode automatic differentiation graph for StatOxide.
 //!
 //! `so-autodiff` powers gradient- and Hessian-informed statistical inference across

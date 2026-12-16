@@ -8,7 +8,7 @@ This design note documents the mathematical derivations, stability formulations,
 
 ## 1. Problem Statement & Notation
 
-`so-stats` delivers first-principles statistical testing, nonparametric inference, experimentation, and uncertainty quantification over $n$ observations $x_1, \dots, x_n \in \mathbb{R}$ (and $n \times d$ feature/block matrices). Throughout, $x_{(1)} \le \dots \le x_{(n)}$ denote order statistics, $\Phi$ and $\phi$ denote the standard normal CDF and PDF, $\bar{\Phi}(z) = 1 - \Phi(z)$ denotes the cancellation-free survival function (`so_special::norm_sf`), and $\alpha \in (0, 1)$ denotes the significance or miscoverage level.
+`so-stats` delivers pure-Rust statistical testing, nonparametric inference, experimentation, and uncertainty quantification over $n$ observations $x_1, \dots, x_n \in \mathbb{R}$ (and $n \times d$ feature/block matrices). Throughout, $x_{(1)} \le \dots \le x_{(n)}$ denote order statistics, $\Phi$ and $\phi$ denote the standard normal CDF and PDF, $\bar{\Phi}(z) = 1 - \Phi(z)$ denotes the cancellation-free survival function (`so_special::norm_sf`), and $\alpha \in (0, 1)$ denotes the significance or miscoverage level.
 
 ---
 

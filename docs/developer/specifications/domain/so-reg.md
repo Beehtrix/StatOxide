@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-reg` provides first-principles parametric, semi-parametric, mixed-effects, penalized, and nonparametric regression estimation with unified heteroskedasticity-, autocorrelation-, and cluster-robust inference across StatOxide.
+`so-reg` provides pure-Rust parametric, semi-parametric, mixed-effects, penalized, and nonparametric regression estimation with unified heteroskedasticity-, autocorrelation-, and cluster-robust inference across StatOxide.
 
 ### In Scope
 

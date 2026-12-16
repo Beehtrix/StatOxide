@@ -1,4 +1,4 @@
-//! First-principles survival and reliability analysis (`lifelines` and R `survival` / `flexsurv` /
+//! Pure-Rust survival and reliability analysis (`lifelines` and R `survival` / `flexsurv` /
 //! `cmprsk` parity) for StatOxide.
 //!
 //! `so-survival` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates

@@ -1,4 +1,4 @@
-//! First-principles time series analysis, state-space Kalman/Durbin–Koopman modeling,
+//! Pure-Rust time series analysis, state-space Kalman/Durbin–Koopman modeling,
 //! ARIMA/SARIMAX/ETS forecasting, VAR/SVAR/VECM/Johansen multivariate econometrics,
 //! Markov regime-switching, GARCH/DCC financial volatility, and dependent time-series
 //! bootstrap/SPA/MCS inference for StatOxide.

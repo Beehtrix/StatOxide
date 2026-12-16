@@ -1,4 +1,4 @@
-//! First-principles descriptive statistics, correlation, parametric and nonparametric
+//! Pure-Rust descriptive statistics, correlation, parametric and nonparametric
 //! hypothesis testing, multiple-testing corrections, FFT-accelerated KDE, deterministic
 //! resampling, online A/B experimentation, and distribution-free conformal prediction
 //! for StatOxide.

@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-dist.svg)](https://crates.io/crates/so-dist)
 [![docs.rs](https://docs.rs/so-dist/badge.svg)](https://docs.rs/so-dist)
 
-First-principles continuous, discrete, and multivariate probability distributions, unconstrained bijectors, and differentiable autodiff log-density primitives for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust continuous, discrete, and multivariate probability distributions, unconstrained bijectors, and differentiable autodiff log-density primitives for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

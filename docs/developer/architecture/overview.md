@@ -1,6 +1,6 @@
 # StatOxide Architecture Overview
 
-StatOxide (`0.5.0`) is a first-principles statistical computing ecosystem built in **Rust as a first-class library** (`statoxide`), paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with its Rust extension crate in `crates/so-py/` and Python packaging in `py-statoxide/`), a pure-Rust **R-to-Rust contributor compiler** (`so-r2` in `crates/so-r2/`), and a Polars-style companion native **R package repository** ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide), built on `savvy` + `{nanoarrow}`).
+StatOxide (`0.5.0`) is a pure-Rust statistical computing library (`statoxide`), paired with an ultra-thin zero-copy **Python `abi3-py311`** facade (`so-py`, with its Rust extension crate in `crates/so-py/` and Python packaging in `py-statoxide/`), a pure-Rust **R-to-Rust contributor compiler** (`so-r2` in `crates/so-r2/`), and a Polars-style companion native **R package repository** ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide), built on `savvy` + `{nanoarrow}`).
 
 This document defines the three-tier **20-crate** workspace topology (8 kernel crates including `so-infer`, 9 domain crates, and 3 workspace surface crates, plus the external companion `r-statoxide` repository), the zero-copy columnar data and cross-language interop model, the single-engine numerical and automatic differentiation architecture, and the unified API &amp; surface synchronization contract.
 
@@ -241,7 +241,7 @@ Different statistical families have fundamentally different computational profil
 ## 5. Unified API Paradigm & Surface Synchronization
 
 ### Unified Estimator Lifecycle (Rust & Python)
-Classical, econometric, panel, time-series, survival, and multivariate estimators share a consistent, predictable first-principles lifecycle across both Rust (`statoxide`) and Python (`so-py`):
+Classical, econometric, panel, time-series, survival, and multivariate estimators share a consistent, predictable lifecycle across both Rust (`statoxide`) and Python (`so-py`):
 
 1. **Immutable Model Specification (`ModelSpec`)**: Configured via builder methods or options structs; supports **dual entry**:
    - **Formula entry**: R/Wilkinson formula string + `TableView` (Rust) or Polars/Pandas/PyArrow table (Python).

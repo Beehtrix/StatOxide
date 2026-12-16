@@ -1,4 +1,4 @@
-//! First-principles Hamiltonian & derivative-free MCMC samplers for StatOxide:
+//! Pure-Rust Hamiltonian & derivative-free MCMC samplers for StatOxide:
 //!
 //! - [`sample_nuts`]: Iterative (non-recursive) dynamic multinomial No-U-Turn Sampler
 //!   (Hoffman & Gelman 2014; Betancourt 2017; Stan 2.24 generalized subtree U-turn

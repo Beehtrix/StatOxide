@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-survival.svg)](https://crates.io/crates/so-survival)
 [![docs.rs](https://docs.rs/so-survival/badge.svg)](https://docs.rs/so-survival)
 
-First-principles survival and reliability analysis for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust survival and reliability analysis for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

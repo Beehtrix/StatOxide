@@ -1,4 +1,4 @@
-//! First-principles pure-Rust Probabilistic Programming (PPL), Hamiltonian &
+//! Pure-Rust Probabilistic Programming (PPL), Hamiltonian &
 //! derivative-free MCMC, Variational / Pathfinder / Laplace inference,
 //! adaptive-tempering Sequential Monte Carlo (SMC), and `ArviZ`-grade diagnostics
 //! for StatOxide.

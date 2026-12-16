@@ -1,4 +1,4 @@
-//! First-principles Wilkinson–Rogers formula compiler, categorical contrast coding,
+//! Pure-Rust Wilkinson–Rogers formula compiler, categorical contrast coding,
 //! B-spline and natural cubic spline basis constructors, and stateful design matrix
 //! materializer for StatOxide.
 //!

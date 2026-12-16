@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-tsa.svg)](https://crates.io/crates/so-tsa)
 [![docs.rs](https://docs.rs/so-tsa/badge.svg)](https://docs.rs/so-tsa)
 
-First-principles time series analysis, state-space Kalman filtering/smoothing, ARIMA/ETS, VAR/SVAR/VECM, regime-switching, GARCH/DCC volatility, and time-series inference for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust time series analysis, state-space Kalman filtering/smoothing, ARIMA/ETS, VAR/SVAR/VECM, regime-switching, GARCH/DCC volatility, and time-series inference for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

@@ -1,4 +1,4 @@
-//! First-principles panel econometrics, instrumental variables, multi-equation systems,
+//! Pure-Rust panel econometrics, instrumental variables, multi-equation systems,
 //! and quasi-experimental causal inference for StatOxide.
 //!
 //! `so-panel` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates

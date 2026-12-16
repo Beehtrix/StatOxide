@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/so-formula.svg)](https://crates.io/crates/so-formula)
 [![docs.rs](https://docs.rs/so-formula/badge.svg)](https://docs.rs/so-formula)
 
-First-principles Wilkinson-Rogers formula compiler, categorical contrast coding, spline/polynomial basis builders, and stateful design matrix materializer for [StatOxide](https://github.com/EthanNOV56/StatOxide).
+Pure-Rust Wilkinson-Rogers formula compiler, categorical contrast coding, spline/polynomial basis builders, and stateful design matrix materializer for [StatOxide](https://github.com/EthanNOV56/StatOxide).
 
 ## Capabilities
 

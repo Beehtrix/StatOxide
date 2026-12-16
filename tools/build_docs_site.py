@@ -270,7 +270,7 @@ def collect_pages(repo_root: Path) -> list[DocPage]:
         DocPage(
             src_rel="",
             out_rel="index.html",
-            title="StatOxide — First-Principles Statistical Computing in Rust",
+            title="StatOxide — Statistical Computing in Pure Rust",
             section="Home",
             nav_label="Home",
             is_home=True,
@@ -1199,8 +1199,8 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   </div>
   <p class="hero-tagline"><strong>So we know more. So we know sooner.</strong></p>
   <p class="hero-sub">
-    First-principles statistical computing in pure Rust, with composable three-paradigm inference,
-    zero-copy Python &amp; R surfaces, and a pure-Rust R-to-Rust compiler.
+    Pure-Rust statistical computing with composable three-paradigm inference,
+    zero-copy Python &amp; R surfaces, and an R-to-Rust compiler.
   </p>
   <div class="pill-row">
     <span class="pill">MIT OR Apache-2.0</span>
@@ -1300,7 +1300,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         (2, "verification-highlights", "Verification Highlights (V1–V10)"),
     ]
     plain = (
-        "StatOxide first-principles statistical computing in pure Rust composable inference "
+        "StatOxide statistical computing in pure Rust composable inference "
         "so-infer so-autodiff so-r2 verification corpus V1-V10 Python R crates"
     )
     _ = out_rel
@@ -1377,7 +1377,7 @@ def render_shell(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(page_title)}</title>
-  <meta name="description" content="StatOxide: First-principles statistical computing in pure Rust with Python, R, and so-r2 surfaces.">
+  <meta name="description" content="StatOxide: Pure-Rust statistical computing with composable inference, zero-copy Python and R surfaces, and the so-r2 compiler.">
   <link rel="icon" type="image/svg+xml" href="{html.escape(favicon, quote=True)}">
   <link rel="stylesheet" href="{html.escape(css_href, quote=True)}">
   <script>

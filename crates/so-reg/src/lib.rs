@@ -1,4 +1,4 @@
-//! First-principles regression, generalized linear models, discrete choice, robust & quantile
+//! Pure-Rust regression, generalized linear models, discrete choice, robust & quantile
 //! regression, mixed-effects models, penalized & debiased high-dimensional inference, and
 //! nonparametric/GAM smoothers for StatOxide.
 //!

@@ -2,7 +2,7 @@
 
 **Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`)
 
-`so-autodiff` is StatOxide's first-principles automatic differentiation kernel. It delivers forward-mode exact first- and second-order differentiation (`Dual` and `HyperDual`) alongside a static compiled reverse-mode tape (`GraphBuilder` &rarr; `CompiledGraph`) with zero-allocation hot evaluation, fused statistical and Cholesky primitives, and exact Forward-over-Reverse Hessian-Vector Products (HVPs).
+`so-autodiff` is StatOxide's pure-Rust automatic differentiation kernel. It delivers forward-mode exact first- and second-order differentiation (`Dual` and `HyperDual`) alongside a static compiled reverse-mode tape (`GraphBuilder` &rarr; `CompiledGraph`) with zero-allocation hot evaluation, fused statistical and Cholesky primitives, and exact Forward-over-Reverse Hessian-Vector Products (HVPs).
 
 ---
 

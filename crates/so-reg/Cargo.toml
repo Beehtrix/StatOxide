@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/so-reg"
 readme = "README.md"
-description = "First-principles regression, GLM/GEE, discrete choice, robust/quantile, mixed-effects, penalized/debiased, and nonparametric/GAM modeling for StatOxide."
+description = "Pure-Rust regression, GLM/GEE, discrete choice, robust/quantile, mixed-effects, penalized/debiased, and nonparametric/GAM modeling for StatOxide."
 categories = ["science", "mathematics"]
 keywords = ["regression", "ols", "glm", "mixed-effects", "econometrics"]
 

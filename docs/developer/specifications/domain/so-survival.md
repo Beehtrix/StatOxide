@@ -8,7 +8,7 @@
 
 ## 1. Scope & Non-Goals
 
-`so-survival` provides first-principles survival, reliability, and competing-risks statistical computing in pure Rust with full mathematical parity to `lifelines`, R `survival`, R `flexsurv`, and R `cmprsk`.
+`so-survival` provides pure-Rust survival, reliability, and competing-risks statistical computing in pure Rust with full mathematical parity to `lifelines`, R `survival`, R `flexsurv`, and R `cmprsk`.
 
 ### In Scope
 

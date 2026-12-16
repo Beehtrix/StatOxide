@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/so-formula"
 readme = "README.md"
-description = "First-principles Wilkinson-Rogers formula compiler, categorical contrasts, spline bases, and stateful design matrix materializer for StatOxide."
+description = "Pure-Rust Wilkinson-Rogers formula compiler, categorical contrasts, spline bases, and stateful design matrix materializer for StatOxide."
 categories = ["science", "mathematics"]
 keywords = ["formula", "wilkinson", "splines", "design-matrix", "statistics"]
 
