@@ -27,7 +27,17 @@ Forming normal equations $X^\top X \beta = X^\top y$ squares the 2-norm conditio
 
 $$X \Pi = Q \begin{bmatrix} R_{11} & R_{12} \\ 0 & R_{22} \end{bmatrix}, \qquad \hat{\beta}_{\Pi[0..r]} = R_{11}^{-1} (Q^\top y)_{0..r}, \qquad \hat{\beta}_{\Pi[r..p]} = 0.$$
 
-The generalized inverse $(X^\top X)^+ = \Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ and leverage diagonal $h_{ii} = \|Q_{i, 0..r}\|_2^2$ are computed directly from $R_{11}$ and thin $Q$ without ever materializing $X^\top X$ or the $n \times n$ hat matrix.
+In `OlsModel::fit` and `RollingOls`, columns are equilibrated beforehand by exact power-of-two scale factors $d_j = 2^{\lfloor \log_2 \|X_{:, j}\|_2 \rfloor}$ (0-ULP IEEE-754 exponent shifts) so extreme column-scale imbalances (e.g. $[1, 10^{16} z_1, z_2]$ on short windows $W < 4p$) never trigger false rank truncation. The generalized inverse $(X^\top X)^+ = D^{-1} \Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top D^{-1}$ and leverage diagonal $h_{ii} = \|Q_{i, 0..r}\|_2^2$ are computed directly from $R_{11}$ and thin $Q$ without ever materializing $X^\top X$ or the $n \times n$ hat matrix.
+
+### 2.1a Hybrid `DirectLeanQr` + Anchored `TwoStackQr` Rolling OLS & Givens-QR Recursive LS
+
+Normal-equation cumulative-sum and sliding Gram downdating ($G_{s+1} = G_s + x_{s+W} x_{s+W}^\top - x_s x_s^\top$) suffer irreversible post-outlier-exit cancellation ($O(\varepsilon_{\text{mach}} M^2)$ permanent noise after a magnitude-$M$ spike exits) and square $\kappa_2(X_w)$ inside active windows.
+
+- **Hybrid `RollingOls` (`DirectLeanQr` + Anchored `TwoStackQr`):**
+  - For short windows $W \le W^*(p) := \max(20, 2 p)$, `DirectLeanQr` solves each window directly on a zero-copy view `x.subrows(start, W)` using a single pre-allocated scratch buffer and column-equilibrated `ColPivQrSolver` without computing discarded per-window diagnostics.
+  - For long windows $W > W^*(p)$, `TwoStackQr` maintains an Okasaki / SWAG two-stack FIFO queue of associative block summaries storing an upper-triangular $(p+1) \times (p+1)$ augmented orthogonal QR factor $\widetilde{R}_S = \bigl[\begin{smallmatrix} R_{X, S} & \tilde{z}_S \\ 0 & \rho_S \end{smallmatrix}\bigr]$, active count $n_S$, weight sum $W_S$, column constancy bounds, and overflow-safe `hypot`-combined weighted Chan–Golub–LeVeque moments. Merging $\mathcal{N}(L) \oplus \mathcal{N}(R)$ performs **zero subtraction and zero downdating**: it re-anchors constant-column offsets in $\le p$ FMAs using an outlier-shielded anchor ($|c_L| \le |c_R|$) and merges upper-triangular factors via band-aware planar Givens rotations ($\approx \frac{2}{3}(p+1)^3$ flops). Amortized cost is $O(T p^3)$ strictly independent of $W$ in $O(W p^2)$ ring space, with a certified $O(W p)$ residual check only when $\rho_w \le 64 \sqrt{n_w}\,\varepsilon_{\text{mach}}\|\tilde{y}_{\text{rel}, w}\|_2$.
+  - **Second-Order Sufficiency Boundary:** Active count $n_w$, numerical rank $r_w$, $\hat\beta_w$, $\hat\sigma_w$, $R_w^2$, and homoskedastic standard errors are recoverable in $O(p^3)$ from $\widetilde{R}_w$ alone; heteroskedasticity- or autocorrelation-robust covariance matrices (HC0–HC4, HAC, CR0) are fourth-order moments of residuals and inherently require $O(W p)$ row access.
+- **Orthogonal Givens-QR `RecursiveLs`:** Replaces Sherman–Morrison inverse-Gram subtraction $P_t = P_{t-1} - \frac{P_{t-1} x_t x_t^\top P_{t-1}}{1 + x_t^\top P_{t-1} x_t}$ (which squares $\kappa_2(X_{0:t})$ and can lose positive definiteness) with $O(p^2)$-per-step upper-triangular Givens-QR updates on power-of-two column-equilibrated inputs. Solving $R_{t-1}^\top u_t = x_t$ guarantees $\sqrt{f_t} = \operatorname{hypot}(1, \|u_t\|_2) \ge 1$ unconditionally in IEEE-754 arithmetic, preserving exact Brown–Durbin–Evans recursive residuals, CUSUM, and CUSUM-SQ.
 
 ### 2.2 Unified Sandwich, Multi-Way Cluster, Bell–McCaffrey CR2 & Fast Wild Bootstrap
 
@@ -81,6 +91,8 @@ Aggregating duplicate $x$ with multiplicity weights $W = \operatorname{diag}(w_i
 | Algorithm | Time Complexity | Memory Profile | Parallelism |
 | :--- | :--- | :--- | :--- |
 | OLS / WLS (`ColPivQrSolver`) | $O(n p^2)$ | $O(n p)$ | `faer` BLAS-3 internals |
+| Hybrid `RollingOls` (`DirectLeanQr` / `TwoStackQr`) | $O(T W p^2)$ ($W \le W^*$), $O(T p^3)$ ($W > W^*$) | $O(W p^2)$ | Sequential (zero-allocation ring) |
+| Givens-QR `RecursiveLs` | $O(T p^2)$ | $O(T p + p^2)$ | Sequential |
 | Multi-Way Cluster ($D$ ways) | $O(2^D (n p + G p^2) + p^3)$ | $O(G p + p^2)$ | Sequential deterministic `BTreeMap` |
 | Bell–McCaffrey CR2 + Satterthwaite | $O(\sum_g n_g^3 + G^2 p + n p^2)$ | $O(\max_g n_g^2 + G p)$ | Sequential |
 | Fast Wild Cluster Bootstrap ($B$ draws) | $O(n p^2 + B (G p + p^2))$ | $O(G p + B)$ | Rayon `par_iter` over `SoRng::split_streams` |

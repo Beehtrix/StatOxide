@@ -1,5 +1,7 @@
 //! Integration tests for HDFE numerical invariants (Bugs H1/H2), `u32` compact groups,
-//! `PreparedFeOls`, `FeOlsModel::fit_multi`, and `reghdfe`/`fixest` edge-case preconditions.
+//! `PreparedFeOls`, `FeOlsModel::fit_multi`, `reghdfe`/`fixest` edge-case preconditions,
+//! column-equilibrated `OlsModel::fit` (Bug R1), hybrid `RollingOls` (Gap R2, F1–F6),
+//! and Givens-QR `RecursiveLs` (Bug R3).
 
 use statoxide::core::{MissingPolicy, SoError};
 use statoxide::prelude::*;
@@ -110,4 +112,73 @@ fn umbrella_prepared_fe_ols_multi_outcome_and_precondition_enforcement() {
     assert_eq!(omit_fits[0].n_singletons_dropped, 4);
     assert_eq!(omit_fits[0].absorbed_dof, 3);
     assert_eq!(omit_fits[0].active_mask, omit_fits[1].active_mask);
+}
+
+#[test]
+fn umbrella_rolling_ols_and_recursive_ls_bugs_r1_r2_r3_and_config() {
+    // 1. Bug R1 via statoxide::prelude::OlsModel & RollingOls (both W < 4p and W > W*(p)).
+    let mut rng = SoRng::seed(101);
+    let n = 60usize;
+    let z1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let z2: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let x_r1 = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => 1e16 * z1[i],
+        _ => z2[i],
+    });
+    let y_r1: Vec<f64> = (0..n).map(|i| 3.0 + 1.5 * z1[i] - 2.0 * z2[i]).collect();
+
+    let ols_short =
+        OlsModel::fit(x_r1.as_ref().subrows(0, 10), &y_r1[..10], None).expect("OlsModel short fit");
+    assert_eq!(ols_short.rank, 3);
+    assert!((ols_short.coefficients[0] - 3.0).abs() <= 1e-12);
+    assert!((ols_short.coefficients[1] - 1.5e-16).abs() / 1.5e-16 <= 1e-12);
+    assert!((ols_short.coefficients[2] + 2.0).abs() <= 1e-12);
+
+    for &w in &[10usize, 40usize] {
+        let roll: RollingOlsResult = RollingOls::fit(x_r1.as_ref(), &y_r1, w).expect("rolling fit");
+        assert_eq!(roll.rank.len(), n - w + 1);
+        assert_eq!(roll.n_obs.len(), n - w + 1);
+        for s in 0..(n - w + 1) {
+            assert_eq!(roll.rank[s], 3);
+            assert_eq!(roll.n_obs[s], w);
+            assert!((roll.params[(s, 0)] - 3.0).abs() <= 1e-12);
+            assert!((roll.params[(s, 1)] - 1.5e-16).abs() / 1.5e-16 <= 1e-12);
+            assert!((roll.params[(s, 2)] + 2.0).abs() <= 1e-12);
+        }
+    }
+
+    // 2. Contract Gap R2 + MissingPolicy::Omit + WLS weights via RollingOlsConfig.
+    let mut y_miss = y_r1.clone();
+    y_miss[5] = f64::NAN;
+    let mut weights = vec![1.5; n];
+    weights[8] = 0.0;
+    let cfg = RollingOlsConfig {
+        missing_policy: MissingPolicy::Omit,
+        weights: Some(weights),
+        min_n_obs: None,
+    };
+    let roll_cfg =
+        RollingOls::fit_with_config(x_r1.as_ref(), &y_miss, 40, &cfg).expect("rolling config");
+    assert_eq!(roll_cfg.n_obs[0], 38);
+    assert_eq!(roll_cfg.rank[0], 3);
+    assert!(roll_cfg.sigma[0].is_finite());
+
+    // 3. Bug R3: Givens-QR RecursiveLs succeeds on ill-conditioned spike without crash.
+    let mut x_r3 = Mat::from_fn(
+        30,
+        2,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    x_r3[(10, 0)] = 1e9;
+    x_r3[(10, 1)] = 1e9 + 1.0;
+    x_r3[(11, 0)] = 1e9;
+    x_r3[(11, 1)] = 1e9 - 1.0;
+    let y_r3: Vec<f64> = (0..30)
+        .map(|i| 2.0 * x_r3[(i, 0)] - 1.5 * x_r3[(i, 1)] + (-1.0 + 2.0 * (i as f64) / 29.0))
+        .collect();
+    let rls: RecursiveLsResult = RecursiveLs::fit(x_r3.as_ref(), &y_r3).expect("givens RLS");
+    assert_eq!(rls.start_index, 2);
+    assert!(rls.recursive_residuals.iter().all(|v| v.is_finite()));
+    assert!(rls.cusum.iter().all(|v| v.is_finite()));
 }

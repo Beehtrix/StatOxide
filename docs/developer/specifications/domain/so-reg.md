@@ -37,7 +37,7 @@
 | Module | Public Entry Points | Primary Result Structs |
 | :--- | :--- | :--- |
 | `vcov` | `compute_sandwich_vcov`, `compute_cr2_vcov`, `wild_cluster_bootstrap` | `VcovRequest`, `ClusterSpec`, `Cr2Result`, `WildBootstrapResult` |
-| `linear` | `OlsModel::{fit, fit_formula}`, `WlsModel::fit`, `GlsModel::fit`, `GlsarModel::fit`, `RestrictedLsModel::fit`, `RollingOls::fit`, `RecursiveLs::fit` | `LinearFit`, `GlsarFit`, `RestrictedLsFit`, `RollingOlsResult`, `RecursiveLsResult` |
+| `linear` | `OlsModel::{fit, fit_formula}`, `WlsModel::fit`, `GlsModel::fit`, `GlsarModel::fit`, `RestrictedLsModel::fit`, `RollingOls::{fit, fit_with_config}`, `RecursiveLs::fit` | `LinearFit`, `GlsarFit`, `RestrictedLsFit`, `RollingOlsConfig`, `RollingOlsResult` (with per-window `rank`, `n_obs`), `RecursiveLsResult` |
 | `diagnostics` | `breusch_pagan_test`, `white_test`, `goldfeld_quandt_test`, `durbin_watson`, `breusch_godfrey_test`, `ramsey_reset_test`, `chow_test`, `likelihood_ratio_test`, `delta_method` | `LmFTestResult`, `DeltaMethodResult`, `HypothesisTest` |
 | `glm` | `GlmModel::{fit, fit_formula}` | `GlmFit`, `GlmConfig`, `GlmFamily`, `GlmLink`, `MarginalEffectsResult` |
 | `gee` | `GeeModel::fit` | `GeeFit`, `GeeConfig`, `WorkingCorrelation` |
@@ -61,7 +61,8 @@
 
 ## 3. Mathematical & Numerical Invariants
 
-1. **No normal equations in least squares:** OLS, WLS, GLS, GLSAR, RLM IRLS, and GLM IRLS solve via `so_linalg::ColPivQrSolver` on $X$ or $\sqrt{W} X$, preserving $\kappa_2(X)$ rather than squaring it to $\kappa_2(X)^2$.
+1. **No normal equations or Gram downdating in least squares:** OLS, WLS, GLS, GLSAR, RLM IRLS, GLM IRLS, `RollingOls` (hybrid zero-copy `DirectLeanQr` + subtraction-free Anchored `TwoStackQr`), and `RecursiveLs` ($O(p^2)$-per-step Givens-QR) use power-of-two column-equilibrated orthogonal QR factorizations, preserving $\kappa_2(X)$ rather than squaring it to $\kappa_2(X)^2$ and guaranteeing $\sqrt{f_t} \ge 1$ in RLS and zero post-outlier-exit drift in `RollingOls`.
+2. **Explicit rolling missingness, weight, and rank-drop contracts:** `RollingOls::fit` defaults to `MissingPolicy::Raise` (rejecting `NaN`/`±Inf`); `RollingOls::fit_with_config` adds opt-in `MissingPolicy::Omit` (dropping `NaN` rows and `w_t == 0` while still rejecting `±Inf`, negative/non-finite weights, and `MissingPolicy::Propagate`), records per-window `rank` and `n_obs`, and emits `NaN` rows (never aborting the series) on windows with `rank == 0`, `n_obs < min_n_obs`, or `n_obs <= rank`.
 2. **Tail-safe log-space likelihoods:** Tobit, Probit, Heckman, Multinomial Logit, ZIP/ZINB, and AGQ GLMM evaluate extreme tails using `so_special::{log_ndtr, log_norm_sf, logaddexp, logsumexp, softplus}` so $0/0$ and $\exp(\pm 800)$ overflows never occur.
 3. **Zero $n \times n$ allocation in LMM & Smoothing Splines:** `LmmModel` reduces every REML/ML evaluation to $G$ independent $q \times q$ Cholesky factorizations; `SmoothingSpline` solves the pentadiagonal Reinsch system and computes exact GCV effective degrees of freedom in $O(n)$ memory and time.
 4. **Deterministic parallel reproducibility:** Wild Cluster Bootstrap, QuantReg pairs bootstrap, ElasticNet K-fold CV, MM-estimator Fast-S, and Debiased Lasso nodewise CV derive independent child streams via `SoRng::split_streams` / seeded `SoRng`, guaranteeing bit-reproducible outputs regardless of Rayon thread scheduling.
@@ -82,7 +83,7 @@ Following [Verification & Oracles](../../architecture/verification-and-oracles.m
 
 | Component | Reference Oracles | Tolerance Budget |
 | :--- | :--- | :--- |
-| OLS (`LinearFit`) | NIST StRD (`Longley`, `Wampler`, `Filip`), `statsmodels.OLS`, R `stats::lm` | $\le 10^{-10}$ rel. on Longley $\hat{\beta}$, $\le 10^{-9}$ on SE |
+| OLS / Rolling / Recursive LS (`LinearFit`, `RollingOls`, `RecursiveLs`) | NIST StRD (`Longley`, `Wampler`, `Filip`), `statsmodels` (`OLS`, `RollingOLS`, `RecursiveLS`), R `stats::lm` | $\le 10^{-10}$ rel. on Longley $\hat{\beta}$, $\le 10^{-9}$ on SE; $\le 10^{-12}$ on `RollingOLS`/`RecursiveLS` fixtures |
 | Sandwich (`HC0`–`HC4`, `HAC`, `Cluster`, `CR2`) | R `sandwich` (`vcovHC`, `NeweyWest`, `vcovCL`, `vcovSCC`), `clubSandwich`, `fixest`, `statsmodels` | $\le 10^{-10}$ exact algebra; CR2 df $= G - 1$ to $10^{-10}$ |
 | GLM & GEE | R `stats::glm`, `geepack`, `statsmodels.GLM` / `GEE` | $\le 10^{-8}$ on $\hat{\beta}$, deviance, AME, QIC |
 | Discrete / Count / Tobit / Heckman | `statsmodels` (`Logit`, `MNLogit`, `OrderedModel`, `NegativeBinomial`, `ZIP`/`ZINB`), R `MASS::polr`, `pscl`, `AER::tobit`, `sampleSelection` | $\le 10^{-6}$ on MLE $\hat{\beta}$ and log-likelihood |

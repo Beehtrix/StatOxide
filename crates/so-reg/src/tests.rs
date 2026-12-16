@@ -3451,3 +3451,1320 @@ fn phase3a_single_fit_solver_counts_0ulp_parity_and_validation() {
         })
     ));
 }
+
+#[test]
+fn test_bug_r1_column_scale_imbalance() {
+    let mut rng = SoRng::seed(42);
+    let n_short = 10usize; // n < 4*p (10 < 12) forces QR path directly in OlsModel::fit
+    let n_tall = 48usize; // n >= 4*p exercises Cholesky + QR consistency
+
+    for &n in &[n_short, n_tall] {
+        let z1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+        let z2: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+        let x_unit = Mat::from_fn(n, 3, |i, j| match j {
+            0 => 1.0,
+            1 => z1[i],
+            _ => z2[i],
+        });
+        let y: Vec<f64> = (0..n)
+            .map(|i| 3.0 + 1.5 * z1[i] - 2.0 * z2[i] + 0.1 * ((i as f64) * 0.7).sin())
+            .collect();
+        let ref_fit = OlsModel::fit(x_unit.as_ref(), &y, None).unwrap();
+        assert_eq!(ref_fit.rank, 3);
+
+        for &col_scale in &[1e-120_f64, 1e-16, 1e16, 1e120] {
+            let x_scaled = Mat::from_fn(n, 3, |i, j| match j {
+                0 => 1.0,
+                1 => col_scale * z1[i],
+                _ => z2[i],
+            });
+            let fit = OlsModel::fit(x_scaled.as_ref(), &y, None).unwrap();
+            assert_eq!(
+                fit.rank, 3,
+                "false rank truncation at n={n}, scale={col_scale:e}"
+            );
+            let expected_b = [
+                ref_fit.coefficients[0],
+                ref_fit.coefficients[1] / col_scale,
+                ref_fit.coefficients[2],
+            ];
+            let expected_se = [
+                ref_fit.std_errors[0],
+                ref_fit.std_errors[1] / col_scale,
+                ref_fit.std_errors[2],
+            ];
+            for j in 0..3 {
+                let rel_b =
+                    (fit.coefficients[j] - expected_b[j]).abs() / expected_b[j].abs().max(1e-300);
+                let rel_se =
+                    (fit.std_errors[j] - expected_se[j]).abs() / expected_se[j].abs().max(1e-300);
+                assert!(
+                    rel_b <= 1e-12,
+                    "coef[{j}] rel err {rel_b:e} at n={n}, scale={col_scale:e}"
+                );
+                assert!(
+                    rel_se <= 1e-12,
+                    "se[{j}] rel err {rel_se:e} at n={n}, scale={col_scale:e}"
+                );
+            }
+        }
+    }
+
+    // Zero column and exact collinearity under column equilibration.
+    let x_zero = Mat::from_fn(10, 3, |i, j| match j {
+        0 => 1.0,
+        1 => 0.0,
+        _ => (i as f64) * 1e16,
+    });
+    let y_zero: Vec<f64> = (0..10).map(|i| 2.0 + 0.5 * (i as f64)).collect();
+    let fit_zero = OlsModel::fit(x_zero.as_ref(), &y_zero, None).unwrap();
+    assert_eq!(fit_zero.rank, 2);
+    assert!((fit_zero.coefficients[0] - 2.0).abs() <= 1e-12);
+    assert_eq!(fit_zero.coefficients[1], 0.0);
+    assert!((fit_zero.coefficients[2] - 0.5e-16).abs() <= 1e-28);
+
+    // Extreme sub-scale (1e-160)^-2 > f64::MAX must fail loudly with NumericalInstability.
+    let x_ovf = Mat::from_fn(10, 2, |i, j| if j == 0 { 1.0 } else { 1e-160 * (i as f64) });
+    assert!(matches!(
+        OlsModel::fit(x_ovf.as_ref(), &y_zero, None),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    // RollingOls Bug R1 reproduction across both DirectLeanQr (W=10) and TwoStackQr (W=40).
+    let n_roll = 60usize;
+    let z1: Vec<f64> = (0..n_roll).map(|_| rng.standard_normal()).collect();
+    let z2: Vec<f64> = (0..n_roll).map(|_| rng.standard_normal()).collect();
+    let x_r1 = Mat::from_fn(n_roll, 3, |i, j| match j {
+        0 => 1.0,
+        1 => 1e16 * z1[i],
+        _ => z2[i],
+    });
+    let y_r1: Vec<f64> = (0..n_roll)
+        .map(|i| 3.0 + 1.5 * z1[i] - 2.0 * z2[i])
+        .collect();
+    let cfg = RollingOlsConfig::default();
+
+    for &w in &[10usize, 40usize] {
+        let res = RollingOls::fit(x_r1.as_ref(), &y_r1, w).unwrap();
+        let dir = linear::direct_lean_rolling_ols(x_r1.as_ref(), &y_r1, w, &cfg).unwrap();
+        let ts = linear::two_stack_rolling_ols(x_r1.as_ref(), &y_r1, w, &cfg).unwrap();
+        let expected = [3.0, 1.5e-16, -2.0];
+        for s in 0..(n_roll - w + 1) {
+            assert_eq!(res.rank[s], 3);
+            assert_eq!(res.n_obs[s], w);
+            assert_eq!(dir.rank[s], 3);
+            assert_eq!(ts.rank[s], 3);
+            for (j, &exp_j) in expected.iter().enumerate() {
+                let rel_res = (res.params[(s, j)] - exp_j).abs() / exp_j.abs();
+                let rel_dir = (dir.params[(s, j)] - exp_j).abs() / exp_j.abs();
+                let rel_ts = (ts.params[(s, j)] - exp_j).abs() / exp_j.abs();
+                assert!(
+                    rel_res <= 1e-12,
+                    "RollingOls rel err {rel_res:e} at w={w}, s={s}, j={j}"
+                );
+                assert!(rel_dir <= 1e-12, "DirectLeanQr rel err {rel_dir:e}");
+                assert!(rel_ts <= 1e-12, "TwoStackQr rel err {rel_ts:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_contract_r2_rolling_rank_drop_zero_and_recovery() {
+    // Construct a series where windows transition through rank 0 -> 1 -> 2 -> 3 -> 1 -> 0
+    // without aborting the rolling fit.
+    let n = 60usize;
+    let window = 10usize;
+    let x = Mat::from_fn(n, 3, |i, j| {
+        if !(12..48).contains(&i) {
+            0.0 // guarantees pure rank-0 windows at both ends
+        } else if i < 24 {
+            if j == 0 { 1.0 } else { 0.0 } // rank-1 region
+        } else if i < 36 {
+            match j {
+                0 => 1.0,
+                1 => (i as f64) * 0.25,
+                _ => 2.0 * (i as f64) * 0.25, // exact collinearity -> rank 2
+            }
+        } else {
+            match j {
+                0 => 1.0,
+                1 => (i as f64) * 0.25,
+                _ => ((i as f64) * 0.9).sin(), // full rank 3
+            }
+        }
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.2 + 0.5 * x[(i, 1)] - 0.7 * x[(i, 2)] + 0.1 * ((i as f64) * 0.4).cos())
+        .collect();
+    let cfg = RollingOlsConfig::default();
+
+    let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, window, &cfg).unwrap();
+    let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, window, &cfg).unwrap();
+
+    let mut seen_ranks = std::collections::BTreeSet::new();
+    for s in 0..(n - window + 1) {
+        assert_eq!(dir.rank[s], ts.rank[s], "rank mismatch at window {s}");
+        assert_eq!(dir.n_obs[s], window);
+        assert_eq!(ts.n_obs[s], window);
+        seen_ranks.insert(dir.rank[s]);
+
+        if dir.rank[s] == 0 {
+            assert!(dir.sigma[s].is_nan() && ts.sigma[s].is_nan());
+            assert!(dir.r_squared[s].is_nan() && ts.r_squared[s].is_nan());
+            for j in 0..3 {
+                assert!(dir.params[(s, j)].is_nan() && ts.params[(s, j)].is_nan());
+                assert!(dir.std_errors[(s, j)].is_nan() && ts.std_errors[(s, j)].is_nan());
+            }
+        } else {
+            assert!(dir.sigma[s].is_finite() && ts.sigma[s].is_finite());
+            assert!((dir.sigma[s] - ts.sigma[s]).abs() <= 1e-12);
+            assert!((dir.r_squared[s] - ts.r_squared[s]).abs() <= 1e-12);
+            if dir.rank[s] < 3 {
+                // On rank-deficient windows with collinear columns (e.g. col 2 == 2 * col 1 or
+                // fewer than 3 nonzero rows), pivoted QR may choose any full-rank basic subset;
+                // fitted values, residual scale, R^2, and basic sparsity must match identically.
+                let dir_zeros = (0..3).filter(|&j| dir.params[(s, j)] == 0.0).count();
+                let ts_zeros = (0..3).filter(|&j| ts.params[(s, j)] == 0.0).count();
+                assert!(dir_zeros >= 3 - dir.rank[s]);
+                assert!(ts_zeros >= 3 - ts.rank[s]);
+                for t in s..(s + window) {
+                    let yhat_dir = (0..3).map(|j| x[(t, j)] * dir.params[(s, j)]).sum::<f64>();
+                    let yhat_ts = (0..3).map(|j| x[(t, j)] * ts.params[(s, j)]).sum::<f64>();
+                    assert!(
+                        (yhat_dir - yhat_ts).abs() <= 1e-12 * yhat_dir.abs().max(1.0),
+                        "fitted mismatch at rank-deficient window {s}, row {t}: dir={yhat_dir} ts={yhat_ts}"
+                    );
+                }
+            } else {
+                for j in 0..3 {
+                    let b_tol = 1e-12 * dir.params[(s, j)].abs().max(1.0);
+                    assert!(
+                        (dir.params[(s, j)] - ts.params[(s, j)]).abs() <= b_tol,
+                        "param mismatch at window {s}, col {j}: dir={} ts={}",
+                        dir.params[(s, j)],
+                        ts.params[(s, j)]
+                    );
+                    let se_tol = 1e-12 * dir.std_errors[(s, j)].abs().max(1.0);
+                    assert!(
+                        (dir.std_errors[(s, j)] - ts.std_errors[(s, j)]).abs() <= se_tol,
+                        "se mismatch at window {s}, col {j}: dir={} ts={} diff={:e}",
+                        dir.std_errors[(s, j)],
+                        ts.std_errors[(s, j)],
+                        (dir.std_errors[(s, j)] - ts.std_errors[(s, j)]).abs()
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(seen_ranks, [0, 1, 2, 3].into_iter().collect());
+
+    // Also verify `m_eff <= rank` emits NaN with exact `n_obs` and `rank` rather than erroring.
+    let mut y_sparse = y.clone();
+    for slot in y_sparse.iter_mut().take(46).skip(38) {
+        *slot = f64::NAN;
+    }
+    let cfg_sparse = RollingOlsConfig {
+        missing_policy: MissingPolicy::Omit,
+        weights: None,
+        min_n_obs: Some(2),
+    };
+    let dir_s =
+        linear::direct_lean_rolling_ols(x.as_ref(), &y_sparse, window, &cfg_sparse).unwrap();
+    let ts_s = linear::two_stack_rolling_ols(x.as_ref(), &y_sparse, window, &cfg_sparse).unwrap();
+    assert_eq!(dir_s.n_obs, ts_s.n_obs);
+    assert_eq!(dir_s.rank, ts_s.rank);
+    let mut found_zero_df = false;
+    for s in 0..(n - window + 1) {
+        if dir_s.n_obs[s] >= 2 && dir_s.n_obs[s] <= dir_s.rank[s] {
+            found_zero_df = true;
+            assert!(dir_s.sigma[s].is_nan() && ts_s.sigma[s].is_nan());
+        }
+    }
+    assert!(
+        found_zero_df,
+        "expected at least one window with 2 <= n_obs <= rank"
+    );
+}
+
+#[test]
+fn test_bug_r3_recursive_ls_givens_qr() {
+    // Exact Bug R3 counterexample where Sherman-Morrison crashed with f_t = -43.6 at step 11.
+    let mut rng = SoRng::seed(7);
+    let n = 30usize;
+    let mut x = Mat::from_fn(
+        n,
+        2,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    x[(10, 0)] = 1e9;
+    x[(10, 1)] = 1e9 + 1.0;
+    x[(11, 0)] = 1e9;
+    x[(11, 1)] = 1e9 - 1.0;
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let lin = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
+            2.0 * x[(i, 0)] - 1.5 * x[(i, 1)] + lin
+        })
+        .collect();
+
+    let rls = RecursiveLs::fit(x.as_ref(), &y).unwrap();
+    assert_eq!(rls.start_index, 2);
+    assert_eq!(rls.params.nrows(), n - rls.start_index + 1);
+    assert_eq!(rls.recursive_residuals.len(), n - rls.start_index);
+    assert!(rls.recursive_residuals.iter().all(|v| v.is_finite()));
+    assert!(rls.cusum.iter().all(|v| v.is_finite()));
+    assert!(rls.cusum_squares.iter().all(|v| v.is_finite()));
+
+    // Verify step-by-step agreement against independent prefix column-equilibrated QR.
+    for step in 0..rls.params.nrows() {
+        let t_end = rls.start_index + step;
+        if t_end <= 2 {
+            continue;
+        }
+        let x_pref = x.as_ref().subrows(0, t_end);
+        let ols_pref = OlsModel::fit(x_pref, &y[..t_end], None).unwrap();
+        for j in 0..2 {
+            let err = (rls.params[(step, j)] - ols_pref.coefficients[j]).abs();
+            // After the kappa ~ 7e8 spike at t = 10..11, Wedin eps bound is ~1e-7.
+            let tol = if t_end <= 10 { 1e-12 } else { 1e-6 };
+            assert!(
+                err <= tol,
+                "Bug R3 step={step} (t_end={t_end}) col={j} err={err:e} > {tol:e}"
+            );
+        }
+    }
+
+    // Multiscale columns [1, 1e16*z1, z2], extreme y scales 1e-120..1e120, and 2^52 offset.
+    let n_m = 25usize;
+    let z1: Vec<f64> = (0..n_m).map(|_| rng.standard_normal()).collect();
+    let z2: Vec<f64> = (0..n_m).map(|_| rng.standard_normal()).collect();
+    let x_base = Mat::from_fn(n_m, 3, |i, j| match j {
+        0 => 1.0,
+        1 => z1[i],
+        _ => z2[i],
+    });
+    let y_base: Vec<f64> = (0..n_m)
+        .map(|i| 1.5 + 2.0 * z1[i] - 0.75 * z2[i] + 0.1 * ((i as f64) * 0.5).sin())
+        .collect();
+    let rls_base = RecursiveLs::fit(x_base.as_ref(), &y_base).unwrap();
+
+    // Column scale 1e16
+    let x_col16 = Mat::from_fn(n_m, 3, |i, j| match j {
+        0 => 1.0,
+        1 => 1e16 * z1[i],
+        _ => z2[i],
+    });
+    let rls_col16 = RecursiveLs::fit(x_col16.as_ref(), &y_base).unwrap();
+    assert_eq!(rls_col16.start_index, rls_base.start_index);
+    for (r_a, r_b) in rls_col16
+        .recursive_residuals
+        .iter()
+        .zip(rls_base.recursive_residuals.iter())
+    {
+        assert!((r_a - r_b).abs() <= 1e-12);
+    }
+
+    // Extreme response scale equivariance (1e-120 and 1e120)
+    for &sy in &[1e-120_f64, 1e120] {
+        let y_s: Vec<f64> = y_base.iter().map(|&v| v * sy).collect();
+        let rls_s = RecursiveLs::fit(x_base.as_ref(), &y_s).unwrap();
+        for i in 0..rls_base.cusum.len() {
+            assert!((rls_s.cusum[i] - rls_base.cusum[i]).abs() <= 1e-12);
+            assert!((rls_s.cusum_squares[i] - rls_base.cusum_squares[i]).abs() <= 1e-12);
+            let rel_w = (rls_s.recursive_residuals[i] - sy * rls_base.recursive_residuals[i]).abs()
+                / (sy * rls_base.recursive_residuals[i].abs()).max(1e-300);
+            assert!(rel_w <= 1e-12);
+        }
+    }
+
+    // Exact 2^52 dyadic offset invariance on slopes, recursive residuals, CUSUM, CUSUM-SQ
+    let b52 = (1_u64 << 52) as f64;
+    let y_int: Vec<f64> = (0..n_m)
+        .map(|i| (i % 5) as f64 + 2.0 * ((i * 3) % 4) as f64)
+        .collect();
+    let y_52: Vec<f64> = y_int.iter().map(|&v| b52 + v).collect();
+    let rls_0 = RecursiveLs::fit(x_base.as_ref(), &y_int).unwrap();
+    let rls_52 = RecursiveLs::fit(x_base.as_ref(), &y_52).unwrap();
+    for i in 0..rls_0.recursive_residuals.len() {
+        assert!((rls_52.recursive_residuals[i] - rls_0.recursive_residuals[i]).abs() <= 1e-11);
+        assert!((rls_52.cusum[i] - rls_0.cusum[i]).abs() <= 1e-11);
+        assert!((rls_52.cusum_squares[i] - rls_0.cusum_squares[i]).abs() <= 1e-11);
+    }
+
+    // Delayed full-rank prefix (rows 0..4 collinear, row 4 breaks collinearity -> start_index = 5)
+    let x_delay = Mat::from_fn(12, 2, |i, j| {
+        if j == 0 || i < 4 {
+            1.0
+        } else {
+            (i as f64) - 2.0
+        }
+    });
+    let y_delay: Vec<f64> = (0..12)
+        .map(|i| 1.0 + 2.0 * x_delay[(i, 1)] + 0.05 * (i as f64))
+        .collect();
+    let rls_delay = RecursiveLs::fit(x_delay.as_ref(), &y_delay).unwrap();
+    assert_eq!(rls_delay.start_index, 5);
+
+    // Globally rank-deficient design -> SingularMatrix
+    let x_sing = Mat::from_fn(10, 2, |_, _| 1.0);
+    assert!(matches!(
+        RecursiveLs::fit(x_sing.as_ref(), &y_delay[..10]),
+        Err(SoError::SingularMatrix(_))
+    ));
+}
+
+#[test]
+fn test_rolling_f1_outlier_exit_zero_drift() {
+    let mut rng = SoRng::seed(20261216);
+    let n = 80usize;
+    let w = 20usize;
+    let x1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let x2: Vec<f64> = (0..n)
+        .map(|i| 0.4 * x1[i] + rng.standard_normal())
+        .collect();
+
+    for &spike in &[1e8_f64, 1e12_f64] {
+        let mut x = Mat::from_fn(n, 3, |i, j| match j {
+            0 => 1.0,
+            1 => x1[i],
+            _ => x2[i],
+        });
+        let mut y: Vec<f64> = (0..n)
+            .map(|i| 1.5 + 2.5 * x1[i] - 1.2 * x2[i] + 0.25 * rng.standard_normal())
+            .collect();
+        x[(15, 1)] = spike;
+        y[15] = 1.5 + 2.5 * spike - 1.2 * x[(15, 2)];
+
+        let cfg = RollingOlsConfig::default();
+        let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+        let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+
+        // Post-exit windows (start >= 16): row 15 has exited -> ZERO permanent drift!
+        let mut max_post_b = 0.0_f64;
+        let mut max_post_se = 0.0_f64;
+        let mut max_post_r2 = 0.0_f64;
+        let mut max_post_sig = 0.0_f64;
+        for s in 16..(n - w + 1) {
+            for j in 0..3 {
+                max_post_b = max_post_b.max((ts.params[(s, j)] - dir.params[(s, j)]).abs());
+                max_post_se =
+                    max_post_se.max((ts.std_errors[(s, j)] - dir.std_errors[(s, j)]).abs());
+            }
+            max_post_r2 = max_post_r2.max((ts.r_squared[s] - dir.r_squared[s]).abs());
+            max_post_sig = max_post_sig.max((ts.sigma[s] - dir.sigma[s]).abs());
+        }
+        assert!(
+            max_post_b <= 1e-13,
+            "F1 spike={spike:e} post-exit beta drift={max_post_b:e}"
+        );
+        assert!(
+            max_post_se <= 1e-13,
+            "F1 spike={spike:e} post-exit SE drift={max_post_se:e}"
+        );
+        assert!(
+            max_post_r2 <= 1e-13,
+            "F1 spike={spike:e} post-exit R2 drift={max_post_r2:e}"
+        );
+        assert!(
+            max_post_sig <= 1e-13,
+            "F1 spike={spike:e} post-exit sigma drift={max_post_sig:e}"
+        );
+    }
+}
+
+#[test]
+fn test_rolling_f2_ill_conditioned_high_offset() {
+    let n = 60usize;
+    let w = 25usize;
+    let x = Mat::from_fn(n, 3, |i, j| {
+        let t = (i as f64) / ((n - 1) as f64);
+        let delta = 1e-7 * (i as f64).sin();
+        match j {
+            0 => 1.0,
+            1 => t,
+            _ => t + delta,
+        }
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / ((n - 1) as f64);
+            let delta = 1e-7 * (i as f64).sin();
+            1e8 + 2.0 * t - 0.5 * delta + 0.1 * (i as f64).cos()
+        })
+        .collect();
+    let cfg = RollingOlsConfig::default();
+    let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+    let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+
+    let mut max_param_rel = 0.0_f64;
+    let mut max_sig_rel = 0.0_f64;
+    for s in 0..(n - w + 1) {
+        assert!(dir.sigma[s].is_finite() && ts.sigma[s].is_finite());
+        assert_eq!(dir.rank[s], 3);
+        assert_eq!(ts.rank[s], 3);
+        for j in 0..3 {
+            let rel =
+                (ts.params[(s, j)] - dir.params[(s, j)]).abs() / dir.params[(s, j)].abs().max(1.0);
+            max_param_rel = max_param_rel.max(rel);
+        }
+        max_sig_rel = max_sig_rel.max((ts.sigma[s] - dir.sigma[s]).abs() / dir.sigma[s]);
+    }
+    assert!(max_param_rel <= 1e-5, "F2 param rel err={max_param_rel:e}");
+    assert!(max_sig_rel <= 1e-10, "F2 sigma rel err={max_sig_rel:e}");
+}
+
+#[test]
+fn test_rolling_f3_dyadic_2pow52_offset() {
+    let b52 = (1_u64 << 52) as f64;
+    let n = 30usize;
+    let w = 12usize;
+    let pattern = [0.0, 2.0, 1.0, 3.0];
+
+    // 1. Standard unit intercept, unweighted and WLS
+    let x = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { (i % 2) as f64 });
+    let y: Vec<f64> = (0..n).map(|i| b52 + pattern[i % 4]).collect();
+    let weights: Vec<f64> = (0..n).map(|i| 0.5 + 0.3 * ((i % 5) as f64)).collect();
+
+    for cfg in [
+        RollingOlsConfig::default(),
+        RollingOlsConfig {
+            weights: Some(weights.clone()),
+            ..RollingOlsConfig::default()
+        },
+    ] {
+        let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+        let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+        for s in 0..(n - w + 1) {
+            let int_rel = (ts.params[(s, 0)] - dir.params[(s, 0)]).abs() / dir.params[(s, 0)].abs();
+            assert!(int_rel <= 1e-15, "F3 intercept rel err={int_rel:e}");
+            assert!((ts.params[(s, 1)] - dir.params[(s, 1)]).abs() <= 1e-13);
+            assert!((ts.std_errors[(s, 0)] - dir.std_errors[(s, 0)]).abs() <= 1e-13);
+            assert!((ts.std_errors[(s, 1)] - dir.std_errors[(s, 1)]).abs() <= 1e-13);
+            assert!((ts.sigma[s] - dir.sigma[s]).abs() <= 1e-13);
+            assert!((ts.r_squared[s] - dir.r_squared[s]).abs() <= 1e-13);
+        }
+    }
+
+    // 2. Non-unit exact constant column (2.5) + near-zero residual on 1e9 offset
+    //    (directly exercises saved `beta_rel_ac` in the TwoStack near-zero fallback).
+    let x_c = Mat::from_fn(n, 2, |i, j| if j == 0 { 2.5 } else { (i as f64) * 0.2 });
+    let y_near: Vec<f64> = (0..n)
+        .map(|i| 1e9 + 2.0 * x_c[(i, 1)] + 1e-12 * ((i as f64) * 0.7).sin())
+        .collect();
+    let cfg = RollingOlsConfig::default();
+    let dir_c = linear::direct_lean_rolling_ols(x_c.as_ref(), &y_near, w, &cfg).unwrap();
+    let ts_c = linear::two_stack_rolling_ols(x_c.as_ref(), &y_near, w, &cfg).unwrap();
+    for s in 0..(n - w + 1) {
+        let int_rel =
+            (ts_c.params[(s, 0)] - dir_c.params[(s, 0)]).abs() / dir_c.params[(s, 0)].abs();
+        assert!(
+            int_rel <= 1e-14,
+            "non-unit const intercept rel err={int_rel:e}"
+        );
+        assert!((ts_c.params[(s, 1)] - dir_c.params[(s, 1)]).abs() <= 1e-12);
+        assert!(ts_c.sigma[s] <= 1e-6 && dir_c.sigma[s] <= 1e-6);
+        assert!((ts_c.sigma[s] - dir_c.sigma[s]).abs() <= 1e-12);
+        assert!((ts_c.r_squared[s] - 1.0).abs() <= 1e-12);
+    }
+}
+
+#[test]
+fn test_rolling_f4_transient_rank_drop() {
+    let n = 45usize;
+    let w = 12usize;
+    let mut d_reg = vec![0.0_f64; n];
+    for (k, slot) in d_reg.iter_mut().take(32).skip(18).enumerate() {
+        *slot = (k % 2) as f64;
+    }
+    let x = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => ((i as f64) * 0.3).sin(),
+        _ => d_reg[i],
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.0 - 0.8 * x[(i, 1)] + 2.2 * d_reg[i] + 0.15 * ((i as f64) * 0.7).cos())
+        .collect();
+    let cfg = RollingOlsConfig::default();
+    let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+    let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+
+    assert_eq!(dir.rank, ts.rank);
+    let unique_ranks: std::collections::BTreeSet<usize> = dir.rank.iter().copied().collect();
+    assert_eq!(unique_ranks, [2, 3].into_iter().collect());
+    for s in 0..(n - w + 1) {
+        for j in 0..3 {
+            assert!((ts.params[(s, j)] - dir.params[(s, j)]).abs() <= 1e-13);
+            assert!((ts.std_errors[(s, j)] - dir.std_errors[(s, j)]).abs() <= 1e-13);
+        }
+        assert!((ts.sigma[s] - dir.sigma[s]).abs() <= 1e-13);
+        assert!((ts.r_squared[s] - dir.r_squared[s]).abs() <= 1e-13);
+    }
+
+    // Duplicate constant columns [1.0, 1.0, x2] with high response offset exercises non-basic
+    // anchor unshifting in both DirectLeanQr and TwoStackQr.
+    let x_dup = Mat::from_fn(24, 3, |i, j| if j < 2 { 1.0 } else { (i as f64) * 0.3 });
+    let y_dup: Vec<f64> = (0..24)
+        .map(|i| 1e6 + 1.5 * x_dup[(i, 2)] + 0.1 * (i as f64).sin())
+        .collect();
+    let dir_d = linear::direct_lean_rolling_ols(x_dup.as_ref(), &y_dup, 10, &cfg).unwrap();
+    let ts_d = linear::two_stack_rolling_ols(x_dup.as_ref(), &y_dup, 10, &cfg).unwrap();
+    assert_eq!(dir_d.rank, ts_d.rank);
+    for s in 0..15 {
+        assert_eq!(dir_d.rank[s], 2);
+        // Sum of duplicate intercept columns + slope must match exactly even if pivot tie breaks.
+        let sum_int_dir = dir_d.params[(s, 0)] + dir_d.params[(s, 1)];
+        let sum_int_ts = ts_d.params[(s, 0)] + ts_d.params[(s, 1)];
+        assert!((sum_int_dir - sum_int_ts).abs() <= 1e-8);
+        assert!((dir_d.params[(s, 2)] - ts_d.params[(s, 2)]).abs() <= 1e-11);
+        assert!((dir_d.sigma[s] - ts_d.sigma[s]).abs() <= 1e-11);
+    }
+}
+
+#[test]
+fn test_rolling_f5_omit_nan_and_weights() {
+    let n = 40usize;
+    let w = 10usize;
+    let mut x = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => -2.0 + 4.0 * (i as f64) / ((n - 1) as f64),
+        _ => ((i as f64) * 0.5).cos(),
+    });
+    let mut y: Vec<f64> = (0..n)
+        .map(|i| 0.7 + 1.4 * x[(i, 1)] - 0.9 * x[(i, 2)] + 0.1 * (i as f64).sin())
+        .collect();
+    let mut weights: Vec<f64> = (0..n).map(|i| 0.5 + 0.4 * ((i % 5) as f64)).collect();
+
+    y[5] = f64::NAN;
+    for i in 14..22 {
+        x[(i, 1)] = f64::NAN; // 8 consecutive NaNs inside W=10 -> n_eff=2 <= p=3
+    }
+    weights[28] = 0.0;
+
+    let cfg = RollingOlsConfig {
+        missing_policy: MissingPolicy::Omit,
+        weights: Some(weights.clone()),
+        min_n_obs: None,
+    };
+    let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+    let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+    assert_eq!(dir.n_obs, ts.n_obs);
+    assert_eq!(dir.rank, ts.rank);
+
+    let mut n_valid = 0usize;
+    let mut n_insufficient = 0usize;
+    for s in 0..(n - w + 1) {
+        if dir.sigma[s].is_nan() {
+            assert!(ts.sigma[s].is_nan());
+            n_insufficient += 1;
+        } else {
+            assert!(ts.sigma[s].is_finite());
+            n_valid += 1;
+            for j in 0..3 {
+                assert!((ts.params[(s, j)] - dir.params[(s, j)]).abs() <= 1e-13);
+                assert!((ts.std_errors[(s, j)] - dir.std_errors[(s, j)]).abs() <= 1e-13);
+            }
+            assert!((ts.sigma[s] - dir.sigma[s]).abs() <= 1e-13);
+            assert!((ts.r_squared[s] - dir.r_squared[s]).abs() <= 1e-13);
+
+            // Cross-check valid window against independent WlsModel::fit!
+            let active_idx: Vec<usize> = (s..(s + w))
+                .filter(|&t| {
+                    y[t].is_finite()
+                        && x[(t, 0)].is_finite()
+                        && x[(t, 1)].is_finite()
+                        && x[(t, 2)].is_finite()
+                        && weights[t] > 0.0
+                })
+                .collect();
+            let xw = Mat::from_fn(active_idx.len(), 3, |r, c| x[(active_idx[r], c)]);
+            let yw: Vec<f64> = active_idx.iter().map(|&t| y[t]).collect();
+            let ww: Vec<f64> = active_idx.iter().map(|&t| weights[t]).collect();
+            let wls = WlsModel::fit(xw.as_ref(), &yw, &ww, None).unwrap();
+            for j in 0..3 {
+                assert!((ts.params[(s, j)] - wls.coefficients[j]).abs() <= 1e-12);
+                assert!((ts.std_errors[(s, j)] - wls.std_errors[j]).abs() <= 1e-12);
+            }
+            assert!((ts.sigma[s] - wls.sigma).abs() <= 1e-12);
+            assert!((ts.r_squared[s] - wls.r_squared).abs() <= 1e-12);
+        }
+    }
+    assert!(n_insufficient > 0 && n_valid > 20);
+
+    // Proportional weight invariance across extreme magnitudes c in {1e-160, 1e-80, 7.5, 1e80, 1e160}.
+    for &c_w in &[1e-160_f64, 1e-80, 7.5, 1e80, 1e160] {
+        let w_scaled: Vec<f64> = weights.iter().map(|&wi| wi * c_w).collect();
+        let cfg_s = RollingOlsConfig {
+            missing_policy: MissingPolicy::Omit,
+            weights: Some(w_scaled),
+            min_n_obs: None,
+        };
+        let ts_s = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg_s).unwrap();
+        let dir_s = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg_s).unwrap();
+        for s in 0..(n - w + 1) {
+            if dir.sigma[s].is_nan() {
+                assert!(ts_s.sigma[s].is_nan() && dir_s.sigma[s].is_nan());
+            } else {
+                for j in 0..3 {
+                    assert!((ts_s.params[(s, j)] - ts.params[(s, j)]).abs() <= 1e-12);
+                    assert!((dir_s.params[(s, j)] - dir.params[(s, j)]).abs() <= 1e-12);
+                    assert!((ts_s.std_errors[(s, j)] - ts.std_errors[(s, j)]).abs() <= 1e-12);
+                }
+                assert!((ts_s.r_squared[s] - ts.r_squared[s]).abs() <= 1e-12);
+                let exp_sig = ts.sigma[s] * c_w.sqrt();
+                assert!((ts_s.sigma[s] - exp_sig).abs() / exp_sig <= 1e-12);
+            }
+        }
+    }
+
+    // Heterogeneous window response scales (1e-200 window inside O(1) series) must not underflow.
+    let x_het = Mat::from_fn(60, 2, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            ((i as f64) * 0.4).sin()
+        }
+    });
+    let y_het: Vec<f64> = (0..60)
+        .map(|i| {
+            let base = 0.5 + 1.2 * x_het[(i, 1)] + 0.1 * ((i as f64) * 0.9).cos();
+            if i < 25 { base * 1e-200 } else { base }
+        })
+        .collect();
+    let cfg_def = RollingOlsConfig::default();
+    let dir_h = linear::direct_lean_rolling_ols(x_het.as_ref(), &y_het, 12, &cfg_def).unwrap();
+    let ts_h = linear::two_stack_rolling_ols(x_het.as_ref(), &y_het, 12, &cfg_def).unwrap();
+    for s in 0..14 {
+        assert!(dir_h.sigma[s] > 0.0 && ts_h.sigma[s] > 0.0);
+        let rel_sig = (ts_h.sigma[s] - dir_h.sigma[s]).abs() / dir_h.sigma[s];
+        assert!(
+            rel_sig <= 1e-12,
+            "heterogeneous 1e-200 window sigma rel err={rel_sig:e}"
+        );
+        assert!((ts_h.r_squared[s] - dir_h.r_squared[s]).abs() <= 1e-12);
+    }
+
+    // Explicit failure contracts: Raise rejects NaN, Omit rejects +-Inf, Propagate rejected,
+    // negative/non-finite weights rejected, invalid min_n_obs rejected.
+    assert!(matches!(
+        RollingOls::fit(x.as_ref(), &y, w),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut y_inf = vec![1.0; n];
+    y_inf[3] = f64::INFINITY;
+    let x_clean = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { i as f64 });
+    assert!(matches!(
+        RollingOls::fit_with_config(
+            x_clean.as_ref(),
+            &y_inf,
+            w,
+            &RollingOlsConfig {
+                missing_policy: MissingPolicy::Omit,
+                ..RollingOlsConfig::default()
+            },
+        ),
+        Err(SoError::NonFiniteInput { index: 3, .. })
+    ));
+    assert!(matches!(
+        RollingOls::fit_with_config(
+            x_clean.as_ref(),
+            &vec![1.0; n],
+            w,
+            &RollingOlsConfig {
+                missing_policy: MissingPolicy::Propagate,
+                ..RollingOlsConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut w_neg = vec![1.0; n];
+    w_neg[4] = -0.1;
+    assert!(matches!(
+        RollingOls::fit_with_config(
+            x_clean.as_ref(),
+            &vec![1.0; n],
+            w,
+            &RollingOlsConfig {
+                weights: Some(w_neg),
+                ..RollingOlsConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut w_nan = vec![1.0; n];
+    w_nan[4] = f64::NAN;
+    assert!(matches!(
+        RollingOls::fit_with_config(
+            x_clean.as_ref(),
+            &vec![1.0; n],
+            w,
+            &RollingOlsConfig {
+                weights: Some(w_nan),
+                ..RollingOlsConfig::default()
+            },
+        ),
+        Err(SoError::NonFiniteInput { index: 4, .. })
+    ));
+    assert!(matches!(
+        RollingOls::fit_with_config(
+            x_clean.as_ref(),
+            &vec![1.0; n],
+            w,
+            &RollingOlsConfig {
+                min_n_obs: Some(1),
+                ..RollingOlsConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn test_rolling_f6_crossover_parity_and_qr_sufficiency() {
+    let mut rng = SoRng::seed(999);
+    let cfg = RollingOlsConfig::default();
+
+    // Exact DirectLeanQr == TwoStackQr == RollingOls::fit across crossover W*(p) = max(20, 2*p).
+    for &(p, w_star) in &[
+        (2usize, 20usize),
+        (8usize, 20usize),
+        (12usize, 24usize),
+        (16usize, 32usize),
+    ] {
+        let n = w_star + 25;
+        let x = Mat::from_fn(
+            n,
+            p,
+            |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+        );
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let mut acc = 1.0 + 0.2 * rng.standard_normal();
+                for j in 1..p {
+                    acc += ((j as f64) * 0.3 - 0.7) * x[(i, j)];
+                }
+                acc
+            })
+            .collect();
+        for w in [w_star - 1, w_star, w_star + 1] {
+            let hybrid = RollingOls::fit(x.as_ref(), &y, w).unwrap();
+            let dir = linear::direct_lean_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+            let ts = linear::two_stack_rolling_ols(x.as_ref(), &y, w, &cfg).unwrap();
+            assert_eq!(hybrid.rank, dir.rank);
+            assert_eq!(dir.rank, ts.rank);
+            assert_eq!(hybrid.n_obs, dir.n_obs);
+            for s in 0..(n - w + 1) {
+                for j in 0..p {
+                    assert!((dir.params[(s, j)] - ts.params[(s, j)]).abs() <= 1e-12);
+                    assert!((hybrid.params[(s, j)] - dir.params[(s, j)]).abs() <= 1e-12);
+                    assert!((dir.std_errors[(s, j)] - ts.std_errors[(s, j)]).abs() <= 1e-12);
+                    assert!((hybrid.std_errors[(s, j)] - dir.std_errors[(s, j)]).abs() <= 1e-12);
+                }
+                assert!((dir.sigma[s] - ts.sigma[s]).abs() <= 1e-12);
+                assert!((dir.r_squared[s] - ts.r_squared[s]).abs() <= 1e-12);
+            }
+        }
+    }
+
+    // F6 Second-Order QR Sufficiency witness: identical augmented QR & homoskedastic SE,
+    // yet 4x different HC0 slope variance (0.08 vs 0.02).
+    let x_f6 = Mat::from_fn(6, 2, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            [-2.0, -1.0, 0.0, 0.0, 1.0, 2.0][i]
+        }
+    });
+    let y1 = [-2.0, -1.0, 0.0, 0.0, 3.0, 6.0];
+    let y2 = [-3.0, 0.0, 0.0, 0.0, 4.0, 5.0];
+    let r1 = RollingOls::fit(x_f6.as_ref(), &y1, 6).unwrap();
+    let r2 = RollingOls::fit(x_f6.as_ref(), &y2, 6).unwrap();
+    assert!((r1.params[(0, 0)] - r2.params[(0, 0)]).abs() <= 1e-14);
+    assert!((r1.params[(0, 1)] - r2.params[(0, 1)]).abs() <= 1e-14);
+    assert!((r1.std_errors[(0, 1)] - r2.std_errors[(0, 1)]).abs() <= 1e-14);
+    assert!((r1.sigma[0] - r2.sigma[0]).abs() <= 1e-14);
+
+    let f1_base = OlsModel::fit(x_f6.as_ref(), &y1, None).unwrap();
+    let f1 = f1_base
+        .with_vcov(
+            x_f6.as_ref(),
+            &VcovRequest::new(VcovKind::HC0, f1_base.df_resid),
+        )
+        .unwrap();
+    let f2_base = OlsModel::fit(x_f6.as_ref(), &y2, None).unwrap();
+    let f2 = f2_base
+        .with_vcov(
+            x_f6.as_ref(),
+            &VcovRequest::new(VcovKind::HC0, f2_base.df_resid),
+        )
+        .unwrap();
+    assert!((f1.vcov[(1, 1)] - 0.08).abs() <= 1e-14);
+    assert!((f2.vcov[(1, 1)] - 0.02).abs() <= 1e-14);
+}
+
+#[test]
+fn test_statsmodels_absorbed_rolling_and_recursive_ls_fixtures() {
+    // Absorbed numerical reference fixtures computed with statsmodels 0.15.0:
+    //   x = [1, 1..12, sin(0..11)], y = [2.5, 4.1, ..., 24.5].
+    let n = 12usize;
+    let x = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => (i + 1) as f64,
+        _ => (i as f64).sin(),
+    });
+    let y = [
+        2.5, 4.1, 6.8, 8.2, 10.9, 12.1, 14.7, 16.3, 18.4, 20.8, 22.1, 24.5,
+    ];
+
+    // 1. statsmodels RollingOLS(window=6) reference parity across both rolling engines.
+    let sm_roll_params = [
+        [
+            0.483_773_374_689_362_4,
+            1.985_828_298_163_645_3,
+            -0.028_578_919_308_570_316,
+        ],
+        [
+            -0.026_354_686_373_023_78,
+            2.110_274_032_539_266,
+            0.186_634_789_948_824_63,
+        ],
+        [
+            0.775_339_410_448_108_7,
+            1.950_110_651_019_408_2,
+            0.019_767_780_731_560_335,
+        ],
+        [
+            0.242_740_989_369_965_8,
+            2.028_623_393_033_917,
+            -0.131_173_317_463_703_67,
+        ],
+        [
+            0.274_411_462_267_167_06,
+            2.034_658_107_142_316,
+            -0.096_075_378_017_280_36,
+        ],
+        [
+            0.481_260_722_224_648_8,
+            1.989_513_315_013_212_7,
+            0.171_156_038_350_211_8,
+        ],
+        [
+            0.865_387_386_598_881_8,
+            1.958_169_302_554_967_1,
+            -0.033_929_048_126_674_33,
+        ],
+    ];
+    let sm_roll_bse = [
+        [
+            0.583_668_648_715_057_7,
+            0.155_702_814_628_581_32,
+            0.373_457_622_899_290_1,
+        ],
+        [
+            0.866_285_941_438_590_1,
+            0.189_433_056_069_222_42,
+            0.448_395_807_810_891_56,
+        ],
+        [
+            0.588_139_848_564_427_5,
+            0.102_665_281_639_297_18,
+            0.255_077_183_051_125_9,
+        ],
+        [
+            0.792_207_730_884_038_2,
+            0.118_499_122_001_677_16,
+            0.286_510_903_782_993_15,
+        ],
+        [
+            1.375_922_545_526_237_2,
+            0.182_660_217_307_575_3,
+            0.430_534_717_573_760_9,
+        ],
+        [
+            0.754_782_650_589_535_3,
+            0.087_579_423_754_571_98,
+            0.216_595_608_933_264_74,
+        ],
+        [
+            0.883_797_780_803_477_7,
+            0.091_497_011_790_300_97,
+            0.223_036_176_306_297_93,
+        ],
+    ];
+    let sm_roll_r2 = [
+        0.991_008_128_084_672_5,
+        0.991_597_272_703_230_5,
+        0.992_047_656_677_457_8,
+        0.993_693_928_324_479_7,
+        0.993_115_971_505_885_7,
+        0.994_914_330_798_101_7,
+        0.995_431_288_919_349_1,
+    ];
+    let sm_roll_ssr: [f64; 7] = [
+        0.631_529_137_519_83,
+        0.620_905_529_049_284_9,
+        0.532_647_955_743_877_1,
+        0.441_887_462_542_628_7,
+        0.485_278_115_311_761_57,
+        0.362_303_073_943_236_96,
+        0.310_367_772_745_555_3,
+    ];
+
+    let cfg = RollingOlsConfig::default();
+    for res in [
+        RollingOls::fit(x.as_ref(), &y, 6).unwrap(),
+        linear::direct_lean_rolling_ols(x.as_ref(), &y, 6, &cfg).unwrap(),
+        linear::two_stack_rolling_ols(x.as_ref(), &y, 6, &cfg).unwrap(),
+    ] {
+        assert_eq!(res.params.nrows(), 7);
+        for s in 0..7 {
+            assert_eq!(res.rank[s], 3);
+            assert_eq!(res.n_obs[s], 6);
+            for j in 0..3 {
+                assert!((res.params[(s, j)] - sm_roll_params[s][j]).abs() <= 1e-12);
+                assert!((res.std_errors[(s, j)] - sm_roll_bse[s][j]).abs() <= 1e-12);
+            }
+            assert!((res.r_squared[s] - sm_roll_r2[s]).abs() <= 1e-12);
+            let expected_sigma = (sm_roll_ssr[s] / 3.0).sqrt();
+            assert!((res.sigma[s] - expected_sigma).abs() <= 1e-12);
+        }
+    }
+
+    // 2. statsmodels RecursiveLS reference parity.
+    let sm_rls_params = [
+        [
+            -0.296_438_457_318_513_7,
+            2.796_438_457_318_514,
+            -1.421_841_607_042_048_8,
+        ],
+        [
+            0.402_459_263_099_102_96,
+            1.973_331_524_525_831_2,
+            0.135_762_606_119_704_8,
+        ],
+        [
+            0.365_387_623_252_125_87,
+            2.056_366_595_663_215_3,
+            -0.151_915_416_713_691_7,
+        ],
+        [
+            0.483_773_374_689_356_5,
+            1.985_828_298_163_644_4,
+            -0.028_578_919_308_567_832,
+        ],
+        [
+            0.338_658_172_682_019_14,
+            2.033_333_541_693_402,
+            0.038_220_136_562_676_34,
+        ],
+        [
+            0.465_345_244_084_606_54,
+            1.997_440_184_013_405,
+            -0.055_276_804_823_358_24,
+        ],
+        [
+            0.462_170_179_755_520_27,
+            1.998_268_549_822_502_3,
+            -0.052_891_475_601_941_18,
+        ],
+        [
+            0.384_970_728_462_704_3,
+            2.018_656_182_169_904_5,
+            -0.038_766_845_530_068_83,
+        ],
+        [
+            0.461_667_597_461_648_4,
+            1.996_861_890_456_704_4,
+            0.020_388_247_498_491_35,
+        ],
+        [
+            0.450_988_138_945_967_2,
+            1.999_805_214_299_903_2,
+            0.008_111_945_875_652_019,
+        ],
+    ];
+    let sm_rls_rec_resid = [
+        -0.534_843_499_788_978_8,
+        0.317_963_739_661_373_3,
+        -0.494_338_576_801_225,
+        0.206_490_103_172_698_5,
+        -0.189_391_373_920_694_7,
+        0.008_431_440_210_412_564,
+        0.303_547_646_865_980_85,
+        -0.401_986_432_221_833_1,
+        0.075_701_606_996_594_19,
+    ];
+    let sm_rls_cusum_sq = [
+        0.295_034_744_611_689_44,
+        0.399_308_475_289_438_9,
+        0.651_348_042_566_228_8,
+        0.695_324_293_492_23,
+        0.732_319_044_503_079_2,
+        0.732_392_364_636_877,
+        0.827_425_150_466_616_1,
+        0.994_089_422_487_615_9,
+        1.0,
+    ];
+
+    let rls = RecursiveLs::fit(x.as_ref(), &y).unwrap();
+    assert_eq!(rls.start_index, 3);
+    for (step, exp_row) in sm_rls_params.iter().enumerate() {
+        for (j, &exp_val) in exp_row.iter().enumerate() {
+            assert!(
+                (rls.params[(step, j)] - exp_val).abs() <= 1e-12,
+                "RLS param[{step}, {j}] mismatch"
+            );
+        }
+    }
+    for i in 0..9 {
+        assert!((rls.recursive_residuals[i] - sm_rls_rec_resid[i]).abs() <= 1e-12);
+        assert!((rls.cusum_squares[i] - sm_rls_cusum_sq[i]).abs() <= 1e-12);
+    }
+
+    // 3. Exact noiseless fit & constant y edge cases across DirectLeanQr and TwoStackQr.
+    let y_exact: Vec<f64> = (0..n)
+        .map(|i| 1.25 - 0.5 * x[(i, 1)] + 2.0 * x[(i, 2)])
+        .collect();
+    for res in [
+        linear::direct_lean_rolling_ols(x.as_ref(), &y_exact, 6, &cfg).unwrap(),
+        linear::two_stack_rolling_ols(x.as_ref(), &y_exact, 6, &cfg).unwrap(),
+    ] {
+        for s in 0..7 {
+            assert!(res.sigma[s] <= 1e-13);
+            assert!((res.r_squared[s] - 1.0).abs() <= 1e-13);
+        }
+    }
+    let y_const = vec![5.0; n];
+    for res in [
+        linear::direct_lean_rolling_ols(x.as_ref(), &y_const, 6, &cfg).unwrap(),
+        linear::two_stack_rolling_ols(x.as_ref(), &y_const, 6, &cfg).unwrap(),
+    ] {
+        for s in 0..7 {
+            assert!((res.params[(s, 0)] - 5.0).abs() <= 1e-13);
+            assert!(res.params[(s, 1)].abs() <= 1e-13);
+            assert!(res.params[(s, 2)].abs() <= 1e-13);
+            assert_eq!(res.sigma[s], 0.0);
+            assert_eq!(res.r_squared[s], 1.0);
+        }
+    }
+
+    // 4. CUSUM structural break detection under Givens-QR RLS.
+    let x_brk = Mat::from_fn(40, 2, |i, j| if j == 0 { 1.0 } else { (i as f64) * 0.1 });
+    let y_brk: Vec<f64> = (0..40)
+        .map(|i| {
+            let level = if i < 20 { 1.0 } else { 8.0 };
+            level + 0.5 * x_brk[(i, 1)] + 0.1 * ((i as f64) * 1.3).sin()
+        })
+        .collect();
+    let rls_brk = RecursiveLs::fit(x_brk.as_ref(), &y_brk).unwrap();
+    assert!(rls_brk.cusum_rejects_5pct);
+}
+
+#[test]
+fn test_rolling_post_exit_extreme_1e300_spikes_and_opposite_scale_residuals() {
+    let mut rng = SoRng::seed(20261217);
+    let n = 50usize;
+    let z1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let eps: Vec<f64> = (0..n).map(|_| 0.1 * rng.standard_normal()).collect();
+    let cfg = RollingOlsConfig::default();
+
+    // 1. X-spike `1e300` at t = 5 alongside `1e-25` regular rows: post-exit windows `start >= 6`
+    //    must recover exact rank=2, beta=[3.0, ~2e25], SE, sigma, and R^2 to <= 1e-12.
+    let mut x_spike = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { 1e-25 * z1[i] });
+    let mut y_xspike: Vec<f64> = (0..n).map(|i| 3.0 + 2.0 * z1[i] + eps[i]).collect();
+    x_spike[(5, 1)] = 1e300;
+    y_xspike[5] = 3.0;
+
+    for &w in &[20usize, 24usize] {
+        let dir = linear::direct_lean_rolling_ols(x_spike.as_ref(), &y_xspike, w, &cfg).unwrap();
+        let ts = linear::two_stack_rolling_ols(x_spike.as_ref(), &y_xspike, w, &cfg).unwrap();
+        let hyb = RollingOls::fit(x_spike.as_ref(), &y_xspike, w).unwrap();
+
+        for s in 6..(n - w + 1) {
+            let ols =
+                OlsModel::fit(x_spike.as_ref().subrows(s, w), &y_xspike[s..(s + w)], None).unwrap();
+            assert_eq!(ols.rank, 2);
+            for res in [&dir, &ts, &hyb] {
+                assert_eq!(
+                    res.rank[s], 2,
+                    "false rank drop after X-spike exit at w={w}, s={s}"
+                );
+                for j in 0..2 {
+                    let rel_b = (res.params[(s, j)] - ols.coefficients[j]).abs()
+                        / ols.coefficients[j].abs().max(1.0);
+                    let rel_se = (res.std_errors[(s, j)] - ols.std_errors[j]).abs()
+                        / ols.std_errors[j].abs().max(1.0);
+                    assert!(rel_b <= 1e-12, "X-spike post-exit beta rel err={rel_b:e}");
+                    assert!(rel_se <= 1e-12, "X-spike post-exit SE rel err={rel_se:e}");
+                }
+                assert!((res.sigma[s] - ols.sigma).abs() / ols.sigma <= 1e-12);
+                assert!((res.r_squared[s] - ols.r_squared).abs() <= 1e-12);
+            }
+        }
+    }
+
+    // 2. Y-spike `1e300` at t = 5 alongside `1e-25` regular responses: post-exit windows
+    //    `start >= 6` must retain full 53-bit precision (never flushed to 0.0).
+    let x_yspike = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { z1[i] });
+    let mut y_yspike: Vec<f64> = (0..n)
+        .map(|i| 1e-25 * (3.0 + 2.0 * z1[i] + eps[i]))
+        .collect();
+    y_yspike[5] = 1e300;
+
+    for &w in &[20usize, 24usize] {
+        let dir = linear::direct_lean_rolling_ols(x_yspike.as_ref(), &y_yspike, w, &cfg).unwrap();
+        let ts = linear::two_stack_rolling_ols(x_yspike.as_ref(), &y_yspike, w, &cfg).unwrap();
+        let hyb = RollingOls::fit(x_yspike.as_ref(), &y_yspike, w).unwrap();
+
+        for s in 6..(n - w + 1) {
+            let ols = OlsModel::fit(x_yspike.as_ref().subrows(s, w), &y_yspike[s..(s + w)], None)
+                .unwrap();
+            for res in [&dir, &ts, &hyb] {
+                assert_eq!(res.rank[s], 2);
+                for j in 0..2 {
+                    let rel_b = (res.params[(s, j)] - ols.coefficients[j]).abs()
+                        / ols.coefficients[j].abs();
+                    let rel_se = (res.std_errors[(s, j)] - ols.std_errors[j]).abs()
+                        / ols.std_errors[j].abs();
+                    assert!(rel_b <= 1e-12, "Y-spike post-exit beta rel err={rel_b:e}");
+                    assert!(rel_se <= 1e-12, "Y-spike post-exit SE rel err={rel_se:e}");
+                }
+                assert!((res.sigma[s] - ols.sigma).abs() / ols.sigma <= 1e-12);
+                assert!((res.r_squared[s] - ols.r_squared).abs() <= 1e-12);
+            }
+        }
+    }
+
+    // 3. Opposite-scale window (`x[:, 1] ~ 1e200`, `y ~ 1e-115` => subnormal `beta[1] ~ 1e-315`)
+    //    must evaluate residuals in equilibrated O(1) coordinates so sigma & R^2 retain full
+    //    precision (zero subnormal mantissa loss).
+    let n_opp = 36usize;
+    let w_opp = 22usize;
+    let x_unit = Mat::from_fn(n_opp, 2, |i, j| if j == 0 { 1.0 } else { z1[i] });
+    let y_unit: Vec<f64> = (0..n_opp).map(|i| 3.0 + 2.0 * z1[i] + eps[i]).collect();
+    let ref_roll = RollingOls::fit(x_unit.as_ref(), &y_unit, w_opp).unwrap();
+
+    // Include one `O(1)` row at index 0 in x[:, 1] and y so global scaling stays 1.0 (testing
+    // window-local equilibrated residual accumulation on post-row-0 windows!).
+    let mut x_opp = Mat::from_fn(n_opp, 2, |i, j| if j == 0 { 1.0 } else { 1e200 * z1[i] });
+    let mut y_opp: Vec<f64> = (0..n_opp).map(|i| 1e-115 * y_unit[i]).collect();
+    x_opp[(0, 1)] = 1e-120;
+    y_opp[0] = 1e200;
+
+    let dir_opp = linear::direct_lean_rolling_ols(x_opp.as_ref(), &y_opp, w_opp, &cfg).unwrap();
+    let ts_opp = linear::two_stack_rolling_ols(x_opp.as_ref(), &y_opp, w_opp, &cfg).unwrap();
+    for s in 1..(n_opp - w_opp + 1) {
+        let exp_sig = 1e-115 * ref_roll.sigma[s];
+        for res in [&dir_opp, &ts_opp] {
+            assert_eq!(res.rank[s], 2);
+            let rel_sig = (res.sigma[s] - exp_sig).abs() / exp_sig;
+            assert!(
+                rel_sig <= 1e-12,
+                "opposite-scale sigma rel err={rel_sig:e} at s={s}"
+            );
+            assert!(
+                (res.r_squared[s] - ref_roll.r_squared[s]).abs() <= 1e-12,
+                "opposite-scale R^2 err at s={s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_recursive_ls_strict_causal_prefix_invariance() {
+    let mut rng = SoRng::seed(20261218);
+    let n = 30usize;
+    let m = 29usize; // strict prefix length prior to terminal shock at t = 29
+    let z1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let eps: Vec<f64> = (0..n).map(|_| 0.1 * rng.standard_normal()).collect();
+
+    // 1. Terminal X-shock `x[(29, 1)] = 1e300` after `1e-25` history:
+    //    must succeed AND produce 0-ULP bit-identical prefix vs `RecursiveLs::fit(x[..29], y[..29])`.
+    let mut x_xshock = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { 1e-25 * z1[i] });
+    let mut y_xshock: Vec<f64> = (0..n).map(|i| 3.0 + 2.0 * z1[i] + eps[i]).collect();
+    x_xshock[(29, 1)] = 1e300;
+    y_xshock[29] = 3.0;
+
+    let rls_pref_x = RecursiveLs::fit(x_xshock.as_ref().subrows(0, m), &y_xshock[..m]).unwrap();
+    let rls_full_x = RecursiveLs::fit(x_xshock.as_ref(), &y_xshock).unwrap();
+    assert_eq!(rls_full_x.start_index, rls_pref_x.start_index);
+    assert!(rls_full_x.recursive_residuals.iter().all(|v| v.is_finite()));
+    assert!(rls_full_x.cusum.iter().all(|v| v.is_finite()));
+    assert!(rls_full_x.cusum_squares.iter().all(|v| v.is_finite()));
+    for row in 0..rls_pref_x.params.nrows() {
+        for j in 0..2 {
+            assert_eq!(
+                rls_full_x.params[(row, j)].to_bits(),
+                rls_pref_x.params[(row, j)].to_bits(),
+                "X-shock broke strict causality at params[{row}, {j}]"
+            );
+        }
+    }
+    for i in 0..rls_pref_x.recursive_residuals.len() {
+        assert_eq!(
+            rls_full_x.recursive_residuals[i].to_bits(),
+            rls_pref_x.recursive_residuals[i].to_bits(),
+            "X-shock broke strict causality at recursive_residuals[{i}]"
+        );
+    }
+
+    // 2. Terminal Y-shock `y[29] = 1e300` after `1e-25` history:
+    //    must succeed AND produce 0-ULP bit-identical prefix vs `RecursiveLs::fit(x[..29], y[..29])`.
+    let x_yshock = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { z1[i] });
+    let mut y_yshock: Vec<f64> = (0..n)
+        .map(|i| 1e-25 * (3.0 + 2.0 * z1[i] + eps[i]))
+        .collect();
+    y_yshock[29] = 1e300;
+
+    let rls_pref_y = RecursiveLs::fit(x_yshock.as_ref().subrows(0, m), &y_yshock[..m]).unwrap();
+    let rls_full_y = RecursiveLs::fit(x_yshock.as_ref(), &y_yshock).unwrap();
+    assert_eq!(rls_full_y.start_index, rls_pref_y.start_index);
+    assert!(rls_full_y.recursive_residuals.iter().all(|v| v.is_finite()));
+    for row in 0..rls_pref_y.params.nrows() {
+        for j in 0..2 {
+            assert_eq!(
+                rls_full_y.params[(row, j)].to_bits(),
+                rls_pref_y.params[(row, j)].to_bits(),
+                "Y-shock broke strict causality at params[{row}, {j}]"
+            );
+        }
+    }
+    for i in 0..rls_pref_y.recursive_residuals.len() {
+        assert_eq!(
+            rls_full_y.recursive_residuals[i].to_bits(),
+            rls_pref_y.recursive_residuals[i].to_bits(),
+            "Y-shock broke strict causality at recursive_residuals[{i}]"
+        );
+    }
+
+    // 3. Terminal intercept/shift break on 2^52 dyadic baseline (`x[(29, 0)] = -5.0, y[29] = 1e300`):
+    //    causal active_shift unshift must leave prefix 0..29 0-ULP bit-identical!
+    let b52 = (1_u64 << 52) as f64;
+    let mut x_brk = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { z1[i] });
+    let mut y_brk_52: Vec<f64> = (0..n)
+        .map(|i| b52 + ((i % 5) as f64) + 2.0 * (((i * 3) % 4) as f64))
+        .collect();
+    x_brk[(29, 0)] = -5.0;
+    y_brk_52[29] = 1e300;
+
+    let rls_pref_b = RecursiveLs::fit(x_brk.as_ref().subrows(0, m), &y_brk_52[..m]).unwrap();
+    let rls_full_b = RecursiveLs::fit(x_brk.as_ref(), &y_brk_52).unwrap();
+    assert_eq!(rls_full_b.start_index, rls_pref_b.start_index);
+    assert!(rls_full_b.recursive_residuals.iter().all(|v| v.is_finite()));
+    for row in 0..rls_pref_b.params.nrows() {
+        for j in 0..2 {
+            assert_eq!(
+                rls_full_b.params[(row, j)].to_bits(),
+                rls_pref_b.params[(row, j)].to_bits(),
+                "2^52 shift-break violated causality at params[{row}, {j}]"
+            );
+        }
+    }
+    for i in 0..rls_pref_b.recursive_residuals.len() {
+        assert_eq!(
+            rls_full_b.recursive_residuals[i].to_bits(),
+            rls_pref_b.recursive_residuals[i].to_bits(),
+            "2^52 shift-break violated causality at recursive_residuals[{i}]"
+        );
+    }
+}

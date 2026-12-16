@@ -57,7 +57,8 @@ pub use glm::{
 };
 pub use linear::{
     GlsModel, GlsarFit, GlsarModel, LinearFit, LinearPrediction, OlsModel, RecursiveLs,
-    RecursiveLsResult, RestrictedLsFit, RestrictedLsModel, RollingOls, RollingOlsResult, WlsModel,
+    RecursiveLsResult, RestrictedLsFit, RestrictedLsModel, RollingOls, RollingOlsConfig,
+    RollingOlsResult, WlsModel,
 };
 pub use mixed::{GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, LmmConfig, LmmFit, LmmModel};
 pub use nonparametric::{

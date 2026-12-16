@@ -3205,6 +3205,8 @@ fn fit_rolling_ols<'py>(
     out.set_item("std_errors", mat_to_pyarray2(py, res.std_errors.as_ref())?)?;
     out.set_item("r_squared", vec_f64_to_pyarray1(py, res.r_squared))?;
     out.set_item("sigma", vec_f64_to_pyarray1(py, res.sigma))?;
+    out.set_item("rank", vec_usize_to_pyarray1(py, res.rank)?)?;
+    out.set_item("n_obs", vec_usize_to_pyarray1(py, res.n_obs)?)?;
     out.set_item("window", res.window)?;
     Ok(out)
 }
