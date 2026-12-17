@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Scale-invariant Pearson correlation and moments (`so-stats`)**: `pearson_r` / `pearson_r_raw`, `skewness` and `kurtosis` now equilibrate centered deviations by their maximum absolute value before accumulating, so results stay accurate at extreme scales (`1e-300` to `1e300`) instead of fabricating `r = 1.0`/`0.0` or returning `NaN` (fixes #2).
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

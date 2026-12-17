@@ -35,15 +35,29 @@ pub enum KendallVariant {
 pub(crate) fn pearson_r_raw(x: &[f64], y: &[f64]) -> SoResult<f64> {
     let mx = mean_unchecked(x);
     let my = mean_unchecked(y);
+    // Equilibrate centered deviations by their maximum absolute value so the
+    // squared and cross terms stay in [0, n] across the full finite f64 range
+    // (avoids underflow/overflow of dx*dx, dy*dy and vx*vy).
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        sx = sx.max((xi - mx).abs());
+        sy = sy.max((yi - my).abs());
+    }
+    if sx <= 0.0 || sy <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    }
     let mut sxx = NeumaierSum::new();
     let mut syy = NeumaierSum::new();
     let mut sxy = NeumaierSum::new();
     for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let dx = xi - mx;
-        let dy = yi - my;
-        sxx.add(dx * dx);
-        syy.add(dy * dy);
-        sxy.add(dx * dy);
+        let u = (xi - mx) / sx;
+        let v = (yi - my) / sy;
+        sxx.add(u * u);
+        syy.add(v * v);
+        sxy.add(u * v);
     }
     let vx = sxx.sum();
     let vy = syy.sum();
@@ -911,5 +925,28 @@ mod tests {
         assert!((c[(0, 0)] - 1.0).abs() < 1e-15);
         assert!((c[(0, 1)] - 1.0).abs() < 1e-14);
         assert!((c[(0, 2)] - c[(2, 0)]).abs() < 1e-15);
+    }
+
+    #[test]
+    fn pearson_r_is_scale_invariant_across_extreme_scales() {
+        let x = [1.0_f64, 2.0, 3.0, 4.0, 5.0];
+        let y = [1.0_f64, 3.0, 2.0, 5.0, 4.0];
+        let expected_r = 0.8_f64;
+        let expected_p = 0.104_088_038_661_827_82_f64;
+        for scale in [1.0_f64, 1e-100, 1e100, 1e-160, 1e160, 1e-300, 1e300] {
+            let xs: Vec<f64> = x.iter().map(|v| v * scale).collect();
+            let ys: Vec<f64> = y.iter().map(|v| v * scale).collect();
+            let res = pearson_r(&xs, &ys, Alternative::TwoSided).unwrap();
+            assert!(
+                (res.statistic - expected_r).abs() <= 1e-14,
+                "scale={scale:e}: r={} expected={expected_r}",
+                res.statistic
+            );
+            assert!(
+                (res.p_value - expected_p).abs() <= 1e-14,
+                "scale={scale:e}: p={} expected={expected_p}",
+                res.p_value
+            );
+        }
     }
 }

@@ -728,13 +728,24 @@ pub fn skewness(x: &[f64], bias: bool) -> SoResult<f64> {
     let min_len = if bias { 1 } else { 3 };
     validate_min_len_finite("skewness", "x", x, min_len)?;
     let mu = mean_unchecked(x);
+    // Equilibrate centered deviations by s = max_i |x_i - mu| so the squared
+    // and cubed terms stay bounded and scale invariance holds at extreme scales.
+    let mut scale = 0.0_f64;
+    for &v in x {
+        scale = scale.max((v - mu).abs());
+    }
+    if scale <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "skewness: sample has zero variance".to_owned(),
+        ));
+    }
     let mut s2 = NeumaierSum::new();
     let mut s3 = NeumaierSum::new();
     for &v in x {
-        let d = v - mu;
-        let d2 = d * d;
-        s2.add(d2);
-        s3.add(d2 * d);
+        let u = (v - mu) / scale;
+        let u2 = u * u;
+        s2.add(u2);
+        s3.add(u2 * u);
     }
     let n = x.len() as f64;
     let m2 = s2.sum() / n;
@@ -767,13 +778,24 @@ pub fn kurtosis(x: &[f64], fisher: bool, bias: bool) -> SoResult<f64> {
     let min_len = if bias { 1 } else { 4 };
     validate_min_len_finite("kurtosis", "x", x, min_len)?;
     let mu = mean_unchecked(x);
+    // Equilibrate centered deviations by s = max_i |x_i - mu| so the squared
+    // and quartic terms stay bounded and scale invariance holds at extreme scales.
+    let mut scale = 0.0_f64;
+    for &v in x {
+        scale = scale.max((v - mu).abs());
+    }
+    if scale <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "kurtosis: sample has zero variance".to_owned(),
+        ));
+    }
     let mut s2 = NeumaierSum::new();
     let mut s4 = NeumaierSum::new();
     for &v in x {
-        let d = v - mu;
-        let d2 = d * d;
-        s2.add(d2);
-        s4.add(d2 * d2);
+        let u = (v - mu) / scale;
+        let u2 = u * u;
+        s2.add(u2);
+        s4.add(u2 * u2);
     }
     let n = x.len() as f64;
     let m2 = s2.sum() / n;
@@ -1765,5 +1787,42 @@ mod tests {
             residual_mean_table(&pred, &tbl, "missing_y"),
             Err(SoError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn skewness_and_kurtosis_are_scale_invariant_across_extreme_scales() {
+        let sym = [1.0_f64, 2.0, 3.0, 4.0, 5.0];
+        let skew_x = [1.0_f64, 2.0, 2.0, 3.0, 10.0];
+        let base_g1 = skewness(&skew_x, true).unwrap();
+        let base_g1_unbiased = skewness(&skew_x, false).unwrap();
+        for scale in [1.0_f64, 1e-100, 1e100, 1e-300, 1e300] {
+            let xs: Vec<f64> = sym.iter().map(|v| v * scale).collect();
+            let k_biased = kurtosis(&xs, true, true).unwrap();
+            let k_unbiased = kurtosis(&xs, true, false).unwrap();
+            let k_pearson = kurtosis(&xs, false, true).unwrap();
+            assert!(
+                (k_biased - (-1.3)).abs() <= 1e-14,
+                "scale={scale:e}: kurtosis(bias=true)={k_biased}"
+            );
+            assert!(
+                (k_unbiased - (-1.2)).abs() <= 1e-14,
+                "scale={scale:e}: kurtosis(bias=false)={k_unbiased}"
+            );
+            assert!(
+                (k_pearson - 1.7).abs() <= 1e-14,
+                "scale={scale:e}: kurtosis(fisher=false)={k_pearson}"
+            );
+            let ss: Vec<f64> = skew_x.iter().map(|v| v * scale).collect();
+            let g1 = skewness(&ss, true).unwrap();
+            let g1_unbiased = skewness(&ss, false).unwrap();
+            assert!(
+                (g1 - base_g1).abs() <= 1e-14,
+                "scale={scale:e}: skewness(bias=true)={g1} expected={base_g1}"
+            );
+            assert!(
+                (g1_unbiased - base_g1_unbiased).abs() <= 1e-14,
+                "scale={scale:e}: skewness(bias=false)={g1_unbiased} expected={base_g1_unbiased}"
+            );
+        }
     }
 }
